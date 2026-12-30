@@ -1,16 +1,16 @@
 # Migrating an Existing Zig 0.17 Project to Zest
 
-Plain `.zig` files compile identically under Zest and stock Zig 0.17.1 (`builtin.zig_version == "0.17.1"`). You do **not** need a flag-day rewrite — adopt `-fzest` incrementally, one module at a time.
+Plain `.zig` files compile identically under Zest and stock Zig `0.17.1` (`builtin.zig_version` stays `0.17.1`, `builtin.zig_version_string` stays `"0.17.1"`). You do **not** need a flag-day rewrite — adopt `-fzest` incrementally, one module at a time.
 
 ---
 
 ## Step 1: Drop In the Zest Compiler
 
-Build your existing Zig 0.17.1 project with Zest's `zig` binary without changing any code:
+Build your existing Zig 0.17.1 project with Zest's `zest` binary without changing any code:
 
 ```bash
-/path/to/zest/zig build
-/path/to/zest/zig build test
+/path/to/zest/zest build
+/path/to/zest/zest build test
 ```
 
 Your existing `build.zig`, `build.zig.zon`, and `.zig` modules work as-is, and `ReleaseSafe`/`ReleaseFast` `x86_64` builds immediately benefit from `ZestSSA`'s compile speed.
@@ -33,10 +33,10 @@ const codec_mod = b.createModule(.{
 });
 ```
 
-Or run `zig check` directly on a single file during exploration:
+Or run `zest check` directly on a single file during exploration:
 
 ```bash
-zig check -fzest src/codec.zig
+zest check -fzest src/codec.zig
 ```
 
 ---
@@ -62,17 +62,17 @@ When `-fzest` flags an existing Zig pattern, use the idiomatic `std.zest` replac
 
 ## Step 4: Expand Outward & Keep FFI in `.zig`
 
-Once leaf modules pass `zig check -fzest`:
+Once leaf modules pass `zest check -fzest`:
 1. Rename verified files from `.zig` to `.zest` (making safety checks unconditional even outside `build.zig`).
 2. Keep OS/C/FFI glue in small unchecked `.zig` substrate modules (see [The `.zest` / `.zig` Safety Boundary](zest-zig-boundary.md)).
-3. Add `zig check` (and `--error-format=json` if integrating with CI annotations) to your CI pipeline.
+3. Add `zest check` (and `--error-format=json` if integrating with CI annotations) to your CI pipeline.
 
 ---
 
 ## Migrating C or C++20 Code Alongside Zig
 
 Zest also ships two source-to-source translators:
-- **C → Zig:** `zig translate-c -fidiomatic -lc file.c > file.zig` (lifts slices, enums, bitfields, comments, and `goto` state machines).
-- **C++20 → Zig:** `zig translate-cpp file.cpp -I include -o file.zig` (translates classes, VTables, RAII, templates, and STL containers via Clang 22 AST).
+- **C → Zig:** `zest translate-c -fidiomatic -lc file.c > file.zig` (lifts slices, enums, bitfields, comments, and `goto` state machines).
+- **C++20 → Zig:** `zest translate-cpp file.cpp -I include -o file.zig` (translates classes, VTables, RAII, templates, and STL containers via Clang 22 AST).
 
 Translate into `.zig` first, verify behavioral parity with tests, and then selectively harden hot or security-critical modules with `-fzest`.

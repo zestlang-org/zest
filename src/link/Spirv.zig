@@ -145,6 +145,8 @@ pub fn updateFunc(
         .nav_refs = &.{},
         .externs = &.{},
         .entry_points = &.{},
+        .raw_spv = null,
+        .raw_bytes = null,
     };
 }
 
@@ -214,6 +216,99 @@ pub fn flush(
     const sub_node = prog_node.start("Flush Module", 1);
     defer sub_node.end();
 
+    const accel_seam = @import("../zest_ssa/accel_seam.zig");
+    const env_sel = accel_seam.selectTargetFromEnv(comp.environ_map);
+    const accel_target: ?accel_seam.TargetKind = switch (env_sel) {
+        .none => null,
+        .selected => |k| k,
+        .conflict => return diags.fail(
+            "ZEST_ACCEL_TARGET and ZEST_SSA_{{PTX,AMDGCN,MSL,SPIRV,TPU}}=1 are mutually exclusive",
+            .{},
+        ),
+        .invalid_target => return diags.fail(
+            "ZEST_ACCEL_TARGET must be one of: ptx, amdgcn, msl, spirv, tpu",
+            .{},
+        ),
+    };
+
+    if (linker.exports.count() == 1 and linker.objects.items.len == 0) {
+        const only_nav = linker.exports.keys()[0];
+        const exp_name = linker.exports.values()[0];
+        if (linker.mirs.getPtr(only_nav)) |kernel_mir| {
+            if (kernel_mir.raw_spv != null or kernel_mir.raw_bytes != null) {
+                const mode_label = if (accel_target) |t| t.envFlagLabel() else "zest-accel";
+                const zcu = comp.zcu.?;
+                const ip = &zcu.intern_pool;
+                const nav = ip.getNav(only_nav);
+                if (!std.mem.eql(u8, exp_name.toSlice(ip), nav.name.toSlice(ip))) {
+                    return diags.fail(
+                        "{s} export name '{s}' does not match kernel name '{s}'",
+                        .{ mode_label, exp_name.toSlice(ip), nav.name.toSlice(ip) },
+                    );
+                }
+                var push_const_navs: usize = 0;
+                for (linker.mirs.keys(), linker.mirs.values()) |nav_idx, *m| {
+                    if (nav_idx == only_nav) continue;
+                    const other_nav = ip.getNav(nav_idx);
+                    const other_res = other_nav.resolved orelse {
+                        return diags.fail("{s} cannot mix standalone kernel with unresolved nav", .{mode_label});
+                    };
+                    if (m.raw_spv != null or m.raw_bytes != null or other_nav.getExtern(ip) == null) {
+                        return diags.fail(
+                            "{s} cannot mix standalone kernel with extra definition '{f}'",
+                            .{ mode_label, other_nav.fqn.fmt(ip) },
+                        );
+                    }
+                    // Allow at most one `.push_constant` extern and any number of `.shared`
+                    // (Workgroup) array externs; `__zest_gpu_*` extern functions are skipped in
+                    // `updateNav` and never enter `linker.mirs`.
+                    switch (other_res.@"addrspace") {
+                        .push_constant => {
+                            push_const_navs += 1;
+                            if (push_const_navs > 1) {
+                                return diags.fail(
+                                    "{s} does not support multiple push_constant externs ('{f}')",
+                                    .{ mode_label, other_nav.fqn.fmt(ip) },
+                                );
+                            }
+                        },
+                        .shared => {},
+                        else => {
+                            return diags.fail(
+                                "{s} cannot mix standalone kernel with extra definition '{f}'",
+                                .{ mode_label, other_nav.fqn.fmt(ip) },
+                            );
+                        },
+                    }
+                }
+                sub_node.completeOne();
+                if (kernel_mir.raw_bytes) |bytes| return writeBytes(linker, bytes);
+                return writeWords(linker, kernel_mir.raw_spv.?);
+            }
+        }
+    }
+    for (linker.mirs.values()) |*m| {
+        if (m.raw_spv != null or m.raw_bytes != null) {
+            const mode_label = if (accel_target) |t| t.envFlagLabel() else "zest-accel";
+            return diags.fail(
+                "{s} only supports single-entry compute modules without extra object inputs",
+                .{mode_label},
+            );
+        }
+    }
+    // Never silently emit fallback SPIR-V when an external accelerator target was requested.
+    if (accel_target) |t| {
+        const plugin = accel_seam.AccelSeam.resolveBinary(gpa, comp.io, comp.environ_map) catch null;
+        if (plugin) |p| {
+            gpa.free(p);
+            return diags.fail(
+                "{s} failed via zest-accel (refusing to fall back to SPIR-V); re-run with ZEST_SSA_STATS=1 for details",
+                .{t.envFlagLabel()},
+            );
+        }
+        return diags.fail("{s}", .{accel_seam.NOT_INSTALLED_MSG});
+    }
+
     var f: Flush = .{
         .linker = linker,
         .arena = arena,
@@ -242,8 +337,28 @@ pub fn flush(
     try f.emitModule(&out);
     sub_node.completeOne();
 
+    return writeWords(linker, out.instructions.items);
+}
+
+/// Writes little-endian SPIR-V binary words directly to the linker output file.
+fn writeWords(linker: *Linker, words: []const Word) link.Error!void {
+    const comp = linker.base.comp;
+    const diags = &comp.link_diags;
     var writer = linker.base.file.?.writer(comp.io, &.{});
-    writer.interface.writeSliceEndian(Word, out.instructions.items, .little) catch {
+    writer.interface.writeSliceEndian(Word, words, .little) catch {
+        return diags.fail("failed to write {f}: {t}", .{ linker.base.emit, writer.err.? });
+    };
+    writer.end() catch |err| {
+        return diags.fail("failed to write {f}: {t}", .{ linker.base.emit, err });
+    };
+}
+
+/// Writes standalone raw binary bytes (e.g. ELF64 `.hsaco`) directly to the linker output file.
+fn writeBytes(linker: *Linker, bytes: []const u8) link.Error!void {
+    const comp = linker.base.comp;
+    const diags = &comp.link_diags;
+    var writer = linker.base.file.?.writer(comp.io, &.{});
+    writer.interface.writeAll(bytes) catch {
         return diags.fail("failed to write {f}: {t}", .{ linker.base.emit, writer.err.? });
     };
     writer.end() catch |err| {

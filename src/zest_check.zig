@@ -575,6 +575,15 @@ pub fn checkCallRaw(
         );
     }
 
+    if (try ZestCommon.typeContainsGpuGlobalSlice(target.ty, zcu)) {
+        return sema.fail(
+            block,
+            call_src,
+            "zest.raw.ptr_cast: {s} cannot construct or inspect GPU GlobalSlice capabilities '{f}' {s}",
+            .{ target.fn_label, target.ty.fmt(zcu), zestContextPhrase(block.getFileScope(zcu)) },
+        );
+    }
+
     switch (try classifyZestPodType(sema, call_src, target.ty, 0)) {
         .ok => {},
         .has_padding => {
@@ -2020,7 +2029,7 @@ const UninitChecker = struct {
         if (self.in_call_arg_check) {
             notes_buf[n_notes] = .{
                 .src_loc = read_src,
-                .msg = "uninitialized buffer passed to call that is not proven write-only; zero-initialize (e.g. '= .{0} ** N' or 'std.mem.zeroes') or use std.zest.OutSlice / std.Io.Writer.fixed",
+                .msg = "uninitialized buffer passed to call that is not proven write-only; zero-initialize (e.g. '= @splat(0)' or 'std.mem.zeroes') or use std.zest.OutSlice / std.Io.Writer.fixed",
             };
             n_notes += 1;
         }

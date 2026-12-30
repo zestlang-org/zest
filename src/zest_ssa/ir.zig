@@ -234,12 +234,140 @@ pub const FCmpCond = enum(u8) {
     }
 };
 
-pub const MemFlags = packed struct(u8) {
+/// Address space tag for GPU and segmented memory instructions.
+///
+/// Stored directly inside `MemFlags` so `load`, `store`, and `gpu_atomic`
+/// preserve address-space provenance without growing `ir.Inst` past 32 bytes.
+pub const AddrSpace = enum(u3) {
+    generic = 0,
+    global = 1,
+    shared = 2,
+    push_constant = 3,
+    private = 4,
+};
+
+/// Built-in compute shader invocation and grid coordinates lowered to SPIR-V `BuiltIn`s.
+pub const GpuBuiltin = enum(u8) {
+    global_id_x,
+    global_id_y,
+    global_id_z,
+    group_id_x,
+    group_id_y,
+    group_id_z,
+    local_id_x,
+    local_id_y,
+    local_id_z,
+    workgroup_size_x,
+    workgroup_size_y,
+    workgroup_size_z,
+    num_workgroups_x,
+    num_workgroups_y,
+    num_workgroups_z,
+    subgroup_lane_id,
+    subgroup_size,
+    subgroup_id,
+    num_subgroups,
+};
+
+/// Execution and memory synchronization scope for `gpu_barrier`.
+pub const GpuBarrierKind = enum(u8) {
+    workgroup,
+    subgroup,
+};
+
+/// Subgroup-wide collective operation for `gpu_subgroup`.
+///
+/// Reductions operate across all active invocations in the subgroup (`GroupOperation.Reduce`).
+pub const GpuSubgroupOp = enum(u8) {
+    fadd,
+    iadd,
+    fmax,
+    fmin,
+    smax,
+    umax,
+    broadcast_first,
+    /// 4-lane quad butterfly FP32 sum (forwarded via `ZACC` v1 to `zest-accel`).
+    quad_add,
+    /// 4-lane quad butterfly FP32 max (forwarded via `ZACC` v1 to `zest-accel`).
+    quad_max,
+};
+
+/// Read-modify-write atomic operation for `gpu_atomic`.
+///
+/// Integer `.min`/`.max` represent unsigned atomic min/max semantics.
+pub const GpuAtomicOp = enum(u8) {
+    add,
+    min,
+    max,
+    xchg,
+};
+
+/// Hardware warp/subgroup matrix-multiply-accumulate shape and precision for `gpu_mma`.
+pub const GpuMmaKind = enum(u8) {
+    /// 16x8x16 FP16->FP32 matrix multiply-accumulate (`6 i32 + 4 f32 -> 4 f32`).
+    m16n8k16_f16_f32,
+};
+
+/// Hardware global->shared async DMA copy mode for `gpu_cp_async`.
+pub const GpuCpAsyncMode = enum(u8) {
+    /// 16-byte async global-to-shared copy with 128B L2 prefetch hint.
+    cg_16_l2_128b,
+};
+
+/// Hardware async copy group synchronization operation for `gpu_cp_async_ctl`.
+pub const GpuCpAsyncCtl = enum(u8) {
+    /// Seals prior uncommitted async copy operations into a single completion group.
+    commit_group,
+    /// Waits until at most `count` committed async copy groups remain in flight.
+    wait_group,
+};
+
+/// Hardware warp-collective shared->register matrix load layout for `gpu_ldmatrix`.
+pub const GpuLdMatrixKind = enum(u8) {
+    /// 4 x 8x8 16-bit matrix load (4 x 32-bit output registers per lane).
+    m8n8_x4,
+    /// 4 x 8x8 16-bit transposed matrix load (4 x 32-bit output registers per lane).
+    m8n8_x4_trans,
+    /// 2 x 8x8 16-bit matrix load (2 x 32-bit output registers per lane).
+    m8n8_x2,
+    /// 2 x 8x8 16-bit transposed matrix load (2 x 32-bit output registers per lane).
+    m8n8_x2_trans,
+
+    /// Number of `.b32` output registers produced per warp lane (`4` for x4, `2` for x2).
+    pub inline fn numRegs(self: GpuLdMatrixKind) u8 {
+        return switch (self) {
+            .m8n8_x4, .m8n8_x4_trans => 4,
+            .m8n8_x2, .m8n8_x2_trans => 2,
+        };
+    }
+};
+
+/// Read-modify-write atomic operation for CPU `atomic_rmw` (returning previous value).
+///
+/// Signed vs unsigned `min`/`max` are split explicitly so machine ISel and emitters
+/// never need Zig type metadata.
+pub const AtomicRmwOp = enum(u8) {
+    xchg,
+    add,
+    sub,
+    bit_and,
+    bit_nand,
+    bit_or,
+    bit_xor,
+    max_s,
+    min_s,
+    max_u,
+    min_u,
+};
+
+pub const MemFlags = packed struct(u16) {
     is_volatile: bool = false,
     is_atomic: bool = false,
     /// Alignment is `1 << align_log2` bytes (0..15 -> 1..32768 bytes).
     align_log2: u4 = 0,
-    _pad: u2 = 0,
+    /// Address space for memory accesses (`.generic` for CPU, `.global`/`.shared` for GPU).
+    addr_space: AddrSpace = .generic,
+    _pad: u7 = 0,
 
     pub fn alignment(self: MemFlags) u32 {
         return @as(u32, 1) << self.align_log2;
@@ -288,6 +416,24 @@ pub const VecElem = enum(u8) {
             .i64, .f64 => 8,
         };
     }
+
+    /// Returns the element bit width (8, 16, 32, or 64) used to validate immediate shift bounds.
+    pub fn bitWidth(self: VecElem) u8 {
+        return switch (self) {
+            .i8 => 8,
+            .i16 => 16,
+            .i32, .f32 => 32,
+            .i64, .f64 => 64,
+        };
+    }
+};
+
+/// Lane-wise SIMD immediate shift operation for `.vshift_imm`.
+/// Invariant: `amt < elem.bitWidth()` (enforced by `verify.zig`; `amt == 0` is identity).
+pub const VecShiftOp = enum(u8) {
+    shl,
+    shr_u,
+    shr_s,
 };
 
 pub const VecBinOp = enum(u8) {
@@ -314,6 +460,9 @@ pub const VecRedOp = enum(u8) {
     umax,
 };
 
+/// Integer division/remainder rounding mode shared between AIR lowering and IR tests.
+pub const DivModKind = enum { trunc, floor, ceil, rem, mod };
+
 pub const Opcode = enum(u8) {
     // Pseudo / SSA block parameter (only valid in `Block.params`)
     block_param,
@@ -324,8 +473,58 @@ pub const Opcode = enum(u8) {
     undef,
     stack_addr,
     sym_addr,
+    /// Darwin Mach-O Thread-Local Variable (TLV) address resolution (`ptr`, `data.sym.kind == .nav`).
+    /// Lowers to the `adrp`/`ldr`/`ldr x16`/`blr x16` descriptor thunk sequence, which calls
+    /// `_tlv_get_addr` on first access and therefore clobbers caller-saved regs and `lr`.
+    tls_addr,
     arg_addr,
     call_arg_addr,
+    /// Return address of the current function (`ptr`, saved `lr` or live `lr`).
+    ret_addr,
+    /// Compiler value/memory barrier (`void`, `data.un.a` = live scalar/ptr input).
+    /// Lowers from `mem.doNotOptimizeAway`'s empty volatile `asm ("")`.
+    asm_barrier,
+    /// AArch64 instruction synchronization barrier (`void`, `ISB SY` = `0xd5033fdf`).
+    /// Lowers from `std.atomic.spinLoopHint()` (`asm volatile ("isb")`).
+    a64_isb,
+    /// AArch64 pointer-authentication strip (`i64`/`ptr`, `data.un.a` = `src`).
+    /// Lowers from `std.debug.stripInstructionPtrAuthCode`'s `hint #7` (`xpaclri`) sequence.
+    a64_xpaclri,
+    /// AArch64 CPU context snapshot (`void`, `data.un.a` = `ptr` to `cpu_context.Aarch64`).
+    /// Lowers from `std.debug.cpu_context.Aarch64.current()`.
+    a64_capture_context,
+    /// AArch64 SHA-256 schedule update 0 (`v128`, `data.bin = { a: w0_3, b: w4_7 }`).
+    a64_sha256su0,
+    /// AArch64 SHA-256 schedule update 1 (`v128`, `data.fma = { a: w0_3, b: w8_11, c: w12_15 }`).
+    a64_sha256su1,
+    /// AArch64 SHA-256 hash update part 1 (`v128`, `data.fma = { a: x, b: y, c: w }`).
+    a64_sha256h,
+    /// AArch64 SHA-256 hash update part 2 (`v128`, `data.fma = { a: y, b: x, c: w }`).
+    a64_sha256h2,
+    /// AArch64 AES single-round encryption (`v128`, `data.bin = { a: vd_in, b: vn }`).
+    /// Read-modify-writes `Vd` (`aese Vd.16b, Vn.16b` = `0x4e284800 | (rn << 5) | rd`).
+    a64_aese,
+    /// AArch64 AES single-round decryption (`v128`, `data.bin = { a: vd_in, b: vn }`).
+    /// Read-modify-writes `Vd` (`aesd Vd.16b, Vn.16b` = `0x4e285800 | (rn << 5) | rd`).
+    a64_aesd,
+    /// AArch64 AES MixColumns (`v128`, `data.un = { a: vn }`).
+    /// Pure unary transform (`aesmc Vd.16b, Vn.16b` = `0x4e286800 | (rn << 5) | rd`).
+    a64_aesmc,
+    /// AArch64 AES Inverse MixColumns (`v128`, `data.un = { a: vn }`).
+    /// Pure unary transform (`aesimc Vd.16b, Vn.16b` = `0x4e287800 | (rn << 5) | rd`).
+    a64_aesimc,
+    /// AArch64 64x64->128 polynomial multiply low (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `pmull Vd.1q, Vn.1d, Vm.1d` = `0x0ee0e000 | (rm << 16) | (rn << 5) | rd`.
+    a64_pmull,
+    /// AArch64 64x64->128 polynomial multiply high (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `pmull2 Vd.1q, Vn.2d, Vm.2d` = `0x4ee0e000 | (rm << 16) | (rn << 5) | rd`.
+    a64_pmull2,
+    /// AArch64 single-register 16-byte table lookup (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `tbl Vd.16b, {Vn.16b}, Vm.16b` = `0x4e000000 | (rm << 16) | (rn << 5) | rd`.
+    a64_tbl,
+    /// AArch64 16-byte extract with fixed immediate `#12` (`v128`, `data.bin = { a: vn, b: vm }`).
+    /// `ext Vd.16b, Vn.16b, Vm.16b, #12` = `0x6e006000 | (rm << 16) | (rn << 5) | rd`.
+    a64_ext12,
 
     // Memory
     load,
@@ -356,6 +555,7 @@ pub const Opcode = enum(u8) {
     ctz,
     popcnt,
     bswap,
+    bit_reverse,
     neg,
     bit_not,
 
@@ -371,6 +571,12 @@ pub const Opcode = enum(u8) {
     fneg,
     fabs,
     fsqrt,
+    ffloor,
+    fceil,
+    ftrunc,
+    fround,
+    fround_even,
+    fexp,
     fmin,
     fmax,
 
@@ -387,6 +593,7 @@ pub const Opcode = enum(u8) {
     vselect, // lane-wise blend `mask ? t : f` (each mask lane MUST be all-1s or all-0s, e.g. from `vcmp`, so bitwise SSE2 fallback `(t & mask) | (~mask & f)` is sound)
     vmovemask, // extract MSB of each byte lane of v128/v256 into low 16/32 bits of i32 (`[v]pmovmskb`)
     vshufb, // in-lane 16-byte lookup/zero shuffle of v128/v256 (`[v]pshufb`)
+    vshift_imm, // uniform immediate lane-wise shift of v128/v256 (`[v]psll/psrl/psra`)
 
     // Comparisons & select
     icmp,
@@ -403,8 +610,26 @@ pub const Opcode = enum(u8) {
     float_to_int_s,
     float_to_int_u,
     float_cast,
+    f16_to_f32, // converts IEEE-754 binary16 in low 16 bits of i16/i32 to f32
+    gpu_pack_f16x2, // packs (lo: f32, hi: f32) -> packed IEEE-754 f16x2 i32 (accelerator IR)
     ptr_to_int,
     int_to_ptr,
+
+    // Accelerator compute primitives (forwarded via `ZACC` v1 to `zest-accel`; rejected by CPU ISel)
+    gpu_builtin, // reads compute invocation/grid/subgroup coordinate (`i32`)
+    gpu_push_const, // loads typed scalar or `.ptr` at `byte_off` from push-constant root block
+    gpu_shared_ptr, // returns `.ptr` to workgroup-shared array slot `slot` + byte offset `off`
+    gpu_barrier, // workgroup or subgroup execution+memory barrier
+    gpu_subgroup, // subgroup reduction / broadcast_first collective
+    gpu_mma, // warp-collective matrix multiply-accumulate returning opaque `.i64` token
+    gpu_mma_extract, // pure extract of scalar `.f32` lane `0..3` from a `.gpu_mma` result
+    gpu_cp_async, // async global->shared DMA copy (side-effecting `.void`)
+    gpu_cp_async_ctl, // async copy group commit/wait barrier (side-effecting `.void`)
+    gpu_ldmatrix, // warp-collective shared->register matrix load returning opaque `.i64` token
+    gpu_ldmatrix_extract, // pure extract of scalar `.i32` lane `0..1`/`0..3` from a `.gpu_ldmatrix` token
+    gpu_atomic, // global or workgroup-shared atomic RMW returning previous value
+    atomic_rmw, // CPU atomic RMW returning previous value (lowered via LL/SC on AArch64)
+    atomic_cmpxchg, // CPU atomic compare-and-exchange returning observed value (strong LL/SC on AArch64)
 
     // Calls
     call,
@@ -441,6 +666,18 @@ pub const Opcode = enum(u8) {
             .call,
             .call_indirect,
             .call_ret2,
+            .gpu_barrier,
+            .gpu_subgroup,
+            .gpu_mma,
+            .gpu_cp_async,
+            .gpu_cp_async_ctl,
+            .gpu_ldmatrix,
+            .gpu_atomic,
+            .atomic_rmw,
+            .atomic_cmpxchg,
+            .asm_barrier,
+            .a64_isb,
+            .a64_capture_context,
             .jmp,
             .br_if,
             .br_table,
@@ -464,6 +701,16 @@ pub const StackSlot = struct {
     escaped: bool = false,
 };
 
+/// Workgroup-shared memory array declared at kernel scope for GPU targets.
+///
+/// Kept separate from `StackSlot` so CPU frame layout never reserves thread-stack
+/// space for workgroup SRAM and SPIR-V emits typed `Workgroup` array variables directly.
+pub const GpuSharedSlot = struct {
+    elem_ty: ScalarType,
+    len: u32,
+    alignment: u16 = 4,
+};
+
 pub const BrIfPayload = struct {
     then_bb: BlockId,
     then_args: ExtraRange,
@@ -483,7 +730,7 @@ pub const InstData = union {
     imm64: u64,
     param_index: u32,
     slot_off: struct { slot: SlotId, off: u32 },
-    sym: struct { kind: SymKind, id: u32 },
+    sym: struct { kind: SymKind, id: u32, is_extern: bool = false },
     un: struct { a: InstId },
     bin: struct { a: InstId, b: InstId },
     icmp: struct { cond: ICmpCond, a: InstId, b: InstId },
@@ -493,6 +740,7 @@ pub const InstData = union {
     vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
     vextract: struct { elem: VecElem, lane: u8, a: InstId },
     vinsert: struct { elem: VecElem, lane: u8, vec: InstId, val: InstId },
+    vshift_imm: struct { op: VecShiftOp, elem: VecElem, amt: u8, a: InstId },
     vload_ext: struct { src_elem: VecElem, dst_elem: VecElem, signed: bool, flags: MemFlags, ptr: InstId, off: i32 },
     vfma: struct { elem: VecElem, a: InstId, b: InstId, c: InstId },
     vcmp: struct { elem: VecElem, is_float: bool, cond: u8, a: InstId, b: InstId },
@@ -502,7 +750,20 @@ pub const InstData = union {
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
-    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false, is_a64_sret: bool = false },
+    gpu_builtin: GpuBuiltin,
+    gpu_push_const: u32,
+    gpu_barrier: GpuBarrierKind,
+    gpu_subgroup: struct { op: GpuSubgroupOp, a: InstId },
+    gpu_mma: struct { kind: GpuMmaKind, args: ExtraRange },
+    gpu_mma_extract: struct { mma: InstId, lane: u8 },
+    gpu_cp_async: struct { dst_shared: InstId, src_global: InstId, mode: GpuCpAsyncMode },
+    gpu_cp_async_ctl: struct { op: GpuCpAsyncCtl, count: u8 },
+    gpu_ldmatrix: struct { ptr: InstId, kind: GpuLdMatrixKind },
+    gpu_ldmatrix_extract: struct { tok: InstId, lane: u8 },
+    gpu_atomic: struct { op: GpuAtomicOp, flags: MemFlags, ptr: InstId, val: InstId },
+    atomic_rmw: struct { op: AtomicRmwOp, flags: MemFlags, ptr: InstId, val: InstId },
+    atomic_cmpxchg: struct { is_weak: bool, flags: MemFlags, ptr: InstId, expected: InstId, new_val: InstId },
     jmp: struct { target: BlockId, args: ExtraRange },
     br_if: struct { cond: InstId, payload: u32 },
     br_table: struct { val: InstId, payload: u32 },
@@ -540,6 +801,13 @@ pub const UavEntry = struct {
     orig_ty: u32,
 };
 
+/// Interned lazy symbol referenced by a `.sym_addr` with `.kind == .lazy_sym`.
+/// `kind` matches `@backingInt(link.File.LazySymbol.Kind)` (0 = code, 1 = const_data).
+pub const LazySymEntry = struct {
+    kind: u8,
+    ty: u32,
+};
+
 /// Proven dereferenceable byte extent and alignment for an entry `.ptr` block parameter
 /// originating from a non-optional, non-allowzero single-item `*T` / `*const T` (or `sret`)
 /// in a `zest_verified` function. Enables fault-safe LICM hoisting from 0-trip loop bodies.
@@ -574,6 +842,9 @@ pub const Func = struct {
     /// analysis errors, enabling borrow/noalias/immutability optimizations in ZestSSA.
     /// Always `false` for plain Zig functions.
     zest_verified: bool = false,
+    /// True iff entry block parameter `0` is an AArch64 AAPCS64 indirect-result (`sret`)
+    /// pointer passed in `x8` (without consuming `x0..x7`).
+    a64_sret: bool = false,
     /// Bit `i` (entry block param `i < 64`, `ty == .ptr`) is set iff the parameter derives
     /// from a `*const T` or `[]const T` whose pointee `T` is deeply interior-immutable
     /// (non-volatile, non-`anyopaque`, and recursively free of `std.atomic.Value` and
@@ -595,7 +866,12 @@ pub const Func = struct {
     param_slice_len: [16]u8 = @splat(0xff),
     ret_types: std.ArrayListUnmanaged(ScalarType) = .empty,
     slots: std.ArrayListUnmanaged(StackSlot) = .empty,
+    gpu_shared_slots: std.ArrayListUnmanaged(GpuSharedSlot) = .empty,
     uavs: std.ArrayListUnmanaged(UavEntry) = .empty,
+    lazy_syms: std.ArrayListUnmanaged(LazySymEntry) = .empty,
+    /// Deduplicated null-terminated external symbol names referenced by `.extern_sym` calls.
+    /// Entries must outlive any emitted `Mir` (typically static string literals such as `"__addtf3"`).
+    extern_syms: std.ArrayListUnmanaged([:0]const u8) = .empty,
     call_stack_bytes: u32 = 0,
     call_stack_align: u16 = 16,
     blocks: std.ArrayListUnmanaged(Block) = .empty,
@@ -614,7 +890,10 @@ pub const Func = struct {
     pub fn deinit(self: *Func, gpa: Allocator) void {
         self.ret_types.deinit(gpa);
         self.slots.deinit(gpa);
+        self.gpu_shared_slots.deinit(gpa);
         self.uavs.deinit(gpa);
+        self.lazy_syms.deinit(gpa);
+        self.extern_syms.deinit(gpa);
         for (self.blocks.items) |*blk| blk.deinit(gpa);
         self.blocks.deinit(gpa);
         self.insts.deinit(gpa);
@@ -650,12 +929,42 @@ pub const Func = struct {
         return id;
     }
 
+    /// Declares a typed workgroup-shared memory array slot and returns its dense `SlotId`.
+    pub fn addGpuSharedSlot(self: *Func, gpa: Allocator, slot: GpuSharedSlot) Allocator.Error!SlotId {
+        assert(slot.len > 0);
+        assert(slot.elem_ty != .void);
+        assert(slot.alignment > 0 and std.math.isPowerOfTwo(slot.alignment));
+        const id = SlotId.fromIndex(@intCast(self.gpu_shared_slots.items.len));
+        try self.gpu_shared_slots.append(gpa, slot);
+        return id;
+    }
+
     pub fn addUav(self: *Func, gpa: Allocator, val: u32, orig_ty: u32) Allocator.Error!u32 {
         for (self.uavs.items, 0..) |u, idx| {
             if (u.val == val and u.orig_ty == orig_ty) return @intCast(idx);
         }
         const id: u32 = @intCast(self.uavs.items.len);
         try self.uavs.append(gpa, .{ .val = val, .orig_ty = orig_ty });
+        return id;
+    }
+
+    pub fn addLazySym(self: *Func, gpa: Allocator, kind: u8, ty: u32) Allocator.Error!u32 {
+        for (self.lazy_syms.items, 0..) |ls, idx| {
+            if (ls.kind == kind and ls.ty == ty) return @intCast(idx);
+        }
+        const id: u32 = @intCast(self.lazy_syms.items.len);
+        try self.lazy_syms.append(gpa, .{ .kind = kind, .ty = ty });
+        return id;
+    }
+
+    /// Interns a static/caller-owned null-terminated external symbol name (e.g. a `compiler_rt`
+    /// builtin like `"__addtf3"`) and returns its dense index for `.extern_sym` references.
+    pub fn addExternSym(self: *Func, gpa: Allocator, name: [:0]const u8) Allocator.Error!u32 {
+        for (self.extern_syms.items, 0..) |existing, idx| {
+            if (std.mem.eql(u8, existing, name)) return @intCast(idx);
+        }
+        const id: u32 = @intCast(self.extern_syms.items.len);
+        try self.extern_syms.append(gpa, name);
         return id;
     }
 
@@ -871,6 +1180,361 @@ pub const Func = struct {
         return self.appendInst(gpa, bb, .fconst, ty, .{ .imm64 = bits });
     }
 
+    /// Low/high `i64` SSA halves representing a 96- or 128-bit integer value.
+    pub const PairVal = struct { lo: InstId, hi: InstId };
+
+    /// Emits scalar `div_floor`, `div_ceil`, `mod`, `div_trunc`, or `rem` for integer type `sty`.
+    ///
+    /// Why: Core SSA IR only provides truncating `div_{u,s}` and `rem_{u,s}`. Expanding floored,
+    /// ceiled, and Euclidean-like `mod` here keeps backends minimal while preserving exact trap
+    /// semantics on `b == 0` and signed `MIN_INT / -1` (via `div_s` / `rem_s`).
+    ///
+    /// Overflow safety: When adjusting `q` by `±1`, `r != 0` guarantees `|b| >= 2`, so `q` is
+    /// strictly inside `(MIN_INT, MAX_INT)` and never overflows. For signed `mod`, `r` and `b`
+    /// have opposite signs with `0 < |r| < |b|`, so `r + b` lies strictly between `0` and `b`.
+    pub fn emitScalarDivMod(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        sty: ScalarType,
+        signed: bool,
+        kind: DivModKind,
+        a: InstId,
+        b: InstId,
+    ) Allocator.Error!InstId {
+        assert(sty.isInt());
+        if (!signed) {
+            return switch (kind) {
+                .trunc, .floor => self.appendInst(gpa, bb, .div_u, sty, .{ .bin = .{ .a = a, .b = b } }),
+                .rem, .mod => self.appendInst(gpa, bb, .rem_u, sty, .{ .bin = .{ .a = a, .b = b } }),
+                .ceil => blk: {
+                    const q = try self.appendInst(gpa, bb, .div_u, sty, .{ .bin = .{ .a = a, .b = b } });
+                    const r = try self.appendInst(gpa, bb, .rem_u, sty, .{ .bin = .{ .a = a, .b = b } });
+                    const zero = try self.addIconst(gpa, bb, sty, 0);
+                    const one = try self.addIconst(gpa, bb, sty, 1);
+                    const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                    const q_plus_1 = try self.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = q, .b = one } });
+                    break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = r_nz, .t = q_plus_1, .f = q } });
+                },
+            };
+        }
+        return switch (kind) {
+            .trunc => self.appendInst(gpa, bb, .div_s, sty, .{ .bin = .{ .a = a, .b = b } }),
+            .rem => self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } }),
+            .floor => blk: {
+                const q = try self.appendInst(gpa, bb, .div_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const r = try self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.addIconst(gpa, bb, sty, 0);
+                const one = try self.addIconst(gpa, bb, sty, 1);
+                const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                const x = try self.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const diff_sign = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = x, .b = zero } });
+                const adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = r_nz, .b = diff_sign } });
+                const q_minus_1 = try self.appendInst(gpa, bb, .sub, sty, .{ .bin = .{ .a = q, .b = one } });
+                break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = adj, .t = q_minus_1, .f = q } });
+            },
+            .ceil => blk: {
+                const q = try self.appendInst(gpa, bb, .div_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const r = try self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.addIconst(gpa, bb, sty, 0);
+                const one = try self.addIconst(gpa, bb, sty, 1);
+                const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                const x = try self.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const same_sign = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .sge, .a = x, .b = zero } });
+                const adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = r_nz, .b = same_sign } });
+                const q_plus_1 = try self.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = q, .b = one } });
+                break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = adj, .t = q_plus_1, .f = q } });
+            },
+            .mod => blk: {
+                const r = try self.appendInst(gpa, bb, .rem_s, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.addIconst(gpa, bb, sty, 0);
+                const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = r, .b = zero } });
+                const x = try self.appendInst(gpa, bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const diff_sign = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = x, .b = zero } });
+                const adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = r_nz, .b = diff_sign } });
+                const r_plus_b = try self.appendInst(gpa, bb, .add, sty, .{ .bin = .{ .a = r, .b = b } });
+                break :blk try self.appendInst(gpa, bb, .select, sty, .{ .select = .{ .cond = adj, .t = r_plus_b, .f = r } });
+            },
+        };
+    }
+
+    /// Emits branchless 96/128-bit integer division or remainder by a positive `u32` constant `d`.
+    ///
+    /// Why: `Io.Threaded.timestampToPosix` and `Io.Threaded.sleepNanosleep` divide `i96`
+    /// nanoseconds by `std.time.ns_per_s` (`1_000_000_000`) using `@divFloor` and `@mod`.
+    /// Because `d <= maxInt(u32)`, every intermediate remainder `r < d < 2^32`, so
+    /// `(r << 32) | half` never overflows `u64`. That yields an exact, loop-free, target-
+    /// independent lowering using three 64-bit `div_u`/`rem_u` pairs with zero libcalls.
+    ///
+    /// Signed negative inputs are negated in two's complement into unsigned magnitude (which
+    /// handles `MIN_I96`/`MIN_I128` without overflow). For `floor` with `a < 0` and `rem != 0`,
+    /// `-(q + 1)` is emitted as `~q`. For 96-bit results, `hi` is canonicalized back to 32 bits.
+    pub fn emitPairDivModConstU32(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        a_lo: InstId,
+        a_hi: InstId,
+        bits: u16,
+        signed: bool,
+        kind: DivModKind,
+        d: u32,
+    ) Allocator.Error!PairVal {
+        assert(bits == 96 or bits == 128);
+        assert(d >= 1);
+
+        const zero = try self.addIconst(gpa, bb, .i64, 0);
+        if (d == 1) {
+            return switch (kind) {
+                .trunc, .floor, .ceil => .{ .lo = a_lo, .hi = a_hi },
+                .rem, .mod => .{ .lo = zero, .hi = zero },
+            };
+        }
+
+        const is_neg: ?InstId, const abs_lo: InstId, const abs_hi: InstId = if (!signed)
+            .{ null, a_lo, a_hi }
+        else blk: {
+            const neg = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a_hi, .b = zero } });
+            const neg_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_lo } });
+            const borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_lo, .b = zero } });
+            const borrow_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = borrow } });
+            const neg_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_hi } });
+            const neg_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = neg_hi0, .b = borrow_64 } });
+            const alo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = neg_lo, .f = a_lo } });
+            const ahi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = neg_hi, .f = a_hi } });
+            break :blk .{ neg, alo, ahi };
+        };
+
+        const dc = try self.addIconst(gpa, bb, .i64, d);
+        const c32 = try self.addIconst(gpa, bb, .i64, 32);
+        const mask32 = try self.addIconst(gpa, bb, .i64, 0xFFFF_FFFF);
+
+        const q_hi = try self.appendInst(gpa, bb, .div_u, .i64, .{ .bin = .{ .a = abs_hi, .b = dc } });
+        const r_hi = try self.appendInst(gpa, bb, .rem_u, .i64, .{ .bin = .{ .a = abs_hi, .b = dc } });
+
+        const lo_hi32 = try self.appendInst(gpa, bb, .shr_u, .i64, .{ .bin = .{ .a = abs_lo, .b = c32 } });
+        const r_hi_sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = r_hi, .b = c32 } });
+        const mid = try self.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = r_hi_sh, .b = lo_hi32 } });
+        const q_mid = try self.appendInst(gpa, bb, .div_u, .i64, .{ .bin = .{ .a = mid, .b = dc } });
+        const r_mid = try self.appendInst(gpa, bb, .rem_u, .i64, .{ .bin = .{ .a = mid, .b = dc } });
+
+        const lo_lo32 = try self.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = abs_lo, .b = mask32 } });
+        const r_mid_sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = r_mid, .b = c32 } });
+        const low = try self.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = r_mid_sh, .b = lo_lo32 } });
+        const q_low = try self.appendInst(gpa, bb, .div_u, .i64, .{ .bin = .{ .a = low, .b = dc } });
+        const rem_u = try self.appendInst(gpa, bb, .rem_u, .i64, .{ .bin = .{ .a = low, .b = dc } });
+
+        const q_mid_sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = q_mid, .b = c32 } });
+        const q_lo = try self.appendInst(gpa, bb, .bit_or, .i64, .{ .bin = .{ .a = q_mid_sh, .b = q_low } });
+
+        if (!signed) {
+            return switch (kind) {
+                .trunc, .floor => .{ .lo = q_lo, .hi = q_hi },
+                .rem, .mod => .{ .lo = rem_u, .hi = zero },
+                .ceil => blk: {
+                    const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = rem_u, .b = zero } });
+                    const inc = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = r_nz } });
+                    const q2_lo = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_lo, .b = inc } });
+                    const carry = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = q2_lo, .b = q_lo } });
+                    const carry_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = carry } });
+                    const q2_hi = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_hi, .b = carry_64 } });
+                    const out_hi = if (bits == 96) try self.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = q2_hi, .b = mask32 } }) else q2_hi;
+                    break :blk .{ .lo = q2_lo, .hi = out_hi };
+                },
+            };
+        }
+
+        const neg = is_neg.?;
+        const r_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = rem_u, .b = zero } });
+        switch (kind) {
+            .mod => {
+                // With `d > 0`, `mod(a, d)` is always in `[0, d - 1]`, so `hi` is unconditionally 0.
+                const do_adj = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = neg, .b = r_nz } });
+                const adj_r = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = dc, .b = rem_u } });
+                const out_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = do_adj, .t = adj_r, .f = rem_u } });
+                return .{ .lo = out_lo, .hi = zero };
+            },
+            .rem => {
+                const all_ones = try self.addIconst(gpa, bb, .i64, std.math.maxInt(u64));
+                const neg_r = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = rem_u } });
+                const out_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = neg_r, .f = rem_u } });
+                const neg_nz = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = neg, .b = r_nz } });
+                const out_hi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg_nz, .t = all_ones, .f = zero } });
+                return .{ .lo = out_lo, .hi = out_hi };
+            },
+            .trunc, .floor, .ceil => {
+                const q_neg_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = q_lo } });
+                const q_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = q_lo, .b = zero } });
+                const q_borrow_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = q_borrow } });
+                const q_neg_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = q_hi } });
+                const q_neg_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = q_neg_hi0, .b = q_borrow_64 } });
+
+                const raw_lo: InstId, const raw_hi: InstId = switch (kind) {
+                    .trunc => .{
+                        try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_lo, .f = q_lo } }),
+                        try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_hi, .f = q_hi } }),
+                    },
+                    .floor => blk: {
+                        // In two's complement, `-(q + 1) == ~q`.
+                        const all_ones = try self.addIconst(gpa, bb, .i64, std.math.maxInt(u64));
+                        const not_q_lo = try self.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = q_lo, .b = all_ones } });
+                        const not_q_hi = try self.appendInst(gpa, bb, .bit_xor, .i64, .{ .bin = .{ .a = q_hi, .b = all_ones } });
+                        const n_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = r_nz, .t = not_q_lo, .f = q_neg_lo } });
+                        const n_hi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = r_nz, .t = not_q_hi, .f = q_neg_hi } });
+                        break :blk .{
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_lo, .f = q_lo } }),
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_hi, .f = q_hi } }),
+                        };
+                    },
+                    .ceil => blk: {
+                        const inc = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = r_nz } });
+                        const p_lo = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_lo, .b = inc } });
+                        const carry = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_lo, .b = q_lo } });
+                        const carry_64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = carry } });
+                        const p_hi = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = q_hi, .b = carry_64 } });
+                        break :blk .{
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_lo, .f = p_lo } }),
+                            try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = q_neg_hi, .f = p_hi } }),
+                        };
+                    },
+                    else => unreachable,
+                };
+                const out_hi = if (bits == 96) blk: {
+                    const sh = try self.appendInst(gpa, bb, .shl, .i64, .{ .bin = .{ .a = raw_hi, .b = c32 } });
+                    break :blk try self.appendInst(gpa, bb, .shr_s, .i64, .{ .bin = .{ .a = sh, .b = c32 } });
+                } else raw_hi;
+                return .{ .lo = raw_lo, .hi = out_hi };
+            },
+        }
+    }
+
+    /// Result of `emitPairSafeMul`: the wrapped 96-bit or 128-bit product `(lo, hi)`
+    /// together with an `i1` overflow flag `ovf` that is true iff the true mathematical
+    /// product does not fit in the signed/unsigned `bits`-wide integer type.
+    pub const PairSafeMulResult = struct {
+        lo: InstId,
+        hi: InstId,
+        ovf: InstId,
+    };
+
+    /// Emits branchless 96/128-bit overflow-checked multiplication into `(lo, hi, ovf)`.
+    ///
+    /// Why: `Io.Threaded.{nanosecondsFromPosix,timestampFromPosix,nowPosix,now}` and
+    /// `Random.ChaCha.{init,refill,fill}` perform safety-checked `i96`/`u96`/`i128`/`u128`
+    /// multiplication under `-OReleaseSafe`. Lowering directly to 64-bit `mul` and `mul_hi_u`
+    /// avoids libcalls and lets `lowerSafeMul` emit a single `.trap` branch.
+    ///
+    /// How:
+    /// - For unsigned inputs, computes the exact 128-bit product `(lo, hi)` plus `ovf128`
+    ///   (true iff `a.hi != 0 && b.hi != 0`, either cross-term `mul_hi_u` is non-zero, or
+    ///   accumulating `mid_hi + p1 + p2` carries). For `u96`, also checks `hi >u 0xFFFF_FFFF`
+    ///   and masks `hi` to 32 bits so the result stays canonical.
+    /// - For signed inputs, takes 128-bit two's-complement unsigned magnitudes (which handles
+    ///   `MIN_I96`/`MIN_I128` without overflow), runs the exact unsigned product + `ovf128`,
+    ///   and checks `mag <= 2^(bits-1) - 1` (or `mag == 2^(bits-1)` when `neg`). Negating the
+    ///   magnitude when `neg` yields the exact canonicalized sign-extended `(lo, hi)` whenever
+    ///   `ovf` is false (including `0 * MIN_INT -> 0` and `1 * MIN_INT -> MIN_INT`).
+    pub fn emitPairSafeMul(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        a_lo: InstId,
+        a_hi: InstId,
+        b_lo: InstId,
+        b_hi: InstId,
+        bits: u16,
+        signed: bool,
+    ) Allocator.Error!PairSafeMulResult {
+        assert(bits == 96 or bits == 128);
+
+        const zero = try self.addIconst(gpa, bb, .i64, 0);
+
+        const a_neg: ?InstId, const b_neg: ?InstId, const ua_lo: InstId, const ua_hi: InstId, const ub_lo: InstId, const ub_hi: InstId = if (!signed)
+            .{ null, null, a_lo, a_hi, b_lo, b_hi }
+        else blk: {
+            const an = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a_hi, .b = zero } });
+            const an_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_lo } });
+            const a_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a_lo, .b = zero } });
+            const a_borrow64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = a_borrow } });
+            const an_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = a_hi } });
+            const an_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = an_hi0, .b = a_borrow64 } });
+            const alo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = an, .t = an_lo, .f = a_lo } });
+            const ahi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = an, .t = an_hi, .f = a_hi } });
+
+            const bn = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = b_hi, .b = zero } });
+            const bn_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = b_lo } });
+            const b_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b_lo, .b = zero } });
+            const b_borrow64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = b_borrow } });
+            const bn_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = b_hi } });
+            const bn_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = bn_hi0, .b = b_borrow64 } });
+            const blo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = bn, .t = bn_lo, .f = b_lo } });
+            const bhi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = bn, .t = bn_hi, .f = b_hi } });
+
+            break :blk .{ an, bn, alo, ahi, blo, bhi };
+        };
+
+        // Exact unsigned 128-bit product and overflow detection.
+        const lo = try self.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_lo } });
+        const mid_hi = try self.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_lo } });
+        const p1 = try self.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_hi } });
+        const p1_hi = try self.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = ua_lo, .b = ub_hi } });
+        const p2 = try self.appendInst(gpa, bb, .mul, .i64, .{ .bin = .{ .a = ua_hi, .b = ub_lo } });
+        const p2_hi = try self.appendInst(gpa, bb, .mul_hi_u, .i64, .{ .bin = .{ .a = ua_hi, .b = ub_lo } });
+
+        const hi1 = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = mid_hi, .b = p1 } });
+        const c1 = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi1, .b = mid_hi } });
+        const hi = try self.appendInst(gpa, bb, .add, .i64, .{ .bin = .{ .a = hi1, .b = p2 } });
+        const c2 = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi, .b = hi1 } });
+
+        const a_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = ua_hi, .b = zero } });
+        const b_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = ub_hi, .b = zero } });
+        const both_hi_nz = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = a_hi_nz, .b = b_hi_nz } });
+        const p1_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p1_hi, .b = zero } });
+        const p2_hi_nz = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p2_hi, .b = zero } });
+
+        const ovf_a = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = both_hi_nz, .b = p1_hi_nz } });
+        const ovf_b = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = p2_hi_nz, .b = c1 } });
+        const ovf_c = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf_a, .b = ovf_b } });
+        const ovf128 = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf_c, .b = c2 } });
+
+        if (!signed) {
+            if (bits == 128) {
+                return .{ .lo = lo, .hi = hi, .ovf = ovf128 };
+            }
+            const mask32 = try self.addIconst(gpa, bb, .i64, 0xFFFF_FFFF);
+            const hi_oob = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = hi, .b = mask32 } });
+            const ovf96 = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf128, .b = hi_oob } });
+            const res_hi = try self.appendInst(gpa, bb, .bit_and, .i64, .{ .bin = .{ .a = hi, .b = mask32 } });
+            return .{ .lo = lo, .hi = res_hi, .ovf = ovf96 };
+        }
+
+        const neg = try self.appendInst(gpa, bb, .bit_xor, .i1, .{ .bin = .{ .a = a_neg.?, .b = b_neg.? } });
+        const sign_bit_hi_val: u64 = if (bits == 96) (@as(u64, 1) << 31) else (@as(u64, 1) << 63);
+        const sign_bit_hi = try self.addIconst(gpa, bb, .i64, sign_bit_hi_val);
+
+        const mag_hi_lt = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = hi, .b = sign_bit_hi } });
+        const mag_hi_eq = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = hi, .b = sign_bit_hi } });
+        const mag_lo_z = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = lo, .b = zero } });
+        const is_min_mag = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = mag_hi_eq, .b = mag_lo_z } });
+        const is_min_signed = try self.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = neg, .b = is_min_mag } });
+        const fits_mag = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = mag_hi_lt, .b = is_min_signed } });
+        const c_false = try self.addIconst(gpa, bb, .i1, 0);
+        const mag_signed_ovf = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = fits_mag, .b = c_false } });
+        const ovf = try self.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = ovf128, .b = mag_signed_ovf } });
+
+        // Re-apply sign via two's complement negation; when `ovf` is false, `i96` results are
+        // already properly sign-extended in bits `[32, 63]` of `res_hi`.
+        const n_lo = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = lo } });
+        const n_borrow = try self.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = lo, .b = zero } });
+        const n_borrow64 = try self.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = n_borrow } });
+        const n_hi0 = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = zero, .b = hi } });
+        const n_hi = try self.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = n_hi0, .b = n_borrow64 } });
+
+        const res_lo = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_lo, .f = lo } });
+        const res_hi = try self.appendInst(gpa, bb, .select, .i64, .{ .select = .{ .cond = neg, .t = n_hi, .f = hi } });
+        return .{ .lo = res_lo, .hi = res_hi, .ovf = ovf };
+    }
+
     /// Calls `cb(ctx, operand_id)` for every SSA `InstId` operand read by `inst`.
     pub fn forEachOperand(
         self: *const Func,
@@ -880,17 +1544,74 @@ pub const Func = struct {
         comptime cb: fn (@TypeOf(ctx), InstId) E!void,
     ) E!void {
         switch (inst.op) {
-            .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+            .block_param,
+            .iconst,
+            .fconst,
+            .vzero,
+            .undef,
+            .stack_addr,
+            .sym_addr,
+            .tls_addr,
+            .arg_addr,
+            .call_arg_addr,
+            .ret_addr,
+            .a64_isb,
+            .gpu_builtin,
+            .gpu_push_const,
+            .gpu_shared_ptr,
+            .gpu_barrier,
+            .gpu_cp_async_ctl,
+            .trap,
+            .unreach,
+            => {},
+            .gpu_subgroup => try cb(ctx, inst.data.gpu_subgroup.a),
+            .gpu_mma => {
+                for (self.extraInsts(inst.data.gpu_mma.args)) |arg| {
+                    try cb(ctx, arg);
+                }
+            },
+            .gpu_mma_extract => try cb(ctx, inst.data.gpu_mma_extract.mma),
+            .gpu_cp_async => {
+                try cb(ctx, inst.data.gpu_cp_async.dst_shared);
+                try cb(ctx, inst.data.gpu_cp_async.src_global);
+            },
+            .gpu_ldmatrix => try cb(ctx, inst.data.gpu_ldmatrix.ptr),
+            .gpu_ldmatrix_extract => try cb(ctx, inst.data.gpu_ldmatrix_extract.tok),
+            .gpu_atomic => {
+                try cb(ctx, inst.data.gpu_atomic.ptr);
+                try cb(ctx, inst.data.gpu_atomic.val);
+            },
+            .atomic_rmw => {
+                try cb(ctx, inst.data.atomic_rmw.ptr);
+                try cb(ctx, inst.data.atomic_rmw.val);
+            },
+            .atomic_cmpxchg => {
+                try cb(ctx, inst.data.atomic_cmpxchg.ptr);
+                try cb(ctx, inst.data.atomic_cmpxchg.expected);
+                try cb(ctx, inst.data.atomic_cmpxchg.new_val);
+            },
             .neg,
             .bit_not,
+            .asm_barrier,
+            .a64_xpaclri,
+            .a64_capture_context,
+            .a64_aesmc,
+            .a64_aesimc,
             .clz,
             .ctz,
             .popcnt,
             .bswap,
+            .bit_reverse,
             .vmovemask,
             .fneg,
             .fabs,
             .fsqrt,
+            .ffloor,
+            .fceil,
+            .ftrunc,
+            .fround,
+            .fround_even,
+            .fexp,
             .zext,
             .sext,
             .trunc,
@@ -900,10 +1621,18 @@ pub const Func = struct {
             .float_to_int_s,
             .float_to_int_u,
             .float_cast,
+            .f16_to_f32,
             .ptr_to_int,
             .int_to_ptr,
             .call_ret2,
             => try cb(ctx, inst.data.un.a),
+            .a64_sha256su0,
+            .a64_aese,
+            .a64_aesd,
+            .a64_pmull,
+            .a64_pmull2,
+            .a64_tbl,
+            .a64_ext12,
             .add,
             .sub,
             .mul,
@@ -928,6 +1657,7 @@ pub const Func = struct {
             .fdiv,
             .fmin,
             .fmax,
+            .gpu_pack_f16x2,
             => {
                 try cb(ctx, inst.data.bin.a);
                 try cb(ctx, inst.data.bin.b);
@@ -970,12 +1700,13 @@ pub const Func = struct {
                 try cb(ctx, inst.data.bin.a);
                 try cb(ctx, inst.data.bin.b);
             },
+            .vshift_imm => try cb(ctx, inst.data.vshift_imm.a),
             .select => {
                 try cb(ctx, inst.data.select.cond);
                 try cb(ctx, inst.data.select.t);
                 try cb(ctx, inst.data.select.f);
             },
-            .fma => {
+            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 try cb(ctx, inst.data.fma.a);
                 try cb(ctx, inst.data.fma.b);
                 try cb(ctx, inst.data.fma.c);

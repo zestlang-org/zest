@@ -95,6 +95,12 @@ pub fn writeFunc(
             try w.writeAll("\n");
         }
     }
+    if (func.gpu_shared_slots.items.len > 0) {
+        try w.writeAll("  gpu_shared_slots:\n");
+        for (func.gpu_shared_slots.items, 0..) |slot, si| {
+            try w.print("    sh{d}: [{d}]{s} align={d}\n", .{ si, slot.len, @tagName(slot.elem_ty), slot.alignment });
+        }
+    }
 
     for (func.blocks.items, 0..) |*blk, bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
@@ -233,6 +239,12 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.bin.b);
         },
+        .vshift_imm => {
+            const vs = inst.data.vshift_imm;
+            try w.print(" .{s}.{s} ", .{ @tagName(vs.op), @tagName(vs.elem) });
+            try writeInstId(w, vs.a);
+            try w.print(", {d}", .{vs.amt});
+        },
         .stack_addr => {
             try w.writeAll(" ");
             try writeSlotId(w, inst.data.slot_off.slot);
@@ -240,14 +252,19 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
                 try w.print("+{d}", .{inst.data.slot_off.off});
             }
         },
-        .sym_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
+        .sym_addr, .tls_addr => {
+            try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id });
+            if (inst.data.sym.is_extern) try w.writeAll(" extern");
+        },
         .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
+        .ret_addr, .a64_isb => {},
         .load => {
             try w.writeAll(" [");
             try writeInstId(w, inst.data.load.ptr);
             try writeSignedOff(w, inst.data.load.off);
             try w.print("] align={d}", .{inst.data.load.flags.alignment()});
+            if (inst.data.load.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(inst.data.load.flags.addr_space)});
             if (inst.data.load.flags.is_volatile) try w.writeAll(" volatile");
             if (inst.data.load.flags.is_atomic) try w.writeAll(" atomic");
         },
@@ -258,6 +275,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll("], ");
             try writeInstId(w, inst.data.store.val);
             try w.print(" align={d}", .{inst.data.store.flags.alignment()});
+            if (inst.data.store.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(inst.data.store.flags.addr_space)});
             if (inst.data.store.flags.is_volatile) try w.writeAll(" volatile");
             if (inst.data.store.flags.is_atomic) try w.writeAll(" atomic");
         },
@@ -274,13 +292,23 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         },
         .neg,
         .bit_not,
+        .asm_barrier,
+        .a64_xpaclri,
+        .a64_capture_context,
         .clz,
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
+        .fexp,
         .zext,
         .sext,
         .trunc,
@@ -290,13 +318,23 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .float_to_int_s,
         .float_to_int_u,
         .float_cast,
+        .f16_to_f32,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.un.a);
         },
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -321,6 +359,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.bin.a);
@@ -347,13 +386,85 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.select.f);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.fma.a);
             try w.writeAll(", ");
             try writeInstId(w, inst.data.fma.b);
             try w.writeAll(", ");
             try writeInstId(w, inst.data.fma.c);
+        },
+        .gpu_builtin => try w.print(" {s}", .{@tagName(inst.data.gpu_builtin)}),
+        .gpu_push_const => try w.print(" +{d}", .{inst.data.gpu_push_const}),
+        .gpu_shared_ptr => {
+            try w.print(" sh{d}", .{inst.data.slot_off.slot.index()});
+            if (inst.data.slot_off.off != 0) try w.print("+{d}", .{inst.data.slot_off.off});
+        },
+        .gpu_barrier => try w.print(" {s}", .{@tagName(inst.data.gpu_barrier)}),
+        .gpu_subgroup => {
+            try w.print(" {s} ", .{@tagName(inst.data.gpu_subgroup.op)});
+            try writeInstId(w, inst.data.gpu_subgroup.a);
+        },
+        .gpu_mma => {
+            try w.print(" {s} (", .{@tagName(inst.data.gpu_mma.kind)});
+            for (func.extraInsts(inst.data.gpu_mma.args), 0..) |aid, idx| {
+                if (idx > 0) try w.writeAll(", ");
+                try writeInstId(w, aid);
+            }
+            try w.writeAll(")");
+        },
+        .gpu_mma_extract => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.gpu_mma_extract.mma);
+            try w.print("[{d}]", .{inst.data.gpu_mma_extract.lane});
+        },
+        .gpu_cp_async => {
+            const cp = inst.data.gpu_cp_async;
+            try w.print(" {s} [", .{@tagName(cp.mode)});
+            try writeInstId(w, cp.dst_shared);
+            try w.writeAll("], [");
+            try writeInstId(w, cp.src_global);
+            try w.writeAll("]");
+        },
+        .gpu_cp_async_ctl => {
+            const ctl = inst.data.gpu_cp_async_ctl;
+            try w.print(" {s}", .{@tagName(ctl.op)});
+            if (ctl.op == .wait_group) try w.print(" {d}", .{ctl.count});
+        },
+        .gpu_ldmatrix => {
+            const lm = inst.data.gpu_ldmatrix;
+            try w.print(" {s} [", .{@tagName(lm.kind)});
+            try writeInstId(w, lm.ptr);
+            try w.writeAll("]");
+        },
+        .gpu_ldmatrix_extract => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.gpu_ldmatrix_extract.tok);
+            try w.print("[{d}]", .{inst.data.gpu_ldmatrix_extract.lane});
+        },
+        .gpu_atomic => {
+            const at = inst.data.gpu_atomic;
+            try w.print(" {s} [", .{@tagName(at.op)});
+            try writeInstId(w, at.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, at.val);
+            if (at.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(at.flags.addr_space)});
+        },
+        .atomic_rmw => {
+            const at = inst.data.atomic_rmw;
+            try w.print(" {s} [", .{@tagName(at.op)});
+            try writeInstId(w, at.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, at.val);
+        },
+        .atomic_cmpxchg => {
+            const cx = inst.data.atomic_cmpxchg;
+            try w.print(" {s} [", .{if (cx.is_weak) "weak" else "strong"});
+            try writeInstId(w, cx.ptr);
+            try w.writeAll("], ");
+            try writeInstId(w, cx.expected);
+            try w.writeAll(", ");
+            try writeInstId(w, cx.new_val);
         },
         .call => {
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });

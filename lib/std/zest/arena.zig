@@ -1,7 +1,7 @@
 //! First-class, data-oriented, chunked bump allocator (`std.zest.Arena`) with
 //! compile-time scope-bound borrows in Core `.zest` (`-fzest`).
 //!
-//! Why: Request handlers, parsers, and Winnow-lifted C context pools need O(1)
+//! Why: Request handlers, parsers, and translated C context pools need O(1)
 //! bump allocation and O(1) bulk `reset()` / `deinit()` without paying per-object
 //! free overhead or risking use-after-reset / use-after-deinit bugs.
 //!

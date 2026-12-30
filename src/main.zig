@@ -73,13 +73,13 @@ var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 var stdout_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 
 const normal_usage =
-    \\Usage: zig [command] [options]
+    \\Usage: zest [command] [options]
     \\
     \\Commands:
     \\
     \\  build            Build project from build.zig
     \\  fetch            Copy a package into global cache and print its hash
-    \\  init             Initialize a Zig package in the current directory
+    \\  init             Initialize a Zest package in the current directory
     \\
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
@@ -90,30 +90,34 @@ const normal_usage =
     \\  run              Create executable and run immediately
     \\
     \\  ast-check        Look for simple compile errors in any set of files
-    \\  fmt              Reformat Zig source into canonical form
+    \\  cache            Inspect, clean, or LRU-prune build caches
+    \\  doctor           Check toolchain, async I/O, cache, workspace, and GPU health
+    \\  explain          Explain a Zest diagnostic code with before/after fixes
+    \\  fmt              Reformat Zest/Zig source into canonical form
     \\  lsp              Start Zest Language Server (JSON-RPC 2.0 over stdio)
     \\  reduce           Minimize a bug report
-    \\  translate-c      Convert C code to Zig code
-    \\  translate-cpp    Convert C++ code to Zig code
+    \\  translate-c      Convert C code to Zest/Zig code
+    \\  translate-cpp    Convert C++ code to Zest/Zig code
     \\
     \\  ar               Combine object files into static archive
-    \\  cc               Use Zig as a drop-in C compiler
-    \\  c++              Use Zig as a drop-in C++ compiler
-    \\  dlltool          Use Zig as a drop-in dlltool.exe
-    \\  lib              Use Zig as a drop-in lib.exe
+    \\  cc               Use Zest as a drop-in C compiler
+    \\  c++              Use Zest as a drop-in C++ compiler
+    \\  dlltool          Use Zest as a drop-in dlltool.exe
+    \\  lib              Use Zest as a drop-in lib.exe
     \\  objcopy          Manipulate executables and relocatables
     \\  objdump          Print information about executables and relocatables
-    \\  ranlib           Use Zig as a drop-in ranlib
-    \\  rc               Use Zig as a drop-in rc.exe
+    \\  ranlib           Use Zest as a drop-in ranlib
+    \\  rc               Use Zest as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
-    \\  cache-cat        Print a zig-cache manifest file as zon
+    \\  cache-cat        Print a cache manifest file as zon
     \\  std              View standard library documentation in a browser
     \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
+    \\  update           Update Zest toolchain from GitHub Releases
     \\  version          Print version number and exit
-    \\  zen              Print Zen of Zig and exit
+    \\  zen              Print Zen of Zest and exit
     \\
     \\General Options:
     \\
@@ -263,12 +267,16 @@ const Cmd = enum {
     @"translate-c",
     @"translate-cpp",
     rc,
+    cache,
+    doctor,
+    explain,
     fmt,
     lsp,
     objcopy,
     objdump,
     std,
     targets,
+    update,
     version,
     env,
     reduce,
@@ -410,6 +418,18 @@ fn mainArgs(
                 .server = use_server,
             });
         },
+        .cache => {
+            dev.check(.cache_command);
+            return @import("zest_cache.zig").run(gpa, arena, io, cmd_args, environ_map);
+        },
+        .doctor => {
+            dev.check(.doctor_command);
+            return @import("zest_doctor.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
+        },
+        .explain => {
+            dev.check(.explain_command);
+            return @import("zest_diag_catalog.zig").run(gpa, io, cmd_args);
+        },
         .fmt => {
             dev.check(.fmt_command);
             return @import("fmt.zig").run(gpa, arena, io, cmd_args);
@@ -417,6 +437,10 @@ fn mainArgs(
         .lsp => {
             dev.check(.lsp_command);
             return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map);
+        },
+        .update => {
+            dev.check(.update_command);
+            return @import("zest_update.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
         },
         .objcopy => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
@@ -532,13 +556,13 @@ fn mainArgs(
 }
 
 const compile_usage =
-    \\Usage: zig build-exe   [options] [files]
-    \\       zig build-lib   [options] [files]
-    \\       zig build-obj   [options] [files]
-    \\       zig check       [options] [files]
-    \\       zig test        [options] [files]
-    \\       zig run         [options] [files] [-- [args]]
-    \\       zig translate-c [options] [file]
+    \\Usage: zest build-exe   [options] [files]
+    \\       zest build-lib   [options] [files]
+    \\       zest build-obj   [options] [files]
+    \\       zest check       [options] [files]
+    \\       zest test        [options] [files]
+    \\       zest run         [options] [files] [-- [args]]
+    \\       zest translate-c [options] [file]
     \\
     \\Supported file types:
     \\                         .zig    Zig source code
@@ -969,8 +993,8 @@ fn buildOutputType(
     var version: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
     var have_version = false;
     var compatibility_version: ?std.SemanticVersion = null;
-    var function_sections = false;
-    var data_sections = false;
+    var function_sections: ?bool = null;
+    var data_sections: ?bool = null;
     var listen: Listen = .none;
     var debug_compile_errors = false;
     var debug_incremental = false;
@@ -3426,6 +3450,14 @@ fn buildOutputType(
     });
     defer dirs.deinit(io);
 
+    // Opportunistic rate-limited auto-prune (at most once per hour; ZEST_CACHE_MAX_GB=0 disables).
+    if (dirs.local_cache.path) |lp| {
+        @import("zest_cache.zig").autoPruneIfDue(gpa, io, environ_map, lp);
+    }
+    if (dirs.global_cache.path) |gp| {
+        @import("zest_cache.zig").autoPruneIfDue(gpa, io, environ_map, gp);
+    }
+
     if (linker_optimization) |o| warn("ignoring deprecated linker optimization setting {q}", .{o});
 
     create_module.dirs = dirs;
@@ -5675,7 +5707,7 @@ fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
 }
 
 const usage_ast_check =
-    \\Usage: zig ast-check [file]
+    \\Usage: zest ast-check [file]
     \\
     \\    Given a .zig source file or .zon file, reports any compile errors
     \\    that can be ascertained on the basis of the source code alone,
@@ -5754,7 +5786,8 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
         break :mode .zig;
     };
 
-    const tree = try Ast.parse(arena, source, .{ .mode = mode });
+    const is_zest = if (zig_source_path) |path| mem.endsWith(u8, path, ".zest") else false;
+    const tree = try Ast.parse(arena, source, .{ .mode = mode, .is_zest = is_zest });
 
     var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout_bw = &stdout_writer.interface;

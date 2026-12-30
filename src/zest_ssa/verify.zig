@@ -56,6 +56,15 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
             return error.InvalidSlotRef;
         }
     }
+    if (func.gpu_shared_slots.items.len >= std.math.maxInt(u32)) return error.InvalidSlotRef;
+    for (func.gpu_shared_slots.items) |slot| {
+        if (slot.len == 0 or slot.elem_ty == .void or slot.elem_ty.isVector()) {
+            return error.InvalidSlotRef;
+        }
+        if (slot.alignment == 0 or !std.math.isPowerOfTwo(slot.alignment)) {
+            return error.InvalidSlotRef;
+        }
+    }
 
     const num_blocks = func.blocks.items.len;
     const num_insts = func.insts.items.len;
@@ -171,6 +180,7 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                 inst_pos: []const u32,
                 use_bb: BlockId,
                 use_pos: u32,
+                use_op: ir.Opcode,
                 is_reachable: bool,
                 num_insts: usize,
             };
@@ -180,6 +190,7 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                 .inst_pos = inst_pos,
                 .use_bb = bb,
                 .use_pos = use_pos,
+                .use_op = inst.op,
                 .is_reachable = is_reachable,
                 .num_insts = num_insts,
             };
@@ -191,6 +202,9 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                     if (def_pos == std.math.maxInt(u32)) return error.InvalidInstRef;
                     const def = c.func.instConst(op_id);
                     if (def.ty == .void) return error.VoidValueUse;
+                    // Opaque `.gpu_mma` / `.gpu_ldmatrix` tokens may only be consumed by their matching extract op.
+                    if (def.op == .gpu_mma and c.use_op != .gpu_mma_extract) return error.TypeMismatch;
+                    if (def.op == .gpu_ldmatrix and c.use_op != .gpu_ldmatrix_extract) return error.TypeMismatch;
                     if (!c.is_reachable) return;
                     if (!c.cfg.isReachable(def.block)) return error.UseDoesNotDominate;
                     if (def.block == c.use_bb) {
@@ -218,7 +232,9 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
                             return error.BlockArgCountMismatch;
                         }
                         for (edge_args, target_blk.params.items) |arg_id, param_id| {
-                            if (c.func.instConst(arg_id).ty != c.func.instConst(param_id).ty) {
+                            const arg_inst = c.func.instConst(arg_id);
+                            if (arg_inst.op == .gpu_mma or arg_inst.op == .gpu_ldmatrix) return error.TypeMismatch;
+                            if (arg_inst.ty != c.func.instConst(param_id).ty) {
                                 return error.BlockArgTypeMismatch;
                             }
                         }
@@ -270,7 +286,14 @@ fn verifyExtraBounds(func: *const Func, inst: *const Inst, num_blocks: usize) Ve
                 try checkExtraRange(func, c.args);
             }
         },
-        .call, .call_indirect => try checkExtraRange(func, inst.data.call.args),
+        .call => {
+            if (inst.data.call.sym_kind == .extern_sym and inst.data.call.sym_id >= func.extern_syms.items.len) {
+                return error.InvalidInstRef;
+            }
+            try checkExtraRange(func, inst.data.call.args);
+        },
+        .call_indirect => try checkExtraRange(func, inst.data.call.args),
+        .gpu_mma => try checkExtraRange(func, inst.data.gpu_mma.args),
         .ret => try checkExtraRange(func, inst.data.ret.vals),
         else => {},
     }
@@ -370,6 +393,16 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.TypeMismatch;
             }
         },
+        .vshift_imm => {
+            const vs = inst.data.vshift_imm;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vs.a).ty != inst.ty) return error.TypeMismatch;
+            switch (vs.elem) {
+                .i16, .i32, .i64 => {},
+                else => return error.TypeMismatch,
+            }
+            if (vs.amt >= vs.elem.bitWidth()) return error.InvalidImmediate;
+        },
         .undef => {
             if (inst.ty == .void) return error.TypeMismatch;
         },
@@ -383,9 +416,34 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.data.sym.kind == .uav and inst.data.sym.id >= func.uavs.items.len) {
                 return error.InvalidInstRef;
             }
+            if (inst.data.sym.kind == .lazy_sym and inst.data.sym.id >= func.lazy_syms.items.len) {
+                return error.InvalidInstRef;
+            }
+            if (inst.data.sym.kind == .extern_sym and inst.data.sym.id >= func.extern_syms.items.len) {
+                return error.InvalidInstRef;
+            }
         },
-        .arg_addr, .call_arg_addr => {
+        .tls_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;
+            if (inst.data.sym.kind != .nav) return error.InvalidInstRef;
+        },
+        .arg_addr, .call_arg_addr, .ret_addr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+        },
+        .a64_isb => {
+            if (inst.ty != .void) return error.TypeMismatch;
+        },
+        .asm_barrier => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty == .void) return error.TypeMismatch;
+        },
+        .a64_xpaclri => {
+            if (inst.ty != .i64 and inst.ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
+        },
+        .a64_capture_context => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != .ptr) return error.TypeMismatch;
         },
         .load => {
             if (inst.ty == .void) return error.TypeMismatch;
@@ -441,7 +499,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.b).ty != inst.ty) return error.TypeMismatch;
         },
-        .neg, .bit_not, .clz, .ctz, .popcnt, .bswap => {
+        .neg, .bit_not, .clz, .ctz, .popcnt, .bswap, .bit_reverse => {
             if (!inst.ty.isInt()) return error.TypeMismatch;
             if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
         },
@@ -455,9 +513,19 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.b).ty != inst.ty) return error.TypeMismatch;
         },
-        .fneg, .fabs, .fsqrt => {
+        .fneg, .fabs, .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even, .fexp => {
             if (!inst.ty.isFloat()) return error.TypeMismatch;
             if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
+        },
+        .f16_to_f32 => {
+            if (inst.ty != .f32) return error.TypeMismatch;
+            const aty = func.instConst(inst.data.un.a).ty;
+            if (aty != .i16 and aty != .i32) return error.TypeMismatch;
+        },
+        .gpu_pack_f16x2 => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != .f32) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != .f32) return error.TypeMismatch;
         },
         .icmp => {
             if (inst.ty != .i1) return error.TypeMismatch;
@@ -477,6 +545,21 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.select.cond).ty != .i1) return error.TypeMismatch;
             if (func.instConst(inst.data.select.t).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.select.f).ty != inst.ty) return error.TypeMismatch;
+        },
+        .a64_aesmc, .a64_aesimc => {
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != .v128) return error.TypeMismatch;
+        },
+        .a64_sha256su0, .a64_aese, .a64_aesd, .a64_pmull, .a64_pmull2, .a64_tbl, .a64_ext12 => {
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != .v128) return error.TypeMismatch;
+        },
+        .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.a).ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.b).ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.c).ty != .v128) return error.TypeMismatch;
         },
         .fma => {
             if (!inst.ty.isFloat()) return error.TypeMismatch;
@@ -521,6 +604,110 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .int_to_ptr => {
             if (!func.instConst(inst.data.un.a).ty.isInt()) return error.TypeMismatch;
             if (inst.ty != .ptr) return error.TypeMismatch;
+        },
+        .gpu_builtin => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+        },
+        .gpu_push_const => {
+            if (inst.ty == .void or inst.ty.isVector()) return error.TypeMismatch;
+        },
+        .gpu_shared_ptr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            const slot = inst.data.slot_off.slot;
+            if (slot == .none or slot.index() >= func.gpu_shared_slots.items.len) return error.InvalidSlotRef;
+        },
+        .gpu_barrier => {
+            if (inst.ty != .void) return error.TypeMismatch;
+        },
+        .gpu_subgroup => {
+            const sg = inst.data.gpu_subgroup;
+            const src_ty = func.instConst(sg.a).ty;
+            if (src_ty != inst.ty) return error.TypeMismatch;
+            switch (sg.op) {
+                .fadd, .fmax, .fmin => if (!inst.ty.isFloat()) return error.TypeMismatch,
+                .quad_add, .quad_max => if (inst.ty != .f32) return error.TypeMismatch,
+                .iadd, .smax, .umax => if (!inst.ty.isInt() or inst.ty == .i1 or inst.ty == .i128) return error.TypeMismatch,
+                .broadcast_first => if (inst.ty == .void or inst.ty.isVector() or inst.ty == .ptr) return error.TypeMismatch,
+            }
+        },
+        .gpu_mma => {
+            if (inst.ty != .i64) return error.TypeMismatch;
+            const args = func.extraInsts(inst.data.gpu_mma.args);
+            switch (inst.data.gpu_mma.kind) {
+                .m16n8k16_f16_f32 => {
+                    if (args.len != 10) return error.TypeMismatch;
+                    for (args[0..6]) |aid| {
+                        if (func.instConst(aid).ty != .i32) return error.TypeMismatch;
+                    }
+                    for (args[6..10]) |cid| {
+                        if (func.instConst(cid).ty != .f32) return error.TypeMismatch;
+                    }
+                },
+            }
+        },
+        .gpu_mma_extract => {
+            const ex = inst.data.gpu_mma_extract;
+            if (inst.ty != .f32 or ex.lane >= 4) return error.TypeMismatch;
+            if (func.instConst(ex.mma).op != .gpu_mma) return error.TypeMismatch;
+        },
+        .gpu_cp_async => {
+            const cp = inst.data.gpu_cp_async;
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(cp.dst_shared).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(cp.src_global).ty != .ptr) return error.TypeMismatch;
+        },
+        .gpu_cp_async_ctl => {
+            const ctl = inst.data.gpu_cp_async_ctl;
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (ctl.op == .commit_group and ctl.count != 0) return error.TypeMismatch;
+        },
+        .gpu_ldmatrix => {
+            const lm = inst.data.gpu_ldmatrix;
+            if (inst.ty != .i64) return error.TypeMismatch;
+            if (func.instConst(lm.ptr).ty != .ptr) return error.TypeMismatch;
+        },
+        .gpu_ldmatrix_extract => {
+            const ex = inst.data.gpu_ldmatrix_extract;
+            if (inst.ty != .i32) return error.TypeMismatch;
+            const tok_inst = func.instConst(ex.tok);
+            if (tok_inst.op != .gpu_ldmatrix) return error.TypeMismatch;
+            if (ex.lane >= tok_inst.data.gpu_ldmatrix.kind.numRegs()) return error.TypeMismatch;
+        },
+        .gpu_atomic => {
+            const at = inst.data.gpu_atomic;
+            if (func.instConst(at.ptr).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(at.val).ty != inst.ty) return error.TypeMismatch;
+            switch (inst.ty) {
+                .i32, .i64 => {},
+                else => return error.TypeMismatch,
+            }
+            if (at.flags.addr_space != .generic and at.flags.addr_space != .global and at.flags.addr_space != .shared) {
+                return error.TypeMismatch;
+            }
+        },
+        .atomic_rmw => {
+            const at = inst.data.atomic_rmw;
+            if (func.instConst(at.ptr).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(at.val).ty != inst.ty) return error.TypeMismatch;
+            switch (inst.ty) {
+                .i8, .i16, .i32, .i64 => {},
+                .ptr => if (at.op != .xchg) return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            }
+            if (!at.flags.is_atomic) return error.TypeMismatch;
+            if (at.flags.alignment() < inst.ty.byteSize(func.target)) return error.TypeMismatch;
+        },
+        .atomic_cmpxchg => {
+            const cx = inst.data.atomic_cmpxchg;
+            if (func.instConst(cx.ptr).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(cx.expected).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(cx.new_val).ty != inst.ty) return error.TypeMismatch;
+            switch (inst.ty) {
+                .i8, .i16, .i32, .i64, .ptr => {},
+                else => return error.TypeMismatch,
+            }
+            if (!cx.flags.is_atomic) return error.TypeMismatch;
+            if (cx.flags.alignment() < inst.ty.byteSize(func.target)) return error.TypeMismatch;
         },
         .call => {},
         .call_indirect => {

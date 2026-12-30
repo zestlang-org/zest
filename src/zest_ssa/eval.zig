@@ -93,6 +93,20 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
             const bits = inst.ty.bitSize(func.target);
             switch (inst.op) {
                 .iconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
+                .fconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
+                .fadd => {
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => @as(u32, @bitCast(
+                            @as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.bin.a.index()])))) +
+                                @as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.bin.b.index()])))),
+                        )),
+                        .f64 => @bitCast(
+                            @as(f64, @bitCast(vals[inst.data.bin.a.index()])) +
+                                @as(f64, @bitCast(vals[inst.data.bin.b.index()])),
+                        ),
+                        else => unreachable,
+                    };
+                },
                 .add => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()], bits),
                 .sub => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] -% vals[inst.data.bin.b.index()], bits),
                 .mul => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] *% vals[inst.data.bin.b.index()], bits),
@@ -101,6 +115,12 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const ub = maskBits(vals[inst.data.bin.b.index()], bits);
                     const p: u128 = @as(u128, ua) * @as(u128, ub);
                     vals[iid.index()] = maskBits(@truncate(p >> @intCast(bits)), bits);
+                },
+                .mul_hi_s => {
+                    const sa = sextBits(vals[inst.data.bin.a.index()], bits);
+                    const sb = sextBits(vals[inst.data.bin.b.index()], bits);
+                    const p: i128 = @as(i128, sa) * @as(i128, sb);
+                    vals[iid.index()] = maskBits(@bitCast(@as(i64, @truncate(p >> @intCast(bits)))), bits);
                 },
                 .div_u => {
                     const ua = maskBits(vals[inst.data.bin.a.index()], bits);
@@ -192,6 +212,17 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                         16 => @byteSwap(@as(u16, @truncate(v))),
                         32 => @byteSwap(@as(u32, @truncate(v))),
                         64 => @byteSwap(v),
+                        else => unreachable,
+                    };
+                },
+                .bit_reverse => {
+                    const v = vals[inst.data.un.a.index()];
+                    vals[iid.index()] = switch (bits) {
+                        1 => v & 1,
+                        8 => @bitReverse(@as(u8, @truncate(v))),
+                        16 => @bitReverse(@as(u16, @truncate(v))),
+                        32 => @bitReverse(@as(u32, @truncate(v))),
+                        64 => @bitReverse(v),
                         else => unreachable,
                     };
                 },
@@ -336,11 +367,42 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                         else => unreachable,
                     }
                 },
+                .memset => {
+                    const dst: usize = @intCast(vals[inst.data.mem_op.dst.index()]);
+                    const byte: u8 = @truncate(vals[inst.data.mem_op.src_or_byte.index()]);
+                    const len: usize = @intCast(vals[inst.data.mem_op.len.index()]);
+                    @memset(@as([*]u8, @ptrFromInt(dst))[0..len], byte);
+                },
                 .stack_addr => {
                     const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
                     vals[iid.index()] = base;
                 },
-                .trap, .unreach => return .trapped,
+                .int_to_float_s => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const src_bits = src_ty.bitSize(func.target);
+                    const s: i64 = sextBits(vals[inst.data.un.a.index()], src_bits);
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => @as(u32, @bitCast(@as(f32, @floatFromInt(s)))),
+                        .f64 => @bitCast(@as(f64, @floatFromInt(s))),
+                        else => unreachable,
+                    };
+                },
+                .int_to_float_u => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const src_bits = src_ty.bitSize(func.target);
+                    const u: u64 = maskBits(vals[inst.data.un.a.index()], src_bits);
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => @as(u32, @bitCast(@as(f32, @floatFromInt(u)))),
+                        .f64 => @bitCast(@as(f64, @floatFromInt(u))),
+                        else => unreachable,
+                    };
+                },
+                .f16_to_f32 => {
+                    const h_bits: u16 = @truncate(vals[inst.data.un.a.index()]);
+                    const h: f16 = @bitCast(h_bits);
+                    vals[iid.index()] = @as(u32, @bitCast(@as(f32, @floatCast(h))));
+                },
+                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_pack_f16x2, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
                 else => unreachable,
             }
         }

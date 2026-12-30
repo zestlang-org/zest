@@ -11,7 +11,7 @@ const DevEnv = @import("src/dev.zig").Env;
 const zest_version_util = @import("src/zest_version.zig");
 
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 1 };
-const zest_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
+const zest_version: std.SemanticVersion = .{ .major = 0, .minor = 3, .patch = 0 };
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
@@ -227,6 +227,13 @@ pub fn build(b: *std.Build) !void {
 
     const use_llvm = b.option(bool, "use-llvm", "Use the llvm backend");
     exe.use_llvm = use_llvm;
+    if (use_llvm == false) {
+        // Self-hosted / ZestSSA builds peak around ~1.5 GB (ReleaseFast) to ~2.1 GB
+        // (ReleaseSafe), far below LLVM's 12 GB upper bound. Declaring 4 GB lets
+        // 7.5-8 GB machines (such as GitHub `macos-15` runners and 8 GB MacBooks)
+        // build cleanly without failing the build runner's available-memory guard.
+        exe.step.max_rss = 4_000_000_000;
+    }
 
     if (no_bin) {
         b.getInstallStep().dependOn(&exe.step);
@@ -944,7 +951,8 @@ fn addCompilerMod(b: *std.Build, options: AddCompilerModOptions) *std.Build.Modu
 
 fn addCompilerStep(b: *std.Build, options: AddCompilerModOptions) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
-        .name = "zig",
+        .name = "zest",
+        .zig_lib_dir = b.path("lib"),
         // This number should never be raised. If the value is exceeded, then
         // it is considered a bug in the Zig project that building the
         // compiler takes more than 8G of memory.

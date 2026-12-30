@@ -1028,16 +1028,26 @@ fn replaceId(map: []const InstId, id: InstId) InstId {
 fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
     const inst = func.instPtr(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .tls_addr, .arg_addr, .call_arg_addr, .ret_addr, .a64_isb, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .trap, .unreach => {},
         .neg,
         .bit_not,
+        .asm_barrier,
+        .a64_xpaclri,
+        .a64_capture_context,
         .clz,
         .ctz,
         .popcnt,
         .bswap,
+        .bit_reverse,
         .fneg,
         .fabs,
         .fsqrt,
+        .ffloor,
+        .fceil,
+        .ftrunc,
+        .fround,
+        .fround_even,
+        .fexp,
         .zext,
         .sext,
         .trunc,
@@ -1047,12 +1057,22 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .float_to_int_s,
         .float_to_int_u,
         .float_cast,
+        .f16_to_f32,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
+        .a64_aesmc,
+        .a64_aesimc,
         => {
             inst.data.un.a = replaceId(map, inst.data.un.a);
         },
+        .a64_sha256su0,
+        .a64_aese,
+        .a64_aesd,
+        .a64_pmull,
+        .a64_pmull2,
+        .a64_tbl,
+        .a64_ext12,
         .add,
         .sub,
         .mul,
@@ -1076,6 +1096,7 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .fdiv,
         .fmin,
         .fmax,
+        .gpu_pack_f16x2,
         .ptr_add,
         => {
             inst.data.bin.a = replaceId(map, inst.data.bin.a);
@@ -1130,12 +1151,50 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.bin.a = replaceId(map, inst.data.bin.a);
             inst.data.bin.b = replaceId(map, inst.data.bin.b);
         },
+        .vshift_imm => {
+            inst.data.vshift_imm.a = replaceId(map, inst.data.vshift_imm.a);
+        },
+        .gpu_subgroup => {
+            inst.data.gpu_subgroup.a = replaceId(map, inst.data.gpu_subgroup.a);
+        },
+        .gpu_mma => {
+            for (func.extraInstsMut(inst.data.gpu_mma.args)) |*arg| {
+                arg.* = replaceId(map, arg.*);
+            }
+        },
+        .gpu_mma_extract => {
+            inst.data.gpu_mma_extract.mma = replaceId(map, inst.data.gpu_mma_extract.mma);
+        },
+        .gpu_cp_async => {
+            inst.data.gpu_cp_async.dst_shared = replaceId(map, inst.data.gpu_cp_async.dst_shared);
+            inst.data.gpu_cp_async.src_global = replaceId(map, inst.data.gpu_cp_async.src_global);
+        },
+        .gpu_cp_async_ctl => {},
+        .gpu_ldmatrix => {
+            inst.data.gpu_ldmatrix.ptr = replaceId(map, inst.data.gpu_ldmatrix.ptr);
+        },
+        .gpu_ldmatrix_extract => {
+            inst.data.gpu_ldmatrix_extract.tok = replaceId(map, inst.data.gpu_ldmatrix_extract.tok);
+        },
+        .gpu_atomic => {
+            inst.data.gpu_atomic.ptr = replaceId(map, inst.data.gpu_atomic.ptr);
+            inst.data.gpu_atomic.val = replaceId(map, inst.data.gpu_atomic.val);
+        },
+        .atomic_rmw => {
+            inst.data.atomic_rmw.ptr = replaceId(map, inst.data.atomic_rmw.ptr);
+            inst.data.atomic_rmw.val = replaceId(map, inst.data.atomic_rmw.val);
+        },
+        .atomic_cmpxchg => {
+            inst.data.atomic_cmpxchg.ptr = replaceId(map, inst.data.atomic_cmpxchg.ptr);
+            inst.data.atomic_cmpxchg.expected = replaceId(map, inst.data.atomic_cmpxchg.expected);
+            inst.data.atomic_cmpxchg.new_val = replaceId(map, inst.data.atomic_cmpxchg.new_val);
+        },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);
             inst.data.select.t = replaceId(map, inst.data.select.t);
             inst.data.select.f = replaceId(map, inst.data.select.f);
         },
-        .fma => {
+        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             inst.data.fma.a = replaceId(map, inst.data.fma.a);
             inst.data.fma.b = replaceId(map, inst.data.fma.b);
             inst.data.fma.c = replaceId(map, inst.data.fma.c);

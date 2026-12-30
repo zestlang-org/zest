@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Safety &amp; Proofs — Zest</title>
-  <meta name="description" content="Compile-time memory safety in .zest files without lifetime annotations, 8/8 safety suite results, 50 Lean 4 proofs, and a live SlotMap WebAssembly demo.">
+  <meta name="description" content="How .zest catches memory bugs and data races at compile time without lifetime annotations, backed by Lean 4 proofs and a live SlotMap WebAssembly demo.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,13 +14,14 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="safety.html" aria-current="page">Safety</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </nav>
@@ -39,7 +40,7 @@
   <main class="container">
     <h2>Three Type Categories</h2>
     <p>
-      Languages without a garbage collector make it easy to free memory too early, free it twice, or let two threads write the same memory at once. Zest prevents these bugs by separating every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a function call.
+      Without a garbage collector, it is easy to free memory early, free it twice, or race two threads on the same memory. Zest prevents these bugs by sorting every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a call.
     </p>
     <p>
       Because temporary references cannot be stored in structs, globals, or heap containers, the compiler checks them locally with no lifetime annotations. Regular <code>.zig</code> files remain unchecked behind a strict per-file boundary.
@@ -138,11 +139,11 @@
       The test suite checks eight common low-level bug classes: reading freed memory (use-after-free), freeing twice (double-free), leaking memory, returning a reference to dead stack data, modifying overlapping slices, reading uninitialized memory, unsynchronized shared globals (data races), and forgetting to await a background task.
     </p>
     <p>
-      Running <code>benchmarks/run_all.zig -- --only safety</code> rejects all <strong>8</strong> test bugs at compile time, compared to 0 of the 7 applicable cases in Zig's <code>ReleaseSafe</code> mode. The valid counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
+      Running <code>benchmarks/run_all.zig -- --only safety</code> checks each example: Zest rejects all eight buggy programs at compile time, whereas Zig's <code>ReleaseSafe</code> mode compiles the seven applicable ones. The fixed counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
     </p>
 
     <details class="disclosure">
-      <summary>8 / 8 Compile-Time Safety Suite (<code>benchmarks/safety_showcase/</code>)</summary>
+      <summary>Safety Showcase Test Cases (<code>benchmarks/safety_showcase/</code>)</summary>
       <div class="disclosure-body">
         <div class="table-wrap">
           <table>
@@ -215,7 +216,7 @@
           <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed. Tasks use <code>std.zest.Scope</code>, <code>TaskGroup</code>, <code>Future</code>, or <code>Channel</code> so they cannot outlive borrowed data.</li>
           <li><strong>Synchronized mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
           <li><strong>File boundary:</strong> Checked <code>.zest</code> files cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
-          <li><strong>Fail-closed checker:</strong> Any language construct or IR operation not explicitly proven safe is rejected.</li>
+          <li><strong>Strict by default:</strong> Any expression the compiler cannot prove safe is rejected.</li>
         </ol>
         <div class="note">
           <strong>Runtime checks and scope:</strong> Null dereferences, slice bounds, integer overflow, and union tags are checked at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds, and elided by <code>ZestSSA</code> when proven safe. <code>ReleaseFast</code> disables those runtime checks. Deadlocks, out-of-memory aborts, logic errors, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
@@ -225,21 +226,14 @@
 
     <h2>Formal Proofs in Lean 4</h2>
     <p>
-      Lean 4 is a proof assistant that mathematically checks theorems, like a compiler for math. Zest uses it in <code>proofs/lean4/</code> to prove that its core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key optimizer rewrites preserve exact program behavior.
+      <code>proofs/lean4/</code> holds 115 machine-checked Lean 4 theorems (0 <code>sorry</code>) proving that Zest's core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, that key <code>ZestSSA</code> optimizer rewrites preserve exact program behavior, and (via <code>zest2lean</code>) that Zest's Core <code>.zest</code> HTTP/1.1 parser (65 theorems, 1.34 GB/s = 92.5% of <code>gcc -O3</code>) upholds its parsing invariants.
     </p>
     <p>
-      In Lean, <code>sorry</code> is a placeholder for an unfinished proof; Zest has zero. The <code>zest_verify</code> tool seals verified build artifacts with a BLAKE3 (fast content hash) proof receipt.
+      Alongside the Lean 4 proofs, 233 differential tests check <code>ZestSSA</code> against a reference evaluator, and <code>zest_verify</code> hashes verified builds with BLAKE3 so you can check that a binary matches its proofs.
     </p>
 
-    <ul class="stat-chips" aria-label="Lean 4 verification metrics">
-      <li class="stat-chip"><strong>50</strong><span>Lean 4 theorems</span></li>
-      <li class="stat-chip"><strong>0</strong><span><code>sorry</code> placeholders</span></li>
-      <li class="stat-chip"><strong>233 / 233</strong><span>differential tests (<code>ZestSSA</code> vs reference evaluator)</span></li>
-      <li class="stat-chip"><strong>BLAKE3</strong><span>proof receipts (<code>zest_verify</code>)</span></li>
-    </ul>
-
     <details class="disclosure" style="margin-top: 1rem;">
-      <summary>Proof Files (6 modules in <code>proofs/lean4/ZestProofs/</code>)</summary>
+      <summary>Proof Files (10 modules in <code>proofs/lean4/ZestProofs/</code>)</summary>
       <div class="disclosure-body">
         <div class="table-wrap">
           <table>
@@ -274,6 +268,10 @@
                 <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
                 <td>Compiler-exported proof checks sealed with BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
+              <tr>
+                <td class="mono">Http1Generated.lean &amp; Http1Proofs.lean</td>
+                <td>Auto-exported <code>zest2lean</code> model and 65 machine-checked theorems (0 <code>sorry</code>) for Zest's Core <code>.zest</code> HTTP/1.1 parser (1.34 GB/s, 92.5% of <code>gcc -O3</code>).</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -283,11 +281,12 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
         <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
         <a href="changes.html">Changes</a>
         <a href="install.html">Install</a>
       </div>

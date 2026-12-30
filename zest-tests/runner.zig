@@ -50,6 +50,150 @@ const JsonReport = struct {
     compile_log: ?[]const u8 = null,
 };
 
+/// Result of attempting to parse `-j<N>`, `-j <N>`, `--jobs=<N>`, or `--jobs <N>`.
+const JobsArgParseResult = union(enum) {
+    not_jobs,
+    parsed: struct {
+        jobs: usize,
+        consumed_next: bool,
+    },
+    missing_value,
+    invalid_value: []const u8,
+};
+
+/// Parses worker concurrency flags (`-j4`, `-j 4`, `--jobs 4`, `--jobs=4`).
+/// Rejects zero and non-numeric values so callers always receive a positive worker count.
+fn parseJobsArg(arg: []const u8, next_arg: ?[]const u8) JobsArgParseResult {
+    if (mem.eql(u8, arg, "-j") or mem.eql(u8, arg, "--jobs")) {
+        const val_str = next_arg orelse return .missing_value;
+        const n = std.fmt.parseInt(usize, val_str, 10) catch return .{ .invalid_value = val_str };
+        if (n == 0) return .{ .invalid_value = val_str };
+        return .{ .parsed = .{ .jobs = n, .consumed_next = true } };
+    }
+    if (mem.startsWith(u8, arg, "--jobs=")) {
+        const val_str = arg["--jobs=".len..];
+        if (val_str.len == 0) return .missing_value;
+        const n = std.fmt.parseInt(usize, val_str, 10) catch return .{ .invalid_value = val_str };
+        if (n == 0) return .{ .invalid_value = val_str };
+        return .{ .parsed = .{ .jobs = n, .consumed_next = false } };
+    }
+    if (mem.startsWith(u8, arg, "-j") and arg.len > 2) {
+        const val_str = arg["-j".len..];
+        const n = std.fmt.parseInt(usize, val_str, 10) catch return .{ .invalid_value = val_str };
+        if (n == 0) return .{ .invalid_value = val_str };
+        return .{ .parsed = .{ .jobs = n, .consumed_next = false } };
+    }
+    return .not_jobs;
+}
+
+/// Result of attempting to parse `--global-cache-dir <path>` or `--global-cache-dir=<path>`.
+const GlobalCacheArgParseResult = union(enum) {
+    not_global_cache,
+    parsed: struct {
+        path: []const u8,
+        consumed_next: bool,
+    },
+    missing_value,
+};
+
+/// Parses `--global-cache-dir <path>` and `--global-cache-dir=<path>` CLI flags.
+/// Rejects missing or empty paths so callers always receive a non-empty directory override.
+fn parseGlobalCacheDirArg(arg: []const u8, next_arg: ?[]const u8) GlobalCacheArgParseResult {
+    if (mem.eql(u8, arg, "--global-cache-dir")) {
+        const val_str = next_arg orelse return .missing_value;
+        if (val_str.len == 0) return .missing_value;
+        return .{ .parsed = .{ .path = val_str, .consumed_next = true } };
+    }
+    if (mem.startsWith(u8, arg, "--global-cache-dir=")) {
+        const val_str = arg["--global-cache-dir=".len..];
+        if (val_str.len == 0) return .missing_value;
+        return .{ .parsed = .{ .path = val_str, .consumed_next = false } };
+    }
+    return .not_global_cache;
+}
+
+/// Resolves the global Zig/Zest cache directory shared across compiler invocations so CI
+/// and local runs reuse compiled std/compiler-rt artifacts instead of rebuilding per suite.
+///
+/// Priority:
+/// 1. Explicit `--global-cache-dir` CLI flag (`cli_arg`, when non-null and non-empty).
+/// 2. `ZIG_GLOBAL_CACHE_DIR` environment variable (`env_val`, when non-null and non-empty).
+/// 3. Default `<cwd_path>/.zig-cache/zest-tests-global`.
+///
+/// Relative overrides are anchored against `cwd_path` because worker subprocesses run with
+/// per-test working directories (`work_dir`) rather than the repository root. Always returns
+/// an owned slice allocated with `allocator`.
+fn resolveGlobalCacheDir(
+    allocator: mem.Allocator,
+    cwd_path: []const u8,
+    cli_arg: ?[]const u8,
+    env_val: ?[]const u8,
+) ![]u8 {
+    const chosen: ?[]const u8 = blk: {
+        if (cli_arg) |p| {
+            if (p.len > 0) break :blk p;
+        }
+        if (env_val) |p| {
+            if (p.len > 0) break :blk p;
+        }
+        break :blk null;
+    };
+
+    if (chosen) |p| {
+        if (Dir.path.isAbsolute(p)) {
+            return allocator.dupe(u8, p);
+        }
+        return Dir.path.join(allocator, &.{ cwd_path, p });
+    }
+    return Dir.path.join(allocator, &.{ cwd_path, ".zig-cache", "zest-tests-global" });
+}
+
+/// Computes the default worker count, bounded to `[1, 6]` so 4-core CI runners default to 4
+/// and larger dev boxes avoid oversubscribing memory with too many concurrent compilers.
+fn defaultJobs() usize {
+    return @min(@max(std.Thread.getCpuCount() catch 4, 1), 6);
+}
+
+/// Executes `worker_fn(ctx, idx)` exactly once for every `idx` in `0..total_tasks` using at
+/// most `min(max(jobs, 1), total_tasks)` concurrent workers via `Io.Group`.
+///
+/// Uses a single atomic work cursor (`fetchAdd(1, .monotonic)`) for lock-free dynamic load
+/// balancing across tasks of uneven duration; falls back to direct inline execution when
+/// `num_workers == 1` for zero scheduling overhead and deterministic ordering.
+fn runBoundedPool(
+    io: Io,
+    jobs: usize,
+    total_tasks: usize,
+    ctx: anytype,
+    comptime worker_fn: fn (@TypeOf(ctx), usize) void,
+) !void {
+    if (total_tasks == 0) return;
+    const num_workers = @min(@max(jobs, 1), total_tasks);
+    if (num_workers == 1) {
+        for (0..total_tasks) |idx| {
+            worker_fn(ctx, idx);
+        }
+        return;
+    }
+
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    const WorkerLoop = struct {
+        fn run(next: *std.atomic.Value(usize), total: usize, c: @TypeOf(ctx)) void {
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= total) break;
+                worker_fn(c, idx);
+            }
+        }
+    };
+
+    var group: Io.Group = .init;
+    for (0..num_workers) |_| {
+        group.async(io, WorkerLoop.run, .{ &next_idx, total_tasks, ctx });
+    }
+    try group.await(io);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
@@ -57,16 +201,38 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var compiler_arg: ?[]const u8 = null;
+    var global_cache_arg: ?[]const u8 = null;
     var verify_baseline = false;
     var core_mode = false;
     var run_infra = false;
     var filter_substr: ?[]const u8 = null;
     var pass_filter: ?u32 = null;
     var verbose = false;
+    var jobs: usize = defaultJobs();
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        const next_arg: ?[]const u8 = if (i + 1 < args.len) args[i + 1] else null;
+        switch (parseJobsArg(arg, next_arg)) {
+            .parsed => |p| {
+                jobs = p.jobs;
+                if (p.consumed_next) i += 1;
+                continue;
+            },
+            .missing_value => fatal("missing value after {s}", .{arg}),
+            .invalid_value => |v| fatal("invalid --jobs value: {s} (must be integer >= 1)", .{v}),
+            .not_jobs => {},
+        }
+        switch (parseGlobalCacheDirArg(arg, next_arg)) {
+            .parsed => |p| {
+                global_cache_arg = p.path;
+                if (p.consumed_next) i += 1;
+                continue;
+            },
+            .missing_value => fatal("missing value after {s}", .{arg}),
+            .not_global_cache => {},
+        }
         if (mem.eql(u8, arg, "--verify-baseline")) {
             verify_baseline = true;
         } else if (mem.eql(u8, arg, "--core")) {
@@ -90,14 +256,16 @@ pub fn main(init: std.process.Init) !void {
             pass_filter = std.fmt.parseInt(u32, args[i], 10) catch fatal("invalid --pass value: {s}", .{args[i]});
         } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             std.debug.print(
-                \\Usage: zig run zest-tests/runner.zig -- [options]
-                \\  --compiler <path>    Path to compiler binary (default: ./zig-out/bin/zig)
-                \\  --core               (Alias; Core Zest is now the default mode)
-                \\  --infra              Run CLI/infra tests (check, .zest imports, JSON diagnostics)
-                \\  --verify-baseline    Verify all .zest cases compile cleanly as plain Zig 0.17.1
-                \\  --pass <N>           Run only tests for PASS N (0 = positive safe cases)
-                \\  --filter <substr>    Run only tests whose path contains <substr>
-                \\  -v, --verbose        Print passing tests as well
+                \\Usage: zest run zest-tests/runner.zig -- [options]
+                \\  --compiler <path>          Path to compiler binary (default: ./zest-out/bin/zest)
+                \\  --global-cache-dir <path>  Shared global cache directory (env: ZIG_GLOBAL_CACHE_DIR)
+                \\  --core                     (Alias; Core Zest is now the default mode)
+                \\  --infra                    Run CLI/infra tests (check, .zest imports, JSON diagnostics)
+                \\  --verify-baseline          Verify all .zest cases compile cleanly as plain Zig 0.17.1
+                \\  --pass <N>                 Run only tests for PASS N (0 = positive safe cases)
+                \\  --filter <substr>          Run only tests whose path contains <substr>
+                \\  -j, --jobs <N>             Max concurrent worker tasks (default: min(cpu_count, 6))
+                \\  -v, --verbose              Print passing tests as well
                 \\
             , .{});
             return;
@@ -112,7 +280,8 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd_path = try Dir.cwd().realPathFileAlloc(io, ".", arena);
     const lib_dir = try Dir.path.join(arena, &.{ cwd_path, "lib" });
-    const global_cache = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-tests-global" });
+    const env_global_cache = init.environ_map.get("ZIG_GLOBAL_CACHE_DIR");
+    const global_cache = try resolveGlobalCacheDir(arena, cwd_path, global_cache_arg, env_global_cache);
     try Dir.cwd().createDirPath(io, global_cache);
 
     const compiler = blk: {
@@ -123,16 +292,16 @@ pub fn main(init: std.process.Init) !void {
             }
             break :blk c; // PATH lookup e.g. "zig"
         }
-        const default_bin = try Dir.path.join(arena, &.{ cwd_path, "zig-out", "bin", "zig" });
+        const default_bin = try Dir.path.join(arena, &.{ cwd_path, "zest-out", "bin", "zest" });
         if (Dir.cwd().access(io, default_bin, .{})) |_| {
             break :blk default_bin;
         } else |_| {
-            break :blk "zig";
+            break :blk "zest";
         }
     };
 
     if (run_infra) {
-        const ok = try runInfraSuite(gpa, arena, io, compiler, lib_dir, global_cache, cwd_path, filter_substr);
+        const ok = try runInfraSuite(gpa, arena, io, compiler, lib_dir, global_cache, cwd_path, filter_substr, jobs);
         if (!ok) std.process.exit(1);
         return;
     }
@@ -147,7 +316,8 @@ pub fn main(init: std.process.Init) !void {
     for (cases) |tc| total_checks_all += tc.check_count;
 
     const mode_label = if (verify_baseline) "BASELINE (Zig 0.17.1)" else "ZEST";
-    std.debug.print("Running {d} test files ({d} checks) in {s} mode using {s}...\n", .{ cases.len, total_checks_all, mode_label, compiler });
+    const effective_jobs = @min(@max(jobs, 1), cases.len);
+    std.debug.print("Running {d} test files ({d} checks) in {s} mode ({d} workers) using {s}...\n", .{ cases.len, total_checks_all, mode_label, effective_jobs, compiler });
 
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-test-work" });
     try Dir.cwd().deleteTree(io, work_root);
@@ -156,22 +326,19 @@ pub fn main(init: std.process.Init) !void {
 
     const results = try arena.alloc(TestResult, cases.len);
 
-    var group: Io.Group = .init;
-    for (cases, 0..) |tc, idx| {
-        group.async(io, runCaseTask, .{
-            gpa,
-            io,
-            tc,
-            compiler,
-            lib_dir,
-            global_cache,
-            work_root,
-            verify_baseline,
-            core_mode,
-            &results[idx],
-        });
-    }
-    try group.await(io);
+    const case_ctx: CaseWorkerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .cases = cases,
+        .compiler = compiler,
+        .lib_dir = lib_dir,
+        .global_cache = global_cache,
+        .work_root = work_root,
+        .verify_baseline = verify_baseline,
+        .core_mode = core_mode,
+        .results = results,
+    };
+    try runBoundedPool(io, jobs, cases.len, &case_ctx, runCaseWorker);
 
     var passed: usize = 0;
     var failed: usize = 0;
@@ -304,19 +471,34 @@ fn printBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
     }
 }
 
-fn runCaseTask(
+/// Immutable shared context for corpus test workers. Each worker writes only to
+/// `results[idx]` and uses its own local `ArenaAllocator` inside `runOneCase`.
+const CaseWorkerCtx = struct {
     gpa: mem.Allocator,
     io: Io,
-    tc: TestCase,
+    cases: []const TestCase,
     compiler: []const u8,
     lib_dir: []const u8,
     global_cache: []const u8,
     work_root: []const u8,
     verify_baseline: bool,
     core_mode: bool,
-    out: *TestResult,
-) void {
-    out.* = runOneCase(gpa, io, tc, compiler, lib_dir, global_cache, work_root, verify_baseline, core_mode) catch |err| .{
+    results: []TestResult,
+};
+
+fn runCaseWorker(ctx: *const CaseWorkerCtx, idx: usize) void {
+    const tc = ctx.cases[idx];
+    ctx.results[idx] = runOneCase(
+        ctx.gpa,
+        ctx.io,
+        tc,
+        ctx.compiler,
+        ctx.lib_dir,
+        ctx.global_cache,
+        ctx.work_root,
+        ctx.verify_baseline,
+        ctx.core_mode,
+    ) catch |err| .{
         .case = tc,
         .passed = false,
         .error_code = @errorName(err),
@@ -678,6 +860,128 @@ fn parseCase(arena: mem.Allocator, io: Io, rel: []const u8, abs: []const u8) !Te
     };
 }
 
+const InfraTest = struct {
+    name: []const u8,
+    func: *const fn (mem.Allocator, mem.Allocator, Io, []const u8, []const u8, []const u8, []const u8) anyerror!void,
+};
+
+/// Outcome of a single infra test recorded into a pre-allocated slot by its worker.
+/// `err_name` is a static comptime string from `@errorName(err)` so it safely outlives the
+/// worker's task-local arena.
+const InfraResult = struct {
+    name: []const u8,
+    err_name: ?[]const u8 = null,
+    elapsed_ms: i64 = 0,
+};
+
+/// Immutable shared context for parallel infra test workers. Each worker allocates from its
+/// own task-local `ArenaAllocator`, creates its own isolated subdirectory under `work_root`,
+/// and writes exclusively to `results[idx]`.
+const InfraWorkerCtx = struct {
+    gpa: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    work_root: []const u8,
+    tests: []const InfraTest,
+    results: []InfraResult,
+};
+
+fn runOneInfraTest(ctx: *const InfraWorkerCtx, t: InfraTest, task_arena: mem.Allocator) !void {
+    const sub = try Dir.path.join(task_arena, &.{ ctx.work_root, t.name });
+    try Dir.cwd().createDirPath(ctx.io, sub);
+    try t.func(ctx.gpa, task_arena, ctx.io, ctx.compiler, ctx.lib_dir, ctx.global_cache, sub);
+}
+
+fn runInfraWorker(ctx: *const InfraWorkerCtx, idx: usize) void {
+    const t = ctx.tests[idx];
+    var task_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer task_arena.deinit();
+
+    const start_ts = Io.Clock.awake.now(ctx.io);
+    const err_name: ?[]const u8 = if (runOneInfraTest(ctx, t, task_arena.allocator())) |_|
+        null
+    else |err|
+        @errorName(err);
+    const elapsed_ms = start_ts.durationTo(Io.Clock.awake.now(ctx.io)).toMilliseconds();
+
+    ctx.results[idx] = .{
+        .name = t.name,
+        .err_name = err_name,
+        .elapsed_ms = elapsed_ms,
+    };
+    if (err_name) |e| {
+        std.debug.print("[FAIL] {s}: {s} ({d}ms)\n", .{ t.name, e, elapsed_ms });
+    } else {
+        std.debug.print("[PASS] {s} ({d}ms)\n", .{ t.name, elapsed_ms });
+    }
+}
+
+/// Ordered registry of `--infra` tests executed by `runInfraSuite`.
+///
+/// Uses Longest-Processing-Time-first (LPT) scheduling: the 3 slowest tests
+/// (`zest_build_windows_coff_no_pdb_crash` ~267s, `zest_build_default_prefix_zest_out` ~260s,
+/// `zest_ssa_coff_zst_const_ptrs` ~54s) are placed first so that under `-j N` parallel
+/// execution, workers 0..2 launch these long poles at `t=0` while the remaining worker(s)
+/// overlap all fast `check` tests against them instead of sitting idle at the tail.
+const infra_tests = [_]InfraTest{
+    // Long-pole tests first (LPT order):
+    .{ .name = "zest_build_windows_coff_no_pdb_crash", .func = infraBuildWindowsCoffNoPdbCrash },
+    .{ .name = "zest_build_default_prefix_zest_out", .func = infraBuildDefaultPrefixZestOut },
+    .{ .name = "zest_ssa_coff_zst_const_ptrs", .func = infraZestSsaCoffZstConstPtrs },
+    // Fast check/fmt/fzest tests:
+    .{ .name = "check_subcommand_on_zest_file", .func = infraCheckZest },
+    .{ .name = "zest_imports_zest_and_zig", .func = infraZestImports },
+    .{ .name = "error_format_json_on_compile_error", .func = infraJsonError },
+    .{ .name = "error_format_invalid_rejected", .func = infraInvalidErrorFormat },
+    .{ .name = "check_plain_zig_compat", .func = infraPlainZigCompat },
+    .{ .name = "check_rejects_femit_bin", .func = infraCheckRejectsEmitBin },
+    .{ .name = "fmt_dir_formats_zest_files", .func = infraFmtDirZest },
+    .{ .name = "json_includes_compile_log", .func = infraJsonCompileLog },
+    .{ .name = "fzest_checks_plain_zig_file", .func = infraFzestChecksPlainZig },
+    .{ .name = "fzest_safe_zig_with_std_passes", .func = infraFzestSafeZigWithStd },
+    .{ .name = "no_fzest_plain_zig_allows_unsafe", .func = infraNoFzestAllowsUnsafe },
+    .{ .name = "zest_file_ignores_fno_zest", .func = infraZestFileIgnoresFnoZest },
+    .{ .name = "fzest_multi_module_isolation", .func = infraFzestMultiModuleIsolation },
+    .{ .name = "fzest_cyclic_doubly_linked_list_no_hang", .func = infraFzestCyclicDoublyLinkedListNoHang },
+    .{ .name = "fzest_cyclic_doubly_linked_list_detects_uninit", .func = infraFzestCyclicDoublyLinkedListDetectsUninit },
+    .{ .name = "fzest_cyclic_mutually_recursive_types_no_hang", .func = infraFzestCyclicMutuallyRecursiveTypesNoHang },
+    .{ .name = "fzest_cyclic_mutually_recursive_types_detects_allowzero", .func = infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero },
+    .{ .name = "fzest_cyclic_bounded_array_no_hang", .func = infraFzestCyclicBoundedArrayNoHang },
+    .{ .name = "fzest_deep_wrapper_does_not_poison_untrusted_memo", .func = infraFzestDeepWrapperNoMemoPoison },
+    .{ .name = "fzest_std_testing_allocator_allowed", .func = infraFzestStdTestingAllocatorAllowed },
+    .{ .name = "fzest_user_safe_allocator_global_rejected", .func = infraFzestUserSafeAllocatorGlobalRejected },
+    .{ .name = "fzest_memmove_overlap_allowed_memcpy_rejected", .func = infraFzestMemmoveOverlapAllowedMemcpyRejected },
+    .{ .name = "fzest_io_writer_fixed_and_reader_out_bufs", .func = infraFzestIoWriterFixedAndReaderOutBufs },
+    .{ .name = "fzest_std_io_type_wall_and_soundness", .func = infraFzestStdIoTypeWallAndSoundness },
+    .{ .name = "fzest_neon_r1_testing_alloc_field_ptr_bypass", .func = infraFzestNeonR1TestingAllocFieldPtrBypass },
+    .{ .name = "fzest_neon_r1_short_read_wildcard_and_elem_size", .func = infraFzestNeonR1ShortReadWildcardAndElemSize },
+    .{ .name = "fzest_neon_r1_stale_ok_out_buf_resurrects_undef", .func = infraFzestNeonR1StaleOkOutBufResurrectsUndef },
+    .{ .name = "fzest_neon_r1_writer_allocating_uninit_and_escape_methods", .func = infraFzestNeonR1WriterAllocatingUninitAndEscapeMethods },
+    .{ .name = "fzest_neon_r1_reader_rodata_segfault_and_struct_ptr", .func = infraFzestNeonR1ReaderRodataSegfaultAndStructPtr },
+    .{ .name = "fzest_neon_r1_allocating_internal_field_access", .func = infraFzestNeonR1AllocatingInternalFieldAccess },
+    .{ .name = "fzest_neon_r1_reader_buffer_uninit_taint", .func = infraFzestNeonR1ReaderBufferUninitTaint },
+    .{ .name = "fzest_diag_ux_type_wall_hints", .func = infraFzestDiagUxTypeWallHints },
+    .{ .name = "fzest_diag_ux_reassigned_ref_and_return_borrow", .func = infraFzestDiagUxReassignedRefAndReturnBorrow },
+    .{ .name = "fzest_diag_ux_alias_conflict_three_spans", .func = infraFzestDiagUxAliasConflictThreeSpans },
+    .{ .name = "fzest_diag_ux_double_free_and_leak_hints", .func = infraFzestDiagUxDoubleFreeAndLeakHints },
+    .{ .name = "fzest_diag_ux_uninit_call_arg_hint", .func = infraFzestDiagUxUninitCallArgHint },
+    .{ .name = "fzest_diag_ux_fzest_context_and_no_air_jargon", .func = infraFzestDiagUxFzestContextAndNoAirJargon },
+    .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
+    .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
+    .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
+    .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
+    .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
+    .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
+    .{ .name = "fzest_neon_r1_static_ptr_base_forged", .func = infraFzestNeonR1StaticPtrBaseForged },
+    .{ .name = "macho_aarch64_zig_text_thunks", .func = infraMachoAarch64ZigTextThunks },
+    .{ .name = "macho_aarch64_global_abi_alignment", .func = infraMachoAarch64GlobalAbiAlignment },
+    .{ .name = "coff_x86_64_uav_alignment_upgrade", .func = infraCoffX8664UavAlignmentUpgrade },
+    .{ .name = "coff_x86_64_stack_size", .func = infraCoffX8664StackSize },
+    .{ .name = "x86_64_sse2_unaligned_m128", .func = infraX8664Sse2UnalignedM128 },
+};
+
 fn runInfraSuite(
     gpa: mem.Allocator,
     arena: mem.Allocator,
@@ -687,82 +991,63 @@ fn runInfraSuite(
     global_cache: []const u8,
     cwd_path: []const u8,
     filter_substr: ?[]const u8,
+    jobs: usize,
 ) !bool {
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-infra-work" });
     try Dir.cwd().deleteTree(io, work_root);
     try Dir.cwd().createDirPath(io, work_root);
     defer Dir.cwd().deleteTree(io, work_root) catch {};
 
-    const InfraTest = struct {
-        name: []const u8,
-        func: *const fn (mem.Allocator, mem.Allocator, Io, []const u8, []const u8, []const u8, []const u8) anyerror!void,
-    };
-    const tests = [_]InfraTest{
-        .{ .name = "check_subcommand_on_zest_file", .func = infraCheckZest },
-        .{ .name = "zest_imports_zest_and_zig", .func = infraZestImports },
-        .{ .name = "error_format_json_on_compile_error", .func = infraJsonError },
-        .{ .name = "error_format_invalid_rejected", .func = infraInvalidErrorFormat },
-        .{ .name = "check_plain_zig_compat", .func = infraPlainZigCompat },
-        .{ .name = "check_rejects_femit_bin", .func = infraCheckRejectsEmitBin },
-        .{ .name = "fmt_dir_formats_zest_files", .func = infraFmtDirZest },
-        .{ .name = "json_includes_compile_log", .func = infraJsonCompileLog },
-        .{ .name = "fzest_checks_plain_zig_file", .func = infraFzestChecksPlainZig },
-        .{ .name = "fzest_safe_zig_with_std_passes", .func = infraFzestSafeZigWithStd },
-        .{ .name = "no_fzest_plain_zig_allows_unsafe", .func = infraNoFzestAllowsUnsafe },
-        .{ .name = "zest_file_ignores_fno_zest", .func = infraZestFileIgnoresFnoZest },
-        .{ .name = "fzest_multi_module_isolation", .func = infraFzestMultiModuleIsolation },
-        .{ .name = "fzest_cyclic_doubly_linked_list_no_hang", .func = infraFzestCyclicDoublyLinkedListNoHang },
-        .{ .name = "fzest_cyclic_doubly_linked_list_detects_uninit", .func = infraFzestCyclicDoublyLinkedListDetectsUninit },
-        .{ .name = "fzest_cyclic_mutually_recursive_types_no_hang", .func = infraFzestCyclicMutuallyRecursiveTypesNoHang },
-        .{ .name = "fzest_cyclic_mutually_recursive_types_detects_allowzero", .func = infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero },
-        .{ .name = "fzest_cyclic_bounded_array_no_hang", .func = infraFzestCyclicBoundedArrayNoHang },
-        .{ .name = "fzest_deep_wrapper_does_not_poison_untrusted_memo", .func = infraFzestDeepWrapperNoMemoPoison },
-        .{ .name = "fzest_std_testing_allocator_allowed", .func = infraFzestStdTestingAllocatorAllowed },
-        .{ .name = "fzest_user_safe_allocator_global_rejected", .func = infraFzestUserSafeAllocatorGlobalRejected },
-        .{ .name = "fzest_memmove_overlap_allowed_memcpy_rejected", .func = infraFzestMemmoveOverlapAllowedMemcpyRejected },
-        .{ .name = "fzest_io_writer_fixed_and_reader_out_bufs", .func = infraFzestIoWriterFixedAndReaderOutBufs },
-        .{ .name = "fzest_std_io_type_wall_and_soundness", .func = infraFzestStdIoTypeWallAndSoundness },
-        .{ .name = "fzest_neon_r1_testing_alloc_field_ptr_bypass", .func = infraFzestNeonR1TestingAllocFieldPtrBypass },
-        .{ .name = "fzest_neon_r1_short_read_wildcard_and_elem_size", .func = infraFzestNeonR1ShortReadWildcardAndElemSize },
-        .{ .name = "fzest_neon_r1_stale_ok_out_buf_resurrects_undef", .func = infraFzestNeonR1StaleOkOutBufResurrectsUndef },
-        .{ .name = "fzest_neon_r1_writer_allocating_uninit_and_escape_methods", .func = infraFzestNeonR1WriterAllocatingUninitAndEscapeMethods },
-        .{ .name = "fzest_neon_r1_reader_rodata_segfault_and_struct_ptr", .func = infraFzestNeonR1ReaderRodataSegfaultAndStructPtr },
-        .{ .name = "fzest_neon_r1_allocating_internal_field_access", .func = infraFzestNeonR1AllocatingInternalFieldAccess },
-        .{ .name = "fzest_neon_r1_reader_buffer_uninit_taint", .func = infraFzestNeonR1ReaderBufferUninitTaint },
-        .{ .name = "fzest_diag_ux_type_wall_hints", .func = infraFzestDiagUxTypeWallHints },
-        .{ .name = "fzest_diag_ux_reassigned_ref_and_return_borrow", .func = infraFzestDiagUxReassignedRefAndReturnBorrow },
-        .{ .name = "fzest_diag_ux_alias_conflict_three_spans", .func = infraFzestDiagUxAliasConflictThreeSpans },
-        .{ .name = "fzest_diag_ux_double_free_and_leak_hints", .func = infraFzestDiagUxDoubleFreeAndLeakHints },
-        .{ .name = "fzest_diag_ux_uninit_call_arg_hint", .func = infraFzestDiagUxUninitCallArgHint },
-        .{ .name = "fzest_diag_ux_fzest_context_and_no_air_jargon", .func = infraFzestDiagUxFzestContextAndNoAirJargon },
-        .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
-        .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
-        .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
-        .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
-        .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
-        .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
-    };
-
-    var passed: usize = 0;
-    var failed: usize = 0;
-    var matched: usize = 0;
-    for (tests) |t| {
+    var matched_tests: std.ArrayList(InfraTest) = .empty;
+    for (infra_tests) |t| {
         if (filter_substr) |f| {
             if (mem.indexOf(u8, t.name, f) == null) continue;
         }
-        matched += 1;
-        const sub = try Dir.path.join(arena, &.{ work_root, t.name });
-        try Dir.cwd().createDirPath(io, sub);
-        if (t.func(gpa, arena, io, compiler, lib_dir, global_cache, sub)) |_| {
-            passed += 1;
-            std.debug.print("[PASS] {s}\n", .{t.name});
-        } else |err| {
+        try matched_tests.append(arena, t);
+    }
+
+    if (matched_tests.items.len == 0) {
+        std.debug.print("\nInfra tests: 0/0 passed, 0 failed\n", .{});
+        return false;
+    }
+
+    const effective_jobs = @min(@max(jobs, 1), matched_tests.items.len);
+    std.debug.print("Running {d} infra tests ({d} workers) using {s}...\n", .{
+        matched_tests.items.len, effective_jobs, compiler,
+    });
+
+    const results = try arena.alloc(InfraResult, matched_tests.items.len);
+    const worker_ctx: InfraWorkerCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .compiler = compiler,
+        .lib_dir = lib_dir,
+        .global_cache = global_cache,
+        .work_root = work_root,
+        .tests = matched_tests.items,
+        .results = results,
+    };
+    try runBoundedPool(io, jobs, matched_tests.items.len, &worker_ctx, runInfraWorker);
+
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (results) |r| {
+        if (r.err_name != null) {
             failed += 1;
-            std.debug.print("[FAIL] {s}: {s}\n", .{ t.name, @errorName(err) });
+        } else {
+            passed += 1;
         }
     }
-    std.debug.print("\nInfra tests: {d}/{d} passed, {d} failed\n", .{ passed, matched, failed });
-    return failed == 0 and matched > 0;
+    if (failed > 0) {
+        std.debug.print("\nFailed infra tests:\n", .{});
+        for (results) |r| {
+            if (r.err_name) |err_name| {
+                std.debug.print("  [FAIL] {s}: {s} ({d}ms)\n", .{ r.name, err_name, r.elapsed_ms });
+            }
+        }
+    }
+    std.debug.print("\nInfra tests: {d}/{d} passed, {d} failed\n", .{ passed, results.len, failed });
+    return failed == 0 and results.len > 0;
 }
 
 fn infraCheckZest(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
@@ -2449,16 +2734,17 @@ fn infraFzestDiagUxTypeWallHints(_: mem.Allocator, arena: mem.Allocator, io: Io,
         try assertContains(d.message, "integer index handles", "tw_cycle");
     }
 
-    // 2. Mutable pointer to View struct -> names offending View/Ref field & suggests '*const View'.
+    // 2. Mutable pointer to mutable-interior View struct -> names offending View/Ref field & suggests '*const View'.
     {
         const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "tw_mut_view.zig",
             \\const Cursor = struct {
             \\    pos: usize,
-            \\    buf: []const u8,
+            \\    buf: []u8,
             \\};
             \\fn advance(c: *Cursor) usize { return c.pos; }
             \\pub fn main() void {
-            \\    var c: Cursor = .{ .pos = 0, .buf = "abc" };
+            \\    var data = [_]u8{ 'a', 'b', 'c' };
+            \\    var c: Cursor = .{ .pos = 0, .buf = &data };
             \\    _ = advance(&c);
             \\}
             \\
@@ -2466,7 +2752,7 @@ fn infraFzestDiagUxTypeWallHints(_: mem.Allocator, arena: mem.Allocator, io: Io,
         const d = try findDiagWithPrefix(rep, "zest.core.type_wall:");
         try assertContains(d.message, "mutable pointer to View struct", "tw_mut_view");
         try assertContains(d.message, "field 'buf'", "tw_mut_view");
-        try assertContains(d.message, "[]const u8", "tw_mut_view");
+        try assertContains(d.message, "[]u8", "tw_mut_view");
         try assertContains(d.message, "'*const View'", "tw_mut_view");
     }
 
@@ -2738,6 +3024,8 @@ fn infraFzestDiagUxUninitCallArgHint(_: mem.Allocator, arena: mem.Allocator, io:
     var saw_hint = false;
     for (d.notes) |n| {
         if (mem.indexOf(u8, n.message, "uninitialized buffer passed to call that is not proven write-only") != null and
+            mem.indexOf(u8, n.message, "@splat(0)") != null and
+            mem.indexOf(u8, n.message, "**") == null and
             mem.indexOf(u8, n.message, "std.zest.OutSlice") != null and
             mem.indexOf(u8, n.message, "std.Io.Writer.fixed") != null)
         {
@@ -3659,7 +3947,1637 @@ fn infraFzestStackBudgetAndDstChaos(_: mem.Allocator, arena: mem.Allocator, io: 
     }
 }
 
+fn infraFzestNeonR1StaticPtrBaseForged(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const helper_path = try Dir.path.join(arena, &.{ dir, "forged_const_helper.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = helper_path,
+        .data =
+        \\pub const Packet = struct {
+        \\    payload: []const u8,
+        \\};
+        \\pub const FORGED_SLICE: []const u8 = @as([*]const u8, @ptrFromInt(0x1000))[0..4];
+        \\pub const FORGED_SENTINEL_SLICE: [:0]const u8 = @as([*:0]const u8, @ptrFromInt(0x1000))[0..0 :0];
+        \\pub const BAD_NAV: Packet = .{ .payload = FORGED_SLICE };
+        \\pub const GOOD_NAV: Packet = .{ .payload = "ok" };
+        \\pub const GOOD_EMPTY_SENTINEL: [:0]const u8 = "";
+        \\pub extern const EXT_PKT: Packet;
+        \\
+        ,
+    });
+
+    // 1. UAV containing a forged @ptrFromInt slice must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_uav_forged.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() *const h.Packet {
+            \\    return &.{ .payload = h.FORGED_SLICE };
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_uav_forged] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 2. Const NAV containing a forged @ptrFromInt slice must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_nav_forged.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() *const h.Packet {
+            \\    return &h.BAD_NAV;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_nav_forged] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 3. Extern const NAV must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_extern_nav.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() *const h.Packet {
+            \\    return &h.EXT_PKT;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_extern_nav] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 4. Forged zero-length sentinel-terminated slice ([:0]const u8) still has a
+    // dereferenceable sentinel byte at slice[0] and must be rejected with zest.core.return_borrow.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "bad_forged_sentinel_slice.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn bad() [:0]const u8 {
+            \\    return h.FORGED_SENTINEL_SLICE;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad().len);
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term == .exited and res.term.exited == 0) return error.ExpectedFailure;
+        if (mem.indexOf(u8, res.stderr, "zest.core.return_borrow") == null) {
+            std.debug.print("[bad_forged_sentinel_slice] expected zest.core.return_borrow, got:\n{s}\n", .{res.stderr});
+            return error.UnexpectedError;
+        }
+    }
+
+    // 5. Positive control: const NAV with valid static string slice and empty sentinel literal compile cleanly.
+    {
+        const src = try Dir.path.join(arena, &.{ dir, "good_nav_static.zest" });
+        try Dir.cwd().writeFile(io, .{
+            .sub_path = src,
+            .data =
+            \\const std = @import("std");
+            \\const h = @import("forged_const_helper.zig");
+            \\fn good() *const h.Packet {
+            \\    return &h.GOOD_NAV;
+            \\}
+            \\fn goodEmptySentinel() [:0]const u8 {
+            \\    return "";
+            \\}
+            \\fn goodEmptySentinelNav() [:0]const u8 {
+            \\    return h.GOOD_EMPTY_SENTINEL;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(good());
+            \\    std.mem.doNotOptimizeAway(goodEmptySentinel().len);
+            \\    std.mem.doNotOptimizeAway(goodEmptySentinelNav().len);
+            \\}
+            \\
+            ,
+        });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("[good_nav_static] expected pass, got:\n{s}\n", .{res.stderr});
+            return error.BuildFailed;
+        }
+    }
+}
+
+/// Verifies that `zest build` defaults its install prefix to `zest-out/` (never creating
+/// `zig-out/`), reports `default: zest-out` in `zest build --help`, and honors `-p <path>`.
+fn infraBuildDefaultPrefixZestOut(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const proj_dir = try Dir.path.join(arena, &.{ dir, "proj" });
+    try Dir.cwd().createDirPath(io, proj_dir);
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+
+    // 1. Scaffold a Core .zest starter project via `zest init --zest`.
+    const init_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "init", "--zest" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (init_res.term != .exited or init_res.term.exited != 0) {
+        std.debug.print("[init --zest] failed:\n{s}\n", .{init_res.stderr});
+        return error.InitFailed;
+    }
+
+    // 2. `zest build --help` must advertise `default: zest-out` (not `default: zig-out`).
+    const help_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "--help" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (help_res.term != .exited or help_res.term.exited != 0) {
+        std.debug.print("[build --help] failed:\n{s}\n", .{help_res.stderr});
+        return error.BuildHelpFailed;
+    }
+    if (mem.indexOf(u8, help_res.stdout, "default: zest-out") == null) {
+        std.debug.print("[build --help] missing 'default: zest-out', got:\n{s}\n", .{help_res.stdout});
+        return error.MissingZestOutDefault;
+    }
+    if (mem.indexOf(u8, help_res.stdout, "default: zig-out") != null) {
+        std.debug.print("[build --help] unexpected 'default: zig-out' in:\n{s}\n", .{help_res.stdout});
+        return error.LegacyZigOutDefault;
+    }
+
+    // 3. `zest build` without `-p` must install into `zest-out/bin/` and NOT create `zig-out/`.
+    const build_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j2" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (build_res.term != .exited or build_res.term.exited != 0) {
+        std.debug.print("[build] failed:\n{s}\n", .{build_res.stderr});
+        return error.BuildFailed;
+    }
+
+    const exe_name = if (@import("builtin").os.tag == .windows) "proj.exe" else "proj";
+    const expected_bin = try Dir.path.join(arena, &.{ proj_dir, "zest-out", "bin", exe_name });
+    Dir.cwd().access(io, expected_bin, .{}) catch {
+        std.debug.print("[build] expected installed binary at {s}\n", .{expected_bin});
+        return error.MissingZestOutArtifact;
+    };
+
+    const legacy_out = try Dir.path.join(arena, &.{ proj_dir, "zig-out" });
+    if (Dir.cwd().access(io, legacy_out, .{})) |_| {
+        std.debug.print("[build] unexpected legacy directory created at {s}\n", .{legacy_out});
+        return error.UnexpectedZigOutDir;
+    } else |_| {}
+
+    // 4. Explicit `-p custom-out` must still override the install prefix.
+    const custom_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j2", "-p", "custom-out" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (custom_res.term != .exited or custom_res.term.exited != 0) {
+        std.debug.print("[build -p custom-out] failed:\n{s}\n", .{custom_res.stderr});
+        return error.CustomPrefixBuildFailed;
+    }
+    const custom_bin = try Dir.path.join(arena, &.{ proj_dir, "custom-out", "bin", exe_name });
+    Dir.cwd().access(io, custom_bin, .{}) catch {
+        std.debug.print("[build -p custom-out] expected binary at {s}\n", .{custom_bin});
+        return error.MissingCustomPrefixArtifact;
+    };
+}
+
+/// Regression test for Windows non-LLVM COFF builds (`-Dtarget=x86_64-windows`) where
+/// `std.Build.Step.Compile.producesPdbFile()` returns `true` for default `use_llvm = null`,
+/// while `src/Compilation/Config.zig` resolves `use_llvm = false` and `src/link/Coff.zig`
+/// emits no `.pdb`. `InstallArtifact` must skip the absent `.pdb` instead of failing with
+/// `FileNotFound`, install `zest-out/bin/<name>.exe`, never create `zig-out/`, and keep
+/// incremental rebuilds succeeding cleanly.
+fn infraBuildWindowsCoffNoPdbCrash(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const proj_dir = try Dir.path.join(arena, &.{ dir, "win_proj" });
+    try Dir.cwd().createDirPath(io, proj_dir);
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+
+    // 1. Scaffold a Core .zest starter project (its build.zig leaves `use_llvm == null`).
+    const init_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "init", "--zest" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (init_res.term != .exited or init_res.term.exited != 0) {
+        std.debug.print("[win coff init --zest] failed:\n{s}\n", .{init_res.stderr});
+        return error.InitFailed;
+    }
+
+    // 2. First cross-build for x86_64-windows must not crash trying to install a non-existent `.pdb`.
+    const build1_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j4", "-Dtarget=x86_64-windows" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (build1_res.term != .exited or build1_res.term.exited != 0) {
+        std.debug.print("[win coff build #1] failed:\n{s}\n", .{build1_res.stderr});
+        return error.WindowsBuildFailed;
+    }
+
+    const expected_exe = try Dir.path.join(arena, &.{ proj_dir, "zest-out", "bin", "win_proj.exe" });
+    Dir.cwd().access(io, expected_exe, .{}) catch {
+        std.debug.print("[win coff build #1] expected installed exe at {s}\n", .{expected_exe});
+        return error.MissingWindowsExe;
+    };
+
+    const legacy_out = try Dir.path.join(arena, &.{ proj_dir, "zig-out" });
+    if (Dir.cwd().access(io, legacy_out, .{})) |_| {
+        std.debug.print("[win coff build #1] unexpected legacy directory created at {s}\n", .{legacy_out});
+        return error.UnexpectedZigOutDir;
+    } else |_| {}
+
+    // 3. Second (incremental/cached) build must also succeed cleanly.
+    const build2_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build", "-j4", "-Dtarget=x86_64-windows" },
+        .cwd = .{ .path = proj_dir },
+        .environ_map = &env_map,
+    });
+    if (build2_res.term != .exited or build2_res.term.exited != 0) {
+        std.debug.print("[win coff build #2] failed:\n{s}\n", .{build2_res.stderr});
+        return error.WindowsIncrementalBuildFailed;
+    }
+    Dir.cwd().access(io, expected_exe, .{}) catch {
+        std.debug.print("[win coff build #2] expected installed exe at {s}\n", .{expected_exe});
+        return error.MissingWindowsExeAfterRebuild;
+    };
+}
+
+/// Regression test for zero-sized `.nav` and `.uav` constant pointers in `ZestSSA`:
+/// 1. Cross-compiles to `x86_64-windows` COFF (`-OReleaseSafe -fno-llvm` with `ZEST_SSA=1`),
+///    where emitting `.sym_addr` relocations for zero-bit symbols crashes COFF or fails with
+///    undefined symbol errors (matching the `zest init --zest` / `allFeaturesList` failure).
+/// 2. Compiles and runs natively to verify aligned non-null `0xaa...` dangling pointers,
+///    derived pointer offsets, optional non-null checks, and `Arch.allFeaturesList`.
+fn infraZestSsaCoffZstConstPtrs(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "zst_ptrs.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\
+        \\const EmptyStruct = struct {};
+        \\const empty_arr: [0]u64 = .{};
+        \\const aligned_empty: [0]u8 align(64) = .{};
+        \\const void_nav: void = {};
+        \\const empty_struct: EmptyStruct = .{};
+        \\const empty_z: [0:0]u8 = .{};
+        \\
+        \\noinline fn getEmptyArrNav() *const [0]u64 {
+        \\    return &empty_arr;
+        \\}
+        \\
+        \\noinline fn getAlignedEmptyNav() *align(64) const [0]u8 {
+        \\    return &aligned_empty;
+        \\}
+        \\
+        \\noinline fn getVoidNav() *const void {
+        \\    return &void_nav;
+        \\}
+        \\
+        \\noinline fn getEmptyStructNav() *const EmptyStruct {
+        \\    return &empty_struct;
+        \\}
+        \\
+        \\noinline fn getEmptyUavPtr() *const [0]u64 {
+        \\    return &[0]u64{};
+        \\}
+        \\
+        \\noinline fn getEmptyUavSlice() []const u64 {
+        \\    return &.{};
+        \\}
+        \\
+        \\noinline fn getOffsetZstPtr() [*]const u64 {
+        \\    const base: [*]const u64 = &empty_arr;
+        \\    return base + 3;
+        \\}
+        \\
+        \\noinline fn getOptZstNav() ?*const [0]u64 {
+        \\    return &empty_arr;
+        \\}
+        \\
+        \\noinline fn getEmptySentinelNav() *const [0:0]u8 {
+        \\    return &empty_z;
+        \\}
+        \\
+        \\noinline fn getArchFeatures(arch: std.Target.Cpu.Arch) []const std.Target.Cpu.Feature {
+        \\    return arch.allFeaturesList();
+        \\}
+        \\
+        \\pub fn main() void {
+        \\    const p_nav = getEmptyArrNav();
+        \\    if (@intFromPtr(p_nav) == 0 or (@intFromPtr(p_nav) % 8) != 0) @panic("bad empty_arr nav ptr");
+        \\
+        \\    const p_aligned = getAlignedEmptyNav();
+        \\    if (@intFromPtr(p_aligned) == 0 or (@intFromPtr(p_aligned) % 64) != 0) @panic("bad aligned_empty nav ptr");
+        \\
+        \\    const p_void = getVoidNav();
+        \\    if (@intFromPtr(p_void) == 0) @panic("bad void nav ptr");
+        \\
+        \\    const p_struct = getEmptyStructNav();
+        \\    if (@intFromPtr(p_struct) == 0) @panic("bad empty_struct nav ptr");
+        \\
+        \\    const p_uav = getEmptyUavPtr();
+        \\    if (@intFromPtr(p_uav) == 0 or (@intFromPtr(p_uav) % 8) != 0) @panic("bad empty uav ptr");
+        \\
+        \\    const s_uav = getEmptyUavSlice();
+        \\    if (s_uav.len != 0 or @intFromPtr(s_uav.ptr) == 0 or (@intFromPtr(s_uav.ptr) % 8) != 0) @panic("bad empty uav slice");
+        \\
+        \\    const p_off = getOffsetZstPtr();
+        \\    if (@intFromPtr(p_off) -% @intFromPtr(p_nav) != 24) @panic("bad offset zst ptr");
+        \\
+        \\    if (getOptZstNav() == null) @panic("opt zst nav must be non-null");
+        \\
+        \\    // Sentinel-only `[0:0]u8` occupies 1 runtime byte and must still emit a real `.sym_addr`.
+        \\    if (getEmptySentinelNav()[0] != 0) @panic("bad sentinel-only nav");
+        \\
+        \\    // Exercise all architectures (including zero-feature arches like `lanai`, `xcore`, and `generic`-family).
+        \\    var total: usize = 0;
+        \\    for (std.meta.tags(std.Target.Cpu.Arch)) |a| {
+        \\        const feats = getArchFeatures(a);
+        \\        if (@intFromPtr(feats.ptr) == 0) @panic("null features ptr");
+        \\        total += feats.len;
+        \\    }
+        \\    if (total == 0) @panic("expected features");
+        \\}
+        \\
+        ,
+    });
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    try env_map.put("ZEST_SSA", "1");
+    try env_map.put("ZEST_SSA_NO_CACHE", "1");
+    try env_map.put("ZEST_SSA_STATS", "1");
+
+    const expected_compiled_fqns = [_][]const u8{
+        "zst_ptrs.getEmptyArrNav",
+        "zst_ptrs.getAlignedEmptyNav",
+        "zst_ptrs.getVoidNav",
+        "zst_ptrs.getEmptyStructNav",
+        "zst_ptrs.getEmptyUavPtr",
+        "zst_ptrs.getEmptyUavSlice",
+        "zst_ptrs.getOffsetZstPtr",
+        "zst_ptrs.getOptZstNav",
+        "zst_ptrs.getEmptySentinelNav",
+        "Target.Cpu.Arch.allFeaturesList",
+    };
+
+    // 1. Cross-compile for x86_64-windows COFF in ReleaseSafe with ZestSSA.
+    const win_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,      "build-exe",
+            "-target",     "x86_64-windows",
+            "-OReleaseSafe",
+            "-fno-llvm",
+            "-fno-emit-implib",
+            "--zig-lib-dir", lib_dir,
+            "--global-cache-dir", global_cache,
+            "-femit-bin=zst_ptrs_win.exe",
+            "zst_ptrs.zig",
+        },
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (win_res.term != .exited or win_res.term.exited != 0) {
+        std.debug.print("[zst_ptrs x86_64-windows] build failed (term={any}):\n{s}\n", .{ win_res.term, win_res.stderr });
+        return error.CoffCrossBuildFailed;
+    }
+    for (expected_compiled_fqns) |fqn| {
+        const needle = try std.fmt.allocPrint(arena, "ZEST_SSA compiled: {s} ", .{fqn});
+        if (mem.indexOf(u8, win_res.stderr, needle) == null) {
+            std.debug.print("[zst_ptrs x86_64-windows] ZestSSA fell back or skipped '{s}'; stderr:\n{s}\n", .{ fqn, win_res.stderr });
+            return error.ZestSsaUnexpectedFallback;
+        }
+    }
+
+    // 2. Compile and run natively in ReleaseSafe with ZestSSA to validate runtime invariants.
+    const builtin = @import("builtin");
+    const native_exe = if (builtin.os.tag == .windows) "zst_ptrs_native.exe" else "zst_ptrs_native";
+    const native_bin = try Dir.path.join(arena, &.{ dir, native_exe });
+    const emit_native = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{native_exe});
+    var native_argv: std.ArrayList([]const u8) = .empty;
+    try native_argv.appendSlice(arena, &.{
+        compiler,        "build-exe",
+        "-OReleaseSafe", "-fno-llvm",
+    });
+    if (builtin.os.tag == .windows) {
+        try native_argv.append(arena, "-fno-emit-implib");
+    }
+    try native_argv.appendSlice(arena, &.{
+        "--zig-lib-dir",      lib_dir,
+        "--global-cache-dir", global_cache,
+        emit_native,          "zst_ptrs.zig",
+    });
+    const native_res = try std.process.run(arena, io, .{
+        .argv = native_argv.items,
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (native_res.term != .exited or native_res.term.exited != 0) {
+        std.debug.print("[zst_ptrs native] build failed (term={any}):\n{s}\n", .{ native_res.term, native_res.stderr });
+        return error.NativeBuildFailed;
+    }
+    const native_prefix: ?[]const u8 = switch (builtin.cpu.arch) {
+        .x86_64 => "ZEST_SSA compiled: ",
+        .aarch64 => "ZEST_SSA compiled (aarch64): ",
+        else => null,
+    };
+    if (native_prefix) |prefix| {
+        for (expected_compiled_fqns) |fqn| {
+            const needle = try std.fmt.allocPrint(arena, "{s}{s} ", .{ prefix, fqn });
+            if (mem.indexOf(u8, native_res.stderr, needle) == null) {
+                std.debug.print("[zst_ptrs native] ZestSSA fell back or skipped '{s}'; stderr:\n{s}\n", .{ fqn, native_res.stderr });
+                return error.ZestSsaUnexpectedFallback;
+            }
+        }
+    }
+    const run_res = try std.process.run(arena, io, .{
+        .argv = &.{native_bin},
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (run_res.term != .exited or run_res.term.exited != 0) {
+        std.debug.print("[zst_ptrs native] run failed (term={any}):\n{s}\n", .{ run_res.term, run_res.stderr });
+        return error.NativeRunFailed;
+    }
+}
+
+/// Regression test for `zest-lv3`: Mach-O aarch64 range-extension thunks for
+/// `__TEXT_ZIG,__text_zig`.
+///
+/// Three 32 MiB-aligned functions push at least one caller past `0x108000000`,
+/// overflowing ARM64's signed `i28` (+/-128 MiB) branch displacement when calling
+/// `_exit` in `__TEXT,__stubs` (~`0x100001748`). Before the fix, `createThunks`
+/// skipped `__TEXT_ZIG` completely, causing `getThunk` / `Thunk.getTargetAddress`
+/// to panic during `ZigObject.resolveRelocs`.
+fn infraMachoAarch64ZigTextThunks(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const far_src = try Dir.path.join(arena, &.{ dir, "far_branch.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = far_src,
+        .data =
+        \\extern "c" fn _exit(status: c_int) noreturn;
+        \\
+        \\export fn pad1() align(32 * 1024 * 1024) void {
+        \\    _exit(1);
+        \\}
+        \\export fn pad2() align(32 * 1024 * 1024) void {
+        \\    _exit(2);
+        \\}
+        \\export fn pad3() align(32 * 1024 * 1024) void {
+        \\    _exit(3);
+        \\}
+        \\
+        \\pub fn main() void {
+        \\    pad1();
+        \\    pad2();
+        \\    pad3();
+        \\}
+        \\
+        ,
+    });
+
+    const far_bin = try Dir.path.join(arena, &.{ dir, "far_branch_macos" });
+    const far_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "aarch64-macos",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-lc",                "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=far_branch_macos",
+            "far_branch.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (far_res.term != .exited or far_res.term.exited != 0) {
+        std.debug.print("[macho_aarch64_zig_text_thunks far] build failed (term={any}):\n{s}\n", .{ far_res.term, far_res.stderr });
+        return error.MachoFarBranchBuildFailed;
+    }
+
+    // Verify valid 64-bit Mach-O header magic (MH_MAGIC_64 = 0xfeedfacf LE).
+    {
+        const f = try Dir.cwd().openFile(io, far_bin, .{});
+        defer f.close(io);
+        var hdr: [4]u8 = undefined;
+        const n = try f.readPositionalAll(io, &hdr, 0);
+        if (n < 4 or !mem.eql(u8, &hdr, &.{ 0xcf, 0xfa, 0xed, 0xfe })) {
+            return error.InvalidMachoHeader;
+        }
+    }
+    // Remove the ~100 MiB sparse binary immediately to keep temp disk usage tiny.
+    Dir.cwd().deleteFile(io, far_bin) catch {};
+
+    // Also verify a normal small aarch64-macos binary still links cleanly.
+    const small_src = try Dir.path.join(arena, &.{ dir, "small_macos.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = small_src,
+        .data =
+        \\extern "c" fn _exit(status: c_int) noreturn;
+        \\pub fn main() void {
+        \\    _exit(0);
+        \\}
+        \\
+        ,
+    });
+    const small_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "aarch64-macos",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-lc",                "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=small_macos",
+            "small_macos.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (small_res.term != .exited or small_res.term.exited != 0) {
+        std.debug.print("[macho_aarch64_zig_text_thunks small] build failed (term={any}):\n{s}\n", .{ small_res.term, small_res.stderr });
+        return error.MachoSmallBuildFailed;
+    }
+}
+
+/// Regression test for `zest-f5p`: Mach-O `ZigObject.updateNavCode` must honor
+/// `nav_ty.abiAlignment(zcu)` for data globals without an explicit `align(...)`
+/// on the `var` declaration (e.g. `std.heap.SafeAllocator` has `align(128)` on
+/// AArch64). Before the fix, `updateNavCode` applied `defaultFunctionAlignment`
+/// (4 bytes on AArch64), placing over-aligned globals at unaligned addresses in
+/// `__DATA_ZIG` and triggering runtime `incorrectAlignment` panics.
+fn infraMachoAarch64GlobalAbiAlignment(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src_path = try Dir.path.join(arena, &.{ dir, "global_align.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src_path,
+        .data =
+        \\extern "c" fn _exit(status: c_int) noreturn;
+        \\
+        \\const OverAligned = struct {
+        \\    x: u64 align(128) = 1,
+        \\};
+        \\
+        \\var pad: u32 = 0x12345678;
+        \\var over: OverAligned = .{};
+        \\var over2: OverAligned = .{};
+        \\
+        \\pub fn main() void {
+        \\    const sum = @as(u64, pad) +% over.x +% over2.x;
+        \\    _exit(@intCast(sum & 0x7f));
+        \\}
+        \\
+        ,
+    });
+
+    const bin_path = try Dir.path.join(arena, &.{ dir, "global_align_macos" });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "aarch64-macos",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-lc",                "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=global_align_macos",
+            "global_align.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("[macho_aarch64_global_abi_alignment] build failed (term={any}):\n{s}\n", .{ res.term, res.stderr });
+        return error.MachoGlobalAlignBuildFailed;
+    }
+
+    // Parse Mach-O 64-bit header and LC_SYMTAB directly to verify symbol vaddrs.
+    const macho = std.macho;
+    const bytes = try Dir.cwd().readFileAlloc(io, bin_path, arena, .unlimited);
+    if (bytes.len < @sizeOf(macho.mach_header_64)) return error.InvalidMachoHeader;
+    const hdr = mem.bytesToValue(macho.mach_header_64, bytes[0..@sizeOf(macho.mach_header_64)]);
+    if (hdr.magic != macho.MH_MAGIC_64) return error.InvalidMachoHeader;
+
+    var symtab_cmd: ?macho.symtab_command = null;
+    var cmd_off: usize = @sizeOf(macho.mach_header_64);
+    for (0..hdr.ncmds) |_| {
+        if (cmd_off + @sizeOf(macho.load_command) > bytes.len) return error.InvalidMachoLoadCommands;
+        const lc = mem.bytesToValue(macho.load_command, bytes[cmd_off..][0..@sizeOf(macho.load_command)]);
+        if (lc.cmdsize < @sizeOf(macho.load_command) or cmd_off + lc.cmdsize > bytes.len) {
+            return error.InvalidMachoLoadCommands;
+        }
+        if (lc.cmd == .SYMTAB) {
+            if (lc.cmdsize < @sizeOf(macho.symtab_command)) return error.InvalidMachoLoadCommands;
+            symtab_cmd = mem.bytesToValue(macho.symtab_command, bytes[cmd_off..][0..@sizeOf(macho.symtab_command)]);
+            break;
+        }
+        cmd_off += lc.cmdsize;
+    }
+
+    const symtab = symtab_cmd orelse return error.MissingMachoSymtab;
+    const sym_end = @as(usize, symtab.symoff) + @as(usize, symtab.nsyms) * @sizeOf(macho.nlist_64);
+    const str_end = @as(usize, symtab.stroff) + @as(usize, symtab.strsize);
+    if (sym_end > bytes.len or str_end > bytes.len) return error.InvalidMachoSymtab;
+    const strtab = bytes[symtab.stroff..str_end];
+
+    var over_addr: ?u64 = null;
+    var over2_addr: ?u64 = null;
+    var sym_idx: usize = 0;
+    while (sym_idx < symtab.nsyms) : (sym_idx += 1) {
+        const off = @as(usize, symtab.symoff) + sym_idx * @sizeOf(macho.nlist_64);
+        const nlist = mem.bytesToValue(macho.nlist_64, bytes[off..][0..@sizeOf(macho.nlist_64)]);
+        if (nlist.n_type.bits.is_stab != 0 or nlist.n_type.bits.type != .sect) continue;
+        if (nlist.n_strx >= strtab.len) continue;
+        const name = mem.sliceTo(strtab[nlist.n_strx..], 0);
+        if (mem.eql(u8, name, "_global_align.over")) {
+            over_addr = nlist.n_value;
+        } else if (mem.eql(u8, name, "_global_align.over2")) {
+            over2_addr = nlist.n_value;
+        }
+    }
+
+    const addr1 = over_addr orelse {
+        std.debug.print("[macho_aarch64_global_abi_alignment] missing symbol _global_align.over\n", .{});
+        return error.MissingOverSymbol;
+    };
+    const addr2 = over2_addr orelse {
+        std.debug.print("[macho_aarch64_global_abi_alignment] missing symbol _global_align.over2\n", .{});
+        return error.MissingOver2Symbol;
+    };
+    if (addr1 % 128 != 0 or addr2 % 128 != 0) {
+        std.debug.print(
+            "[macho_aarch64_global_abi_alignment] unaligned global(s): over=0x{x} (mod 128 = {d}), over2=0x{x} (mod 128 = {d})\n",
+            .{ addr1, addr1 % 128, addr2, addr2 % 128 },
+        );
+        return error.GlobalNotAbiAligned;
+    }
+}
+
+/// Regression test for `Coff.genUav` alignment upgrades on `x86_64-windows` (`-fno-llvm`).
+///
+/// When a comptime UAV is first lowered with a smaller alignment (e.g. `align(1)` or `align(8)`)
+/// and a subsequent function references the same interned UAV with a stricter alignment
+/// (`align(16)` or `align(64)`), `Coff.genUav` must realign the existing `.rdata` node and
+/// `Coff.flushMoved` must patch all existing target relocations (including previously compiled
+/// functions) to the new aligned RVA.
+fn infraCoffX8664UavAlignmentUpgrade(
+    gpa: mem.Allocator,
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    work_root: []const u8,
+) !void {
+    _ = gpa;
+    const dir = try Dir.path.join(arena, &.{ work_root, "coff_x86_64_uav_alignment_upgrade" });
+    try Dir.cwd().createDirPath(io, dir);
+
+    const src_path = try Dir.path.join(arena, &.{ dir, "uav_align.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src_path,
+        .data =
+        \\// Export both low->high and high->low declaration orders so that regardless of
+        \\// analysis order, at least one set of UAVs is first lowered with low alignment
+        \\// and then upgraded to align(16) / align(64).
+        \\export fn a_high_c1() *align(16) const [16]u8 {
+        \\    const c1: [16]u8 align(16) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    return &c1;
+        \\}
+        \\export fn a_high_c2() *align(16) const [16]u8 {
+        \\    const c2: [16]u8 align(16) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x02, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    return &c2;
+        \\}
+        \\export fn a_high_c3() *align(64) const [2]u64 {
+        \\    const c3: [2]u64 align(64) = .{ 0x1122334455667788, 0x99aabbccddeeff03 };
+        \\    return &c3;
+        \\}
+        \\export fn a_high_c4() *align(64) const [2]u64 {
+        \\    const c4: [2]u64 align(64) = .{ 0x1122334455667788, 0x99aabbccddeeff04 };
+        \\    return &c4;
+        \\}
+        \\export fn a_high_c5() *align(1024) const [2]u64 {
+        \\    const c5: [2]u64 align(1024) = .{ 0x1122334455667788, 0x99aabbccddeeff05 };
+        \\    return &c5;
+        \\}
+        \\
+        \\export fn z_low_pad() usize {
+        \\    const p1: u8 align(1) = 0x41;
+        \\    const c1: [16]u8 align(1) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    const p2: u8 align(1) = 0x42;
+        \\    const c2: [16]u8 align(1) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x02, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    const p3: u64 align(8) = 0x3333333333333333;
+        \\    const c3: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff03 };
+        \\    const p4: u64 align(8) = 0x4444444444444444;
+        \\    const c4: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff04 };
+        \\    const p5: u64 align(8) = 0x5555555555555555;
+        \\    const c5: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff05 };
+        \\    return @intFromPtr(&p1) ^ @intFromPtr(&c1) ^ @intFromPtr(&p2) ^ @intFromPtr(&c2) ^
+        \\        @intFromPtr(&p3) ^ @intFromPtr(&c3) ^ @intFromPtr(&p4) ^ @intFromPtr(&c4) ^
+        \\        @intFromPtr(&p5) ^ @intFromPtr(&c5);
+        \\}
+        \\export fn z_low_c1() *align(1) const [16]u8 {
+        \\    const c1: [16]u8 align(1) = .{
+        \\        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        \\        0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
+        \\    };
+        \\    return &c1;
+        \\}
+        \\export fn z_low_c4() *align(8) const [2]u64 {
+        \\    const c4: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff04 };
+        \\    return &c4;
+        \\}
+        \\export fn z_low_c5() *align(8) const [2]u64 {
+        \\    const c5: [2]u64 align(8) = .{ 0x1122334455667788, 0x99aabbccddeeff05 };
+        \\    return &c5;
+        \\}
+        \\
+        \\pub fn main() void {}
+        \\
+        ,
+    });
+
+    const bin_path = try Dir.path.join(arena, &.{ dir, "uav_align.exe" });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,             "build-exe",
+            "-target",            "x86_64-windows",
+            "-OReleaseSafe",      "-fno-llvm",
+            "-fno-emit-implib",   "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         "-femit-bin=uav_align.exe",
+            "uav_align.zig",
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("[coff_x86_64_uav_alignment_upgrade] build failed (term={any}):\n{s}\n", .{ res.term, res.stderr });
+        return error.CoffUavAlignBuildFailed;
+    }
+
+    const bytes = try Dir.cwd().readFileAlloc(io, bin_path, arena, .unlimited);
+    if (bytes.len < 0x40) return error.InvalidPeHeader;
+    if (!mem.eql(u8, bytes[0..2], "MZ")) return error.InvalidPeHeader;
+    const pe_off: usize = mem.readInt(u32, bytes[0x3c..0x40], .little);
+    if (pe_off + 4 + @sizeOf(std.coff.Header) > bytes.len) return error.InvalidPeHeader;
+    if (!mem.eql(u8, bytes[pe_off..][0..4], "PE\x00\x00")) return error.InvalidPeHeader;
+
+    const coff_hdr = mem.bytesToValue(std.coff.Header, bytes[pe_off + 4 ..][0..@sizeOf(std.coff.Header)]);
+    const opt_off = pe_off + 4 + @sizeOf(std.coff.Header);
+    if (coff_hdr.size_of_optional_header < 116) return error.InvalidPeOptionalHeader;
+    if (opt_off + coff_hdr.size_of_optional_header > bytes.len) return error.InvalidPeHeader;
+    const magic = mem.readInt(u16, bytes[opt_off..][0..2], .little);
+    if (magic != 0x20b) return error.InvalidPeOptionalHeader; // PE32+
+
+    // Export directory RVA is data directory 0 at opt_off + 112 in PE32+.
+    const export_dir_rva = mem.readInt(u32, bytes[opt_off + 112 ..][0..4], .little);
+
+    const sec_table_off = opt_off + coff_hdr.size_of_optional_header;
+    const sec_size = @sizeOf(std.coff.SectionHeader);
+    if (sec_table_off + @as(usize, coff_hdr.number_of_sections) * sec_size > bytes.len) {
+        return error.InvalidPeSectionTable;
+    }
+
+    const SectionSlice = struct {
+        vaddr: u32,
+        vsize: u32,
+        data: []const u8,
+    };
+    const sections = try arena.alloc(SectionSlice, coff_hdr.number_of_sections);
+    var rdata_sec: ?SectionSlice = null;
+    for (0..coff_hdr.number_of_sections) |i| {
+        const sh = mem.bytesToValue(std.coff.SectionHeader, bytes[sec_table_off + i * sec_size ..][0..sec_size]);
+        const raw_end = @as(usize, sh.pointer_to_raw_data) + @as(usize, sh.size_of_raw_data);
+        if (raw_end > bytes.len) return error.InvalidPeSectionBounds;
+        sections[i] = .{
+            .vaddr = sh.virtual_address,
+            .vsize = sh.virtual_size,
+            .data = bytes[sh.pointer_to_raw_data..raw_end],
+        };
+        const sec_name = mem.sliceTo(&sh.name, 0);
+        if (mem.eql(u8, sec_name, ".rdata")) {
+            rdata_sec = sections[i];
+        }
+    }
+
+    const rdata = rdata_sec orelse return error.MissingRdataSection;
+
+    const rvaToSlice = struct {
+        fn call(secs: []const SectionSlice, rva: u32) ?[]const u8 {
+            for (secs) |s| {
+                if (rva >= s.vaddr and rva < s.vaddr + s.data.len) {
+                    return s.data[rva - s.vaddr ..];
+                }
+            }
+            return null;
+        }
+    }.call;
+
+    const ExpectedUav = struct {
+        name: []const u8,
+        pattern: [16]u8,
+        req_align: u32,
+    };
+    const expected_uavs = [_]ExpectedUav{
+        .{
+            .name = "c1",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x01, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 16,
+        },
+        .{
+            .name = "c2",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x02, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 16,
+        },
+        .{
+            .name = "c3",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x03, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 64,
+        },
+        .{
+            .name = "c4",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x04, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 64,
+        },
+        .{
+            .name = "c5",
+            .pattern = .{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x05, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99 },
+            .req_align = 1024,
+        },
+    };
+
+    var uav_rvas: [expected_uavs.len]u32 = undefined;
+    for (expected_uavs, 0..) |uav, idx| {
+        const first = mem.indexOf(u8, rdata.data, &uav.pattern) orelse {
+            std.debug.print("[coff_x86_64_uav_alignment_upgrade] missing UAV {s} in .rdata\n", .{uav.name});
+            return error.MissingUavInRdata;
+        };
+        if (mem.indexOfPos(u8, rdata.data, first + 1, &uav.pattern) != null) {
+            std.debug.print("[coff_x86_64_uav_alignment_upgrade] duplicate UAV {s} in .rdata\n", .{uav.name});
+            return error.DuplicateUavInRdata;
+        }
+        const rva = rdata.vaddr + @as(u32, @intCast(first));
+        if (rva % uav.req_align != 0) {
+            std.debug.print(
+                "[coff_x86_64_uav_alignment_upgrade] UAV {s} misaligned: rva=0x{x} (mod {d} = {d})\n",
+                .{ uav.name, rva, uav.req_align, rva % uav.req_align },
+            );
+            return error.UavNotRealigned;
+        }
+        uav_rvas[idx] = rva;
+    }
+
+    // Parse PE export table to verify that both previously-compiled low-alignment functions
+    // and high-alignment functions were patched by `flushMoved` to point to the same aligned RVA.
+    const exp_slice = rvaToSlice(sections, export_dir_rva) orelse return error.MissingPeExportDir;
+    if (exp_slice.len < @sizeOf(std.coff.ExportDirectoryTable)) return error.InvalidPeExportDir;
+    const exp_dir = mem.bytesToValue(std.coff.ExportDirectoryTable, exp_slice[0..@sizeOf(std.coff.ExportDirectoryTable)]);
+    const eat_slice = rvaToSlice(sections, exp_dir.export_address_table_rva) orelse return error.InvalidPeExportDir;
+    const npt_slice = rvaToSlice(sections, exp_dir.name_pointer_table_rva) orelse return error.InvalidPeExportDir;
+    const ord_slice = rvaToSlice(sections, exp_dir.ordinal_table_rva) orelse return error.InvalidPeExportDir;
+
+    const findExportRva = struct {
+        fn call(
+            secs: []const SectionSlice,
+            num_names: u32,
+            eat: []const u8,
+            npt: []const u8,
+            ord: []const u8,
+            target_name: []const u8,
+        ) ?u32 {
+            for (0..num_names) |i| {
+                if (i * 4 + 4 > npt.len or i * 2 + 2 > ord.len) return null;
+                const name_rva = mem.readInt(u32, npt[i * 4 ..][0..4], .little);
+                const name_bytes = rvaToSlice(secs, name_rva) orelse continue;
+                const name = mem.sliceTo(name_bytes, 0);
+                if (mem.eql(u8, name, target_name)) {
+                    const ordinal = mem.readInt(u16, ord[i * 2 ..][0..2], .little);
+                    const eat_off = @as(usize, ordinal) * 4;
+                    if (eat_off + 4 > eat.len) return null;
+                    return mem.readInt(u32, eat[eat_off..][0..4], .little);
+                }
+            }
+            return null;
+        }
+    }.call;
+
+    // Each getter emits `48 8d 05 <disp32>` (`lea disp32(%rip), %rax`) followed by `c3` (`ret`).
+    const decodeLeaRaxTarget = struct {
+        fn call(secs: []const SectionSlice, fn_rva: u32) !u32 {
+            const code = rvaToSlice(secs, fn_rva) orelse return error.InvalidExportFunctionRva;
+            if (code.len < 7 or code[0] != 0x48 or code[1] != 0x8d or code[2] != 0x05) {
+                return error.UnexpectedGetterPrologue;
+            }
+            const disp = mem.readInt(i32, code[3..7], .little);
+            const target: i64 = @as(i64, fn_rva) + 7 + @as(i64, disp);
+            if (target < 0 or target > std.math.maxInt(u32)) return error.InvalidLeaTarget;
+            return @intCast(target);
+        }
+    }.call;
+
+    const pairs = [_]struct { low: []const u8, high: []const u8, uav_idx: usize }{
+        .{ .low = "z_low_c1", .high = "a_high_c1", .uav_idx = 0 },
+        .{ .low = "z_low_c4", .high = "a_high_c4", .uav_idx = 3 },
+        .{ .low = "z_low_c5", .high = "a_high_c5", .uav_idx = 4 },
+    };
+    for (pairs) |pair| {
+        const low_fn_rva = findExportRva(sections, exp_dir.number_of_names, eat_slice, npt_slice, ord_slice, pair.low) orelse return error.MissingExportSymbol;
+        const high_fn_rva = findExportRva(sections, exp_dir.number_of_names, eat_slice, npt_slice, ord_slice, pair.high) orelse return error.MissingExportSymbol;
+        const low_target = try decodeLeaRaxTarget(sections, low_fn_rva);
+        const high_target = try decodeLeaRaxTarget(sections, high_fn_rva);
+        const expected_rva = uav_rvas[pair.uav_idx];
+        if (low_target != expected_rva or high_target != expected_rva) {
+            std.debug.print(
+                "[coff_x86_64_uav_alignment_upgrade] relocation mismatch for {s}/{s}: low=0x{x}, high=0x{x}, expected=0x{x}\n",
+                .{ pair.low, pair.high, low_target, high_target, expected_rva },
+            );
+            return error.StaleUavTargetRelocation;
+        }
+    }
+}
+
+/// Regression test for upstream COFF linker bug where PE32/PE32+ optional headers
+/// hardcoded `size_of_stack_reserve = default_size_of_stack_reserve` (16 MiB) and
+/// ignored `--stack` (`options.stack_size`), causing `STATUS_STACK_OVERFLOW` on
+/// Windows when running binaries requiring larger stacks (e.g. self-hosted `zest.exe`).
+fn infraCoffX8664StackSize(
+    gpa: mem.Allocator,
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    work_root: []const u8,
+) !void {
+    _ = gpa;
+    const dir = try Dir.path.join(arena, &.{ work_root, "coff_x86_64_stack_size" });
+    try Dir.cwd().createDirPath(io, dir);
+
+    const src_path = try Dir.path.join(arena, &.{ dir, "stack_size.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src_path,
+        .data = "pub fn main() void {}\n",
+    });
+
+    const Case = struct {
+        out_name: []const u8,
+        stack_arg: ?[]const u8,
+        expected_reserve: u64,
+        expected_commit: u64,
+    };
+    const cases = [_]Case{
+        .{
+            .out_name = "stack_46m.exe",
+            .stack_arg = "48234496",
+            .expected_reserve = 48234496,
+            .expected_commit = 0x1000,
+        },
+        .{
+            .out_name = "stack_default.exe",
+            .stack_arg = null,
+            .expected_reserve = 0x1000000,
+            .expected_commit = 0x1000,
+        },
+        .{
+            .out_name = "stack_small.exe",
+            .stack_arg = "2048",
+            .expected_reserve = 2048,
+            .expected_commit = 2048,
+        },
+    };
+
+    const opt_hdr_size = @sizeOf(std.coff.OptionalHeader.@"PE32+");
+    const reserve_off = @offsetOf(std.coff.OptionalHeader.@"PE32+", "size_of_stack_reserve");
+    const commit_off = @offsetOf(std.coff.OptionalHeader.@"PE32+", "size_of_stack_commit");
+    comptime {
+        std.debug.assert(reserve_off == 72);
+        std.debug.assert(commit_off == 80);
+    }
+
+    for (cases) |c| {
+        const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{c.out_name});
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{
+            compiler,             "build-exe",
+            "-target",            "x86_64-windows",
+            "-fno-llvm",          "--zig-lib-dir",
+            lib_dir,              "--global-cache-dir",
+            global_cache,         emit_flag,
+        });
+        if (c.stack_arg) |arg| {
+            try argv.appendSlice(arena, &.{ "--stack", arg });
+        }
+        try argv.append(arena, "stack_size.zig");
+
+        const res = try std.process.run(arena, io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = dir },
+        });
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("[coff_x86_64_stack_size] build {s} failed (term={any}):\n{s}\n", .{ c.out_name, res.term, res.stderr });
+            return error.CoffStackSizeBuildFailed;
+        }
+
+        const bin_path = try Dir.path.join(arena, &.{ dir, c.out_name });
+        const bytes = try Dir.cwd().readFileAlloc(io, bin_path, arena, .unlimited);
+        if (bytes.len < 0x40 or !mem.eql(u8, bytes[0..2], "MZ")) return error.InvalidPeHeader;
+        const pe_off: usize = mem.readInt(u32, bytes[0x3c..0x40], .little);
+        if (pe_off > bytes.len or bytes.len - pe_off < 4 + @sizeOf(std.coff.Header)) return error.InvalidPeHeader;
+        if (!mem.eql(u8, bytes[pe_off..][0..4], "PE\x00\x00")) return error.InvalidPeHeader;
+
+        const coff_hdr = mem.bytesToValue(std.coff.Header, bytes[pe_off + 4 ..][0..@sizeOf(std.coff.Header)]);
+        const opt_off = pe_off + 4 + @sizeOf(std.coff.Header);
+        if (coff_hdr.size_of_optional_header < opt_hdr_size) return error.InvalidPeOptionalHeader;
+        if (opt_off > bytes.len or bytes.len - opt_off < opt_hdr_size) return error.InvalidPeHeader;
+
+        const magic = mem.readInt(u16, bytes[opt_off..][0..2], .little);
+        if (magic != 0x20b) return error.InvalidPeOptionalHeader;
+
+        const actual_reserve = mem.readInt(u64, bytes[opt_off + reserve_off ..][0..8], .little);
+        const actual_commit = mem.readInt(u64, bytes[opt_off + commit_off ..][0..8], .little);
+        if (actual_reserve != c.expected_reserve or actual_commit != c.expected_commit) {
+            std.debug.print(
+                "[coff_x86_64_stack_size] {s}: reserve=0x{x} (expected 0x{x}), commit=0x{x} (expected 0x{x})\n",
+                .{ c.out_name, actual_reserve, c.expected_reserve, actual_commit, c.expected_commit },
+            );
+            return error.CoffStackSizeMismatch;
+        }
+    }
+
+    // PE32 (32-bit x86-windows) rejects `--stack` > maxInt(u32) cleanly before creating
+    // the output file (without hitting `initHeaders`'s `defer assert` panic).
+    {
+        const overflow_name = "stack_pe32_overflow.exe";
+        const overflow_path = try Dir.path.join(arena, &.{ dir, overflow_name });
+        Dir.cwd().deleteFile(io, overflow_path) catch {};
+
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{
+                compiler,                                "build-exe",
+                "-target",                               "x86-windows",
+                "-fno-llvm",                             "--zig-lib-dir",
+                lib_dir,                                 "--global-cache-dir",
+                global_cache,                            "-femit-bin=" ++ overflow_name,
+                "--stack",                               "4294967296",
+                "stack_size.zig",
+            },
+            .cwd = .{ .path = dir },
+        });
+        if (res.term != .exited or res.term.exited == 0) {
+            std.debug.print(
+                "[coff_x86_64_stack_size] PE32 overflow expected clean non-zero exit, got term={any}:\n{s}\n",
+                .{ res.term, res.stderr },
+            );
+            return error.CoffPe32OverflowBadExit;
+        }
+        if (mem.indexOf(u8, res.stderr, "reached unreachable code") != null or
+            mem.indexOf(u8, res.stderr, "panic:") != null)
+        {
+            std.debug.print(
+                "[coff_x86_64_stack_size] PE32 overflow panicked:\n{s}\n",
+                .{res.stderr},
+            );
+            return error.CoffPe32OverflowPanicked;
+        }
+        if (mem.indexOf(u8, res.stderr, "StackSizeTooLarge") == null) {
+            std.debug.print(
+                "[coff_x86_64_stack_size] PE32 overflow missing StackSizeTooLarge diagnostic:\n{s}\n",
+                .{res.stderr},
+            );
+            return error.CoffPe32OverflowMissingDiag;
+        }
+        if (Dir.cwd().statFile(io, overflow_path, .{})) |_| {
+            std.debug.print("[coff_x86_64_stack_size] PE32 overflow left output file on disk\n", .{});
+            return error.CoffPe32OverflowLeftFile;
+        } else |_| {}
+    }
+}
+
+/// Regression test for upstream x86_64 `CodeGen.zig` bug where legacy non-VEX
+/// SSE/SSE2 128-bit instructions (e.g. `pxor (%rax), %xmm0`, `por 0x10(%rsp), %xmm0`,
+/// `pand`, `paddb`) folded unaligned `.mem` operands without 16-byte alignment
+/// guarantees, causing `#GP(0)` / `0xC0000005` on baseline `x86_64` CPUs without AVX.
+fn infraX8664Sse2UnalignedM128(
+    _: mem.Allocator,
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    dir: []const u8,
+) !void {
+    const obj_src = try Dir.path.join(arena, &.{ dir, "sse2_obj.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = obj_src,
+        .data =
+        \\pub export fn testU128XorConst(a: u128) u128 {
+        \\    return a ^ 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\pub export fn testU128Or(p: u64, a: u128, b: u128) u128 {
+        \\    _ = p;
+        \\    return a | b;
+        \\}
+        \\pub export fn testU128And(p: u64, a: u128, b: u128) u128 {
+        \\    _ = p;
+        \\    return a & b;
+        \\}
+        \\pub export fn testU128Not(a: u128) u128 {
+        \\    return ~a;
+        \\}
+        \\pub export fn testU128EqConst(a: u128) bool {
+        \\    return a == 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\pub export fn testVec16Add(a: @Vector(16, u8), b: @Vector(16, u8)) @Vector(16, u8) {
+        \\    return a +% b;
+        \\}
+        \\
+        ,
+    });
+
+    const run_src = try Dir.path.join(arena, &.{ dir, "sse2_run.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = run_src,
+        .data =
+        \\const std = @import("std");
+        \\noinline fn xorConst(a: u128) u128 {
+        \\    return a ^ 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\noinline fn bitOr(a: u128, b: u128) u128 {
+        \\    return a | b;
+        \\}
+        \\noinline fn bitAnd(a: u128, b: u128) u128 {
+        \\    return a & b;
+        \\}
+        \\noinline fn bitNot(a: u128) u128 {
+        \\    return ~a;
+        \\}
+        \\noinline fn eqConst(a: u128) bool {
+        \\    return a == 0x0123456789abcdef_fedcba9876543210;
+        \\}
+        \\noinline fn vecAdd(a: @Vector(16, u8), b: @Vector(16, u8)) @Vector(16, u8) {
+        \\    return a +% b;
+        \\}
+        \\noinline fn xorAlign1(a: u128, ptr: *align(1) const u128) u128 {
+        \\    return a ^ ptr.*;
+        \\}
+        \\noinline fn orAlign8(a: u128, ptr: *align(8) const u128) u128 {
+        \\    return a | ptr.*;
+        \\}
+        \\noinline fn andAlign1(a: u128, ptr: *align(1) const u128) u128 {
+        \\    return a & ptr.*;
+        \\}
+        \\noinline fn notAlign1(ptr: *align(1) const u128) u128 {
+        \\    return ~ptr.*;
+        \\}
+        \\noinline fn eqAlign8(ptr: *align(8) const u128, expected: u128) bool {
+        \\    return ptr.* == expected;
+        \\}
+        \\noinline fn vecAddAlign1(a: @Vector(16, u8), vptr: *align(1) const @Vector(16, u8)) @Vector(16, u8) {
+        \\    return a +% vptr.*;
+        \\}
+        \\pub fn main() void {
+        \\    const c: u128 = 0x0123456789abcdef_fedcba9876543210;
+        \\    if (xorConst(c) != 0) @panic("xorConst");
+        \\    if (bitOr(0x0f0f0f0f0f0f0f0f_0000000000000000, 0x0000000000000000_f0f0f0f0f0f0f0f0) != 0x0f0f0f0f0f0f0f0f_f0f0f0f0f0f0f0f0) @panic("bitOr");
+        \\    if (bitAnd(c, 0xffffffff00000000_00000000ffffffff) != 0x0123456700000000_0000000076543210) @panic("bitAnd");
+        \\    if (bitNot(c) != ~c) @panic("bitNot");
+        \\    if (!eqConst(c) or eqConst(c ^ 1)) @panic("eqConst");
+        \\    const v1: @Vector(16, u8) = @splat(10);
+        \\    const v2: @Vector(16, u8) = @splat(32);
+        \\    const v3 = vecAdd(v1, v2);
+        \\    if (v3[0] != 42 or v3[15] != 42) @panic("vecAdd");
+        \\
+        \\    // Guaranteed-misaligned pointers (`+1` and `+8` inside an align(16) buffer)
+        \\    // so any folded legacy SSE2 `m128` operand deterministically raises `#GP(0)` / SIGSEGV.
+        \\    var buf: [32]u8 align(16) = undefined;
+        \\    const c_bytes: [16]u8 = @bitCast(c);
+        \\    @memcpy(buf[1..17], &c_bytes);
+        \\    std.mem.doNotOptimizeAway(&buf);
+        \\    const p1: *align(1) const u128 = @ptrCast(&buf[1]);
+        \\    if (xorAlign1(c, p1) != 0) @panic("xorAlign1");
+        \\    if (andAlign1(0xffffffff00000000_00000000ffffffff, p1) != 0x0123456700000000_0000000076543210) @panic("andAlign1");
+        \\    if (notAlign1(p1) != ~c) @panic("notAlign1");
+        \\
+        \\    @memcpy(buf[8..24], &c_bytes);
+        \\    std.mem.doNotOptimizeAway(&buf);
+        \\    const p8: *align(8) const u128 = @ptrCast(@alignCast(&buf[8]));
+        \\    if (orAlign8(0, p8) != c) @panic("orAlign8");
+        \\    if (!eqAlign8(p8, c) or eqAlign8(p8, c ^ 1)) @panic("eqAlign8");
+        \\
+        \\    const v2_bytes: [16]u8 = @bitCast(v2);
+        \\    @memcpy(buf[1..17], &v2_bytes);
+        \\    std.mem.doNotOptimizeAway(&buf);
+        \\    const vp1: *align(1) const @Vector(16, u8) = @ptrCast(&buf[1]);
+        \\    const v4 = vecAddAlign1(v1, vp1);
+        \\    if (v4[0] != 42 or v4[15] != 42) @panic("vecAddAlign1");
+        \\}
+        \\
+        ,
+    });
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("ZIG_LIB_DIR", lib_dir);
+    try env_map.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    // Force Zig's x86_64 CodeGen.zig backend (not ZestSSA) on baseline SSE2-only x86_64.
+    try env_map.put("ZEST_SSA", "0");
+
+    // 1. Build COFF object for baseline x86_64-windows-gnu (SSE2, no AVX).
+    const win_obj = try Dir.path.join(arena, &.{ dir, "sse2_obj_win.obj" });
+    const obj_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,
+            "build-obj",
+            "-target",
+            "x86_64-windows-gnu",
+            "-mcpu=x86_64",
+            "-fno-llvm",
+            "--zig-lib-dir",
+            lib_dir,
+            "--global-cache-dir",
+            global_cache,
+            "-femit-bin=sse2_obj_win.obj",
+            "sse2_obj.zig",
+        },
+        .cwd = .{ .path = dir },
+        .environ_map = &env_map,
+    });
+    if (obj_res.term != .exited or obj_res.term.exited != 0) {
+        std.debug.print("[x86_64_sse2_unaligned_m128] build-obj failed (term={any}):\n{s}\n", .{ obj_res.term, obj_res.stderr });
+        return error.Sse2ObjBuildFailed;
+    }
+
+    // Disassemble and verify no legacy SSE2 128-bit memory-operand instructions
+    // (pxor/por/pand/paddb with a memory operand `(...)` or `[...]`) were emitted.
+    // Fall back from `objdump` to `llvm-objdump` on spawn failure OR non-zero exit,
+    // and fail explicitly if neither succeeds or if expected symbols are missing.
+    const dis = dis: {
+        if (std.process.run(arena, io, .{
+            .argv = &.{ "objdump", "-d", win_obj },
+            .cwd = .{ .path = dir },
+        })) |r| {
+            if (r.term == .exited and r.term.exited == 0) break :dis r;
+        } else |_| {}
+        if (std.process.run(arena, io, .{
+            .argv = &.{ "llvm-objdump", "-d", win_obj },
+            .cwd = .{ .path = dir },
+        })) |r| {
+            if (r.term == .exited and r.term.exited == 0) break :dis r;
+        } else |_| {}
+        std.debug.print("[x86_64_sse2_unaligned_m128] neither objdump nor llvm-objdump succeeded on {s}\n", .{win_obj});
+        return error.DisassemblerFailed;
+    };
+
+    if (mem.indexOf(u8, dis.stdout, "testU128XorConst") == null) {
+        std.debug.print("[x86_64_sse2_unaligned_m128] disassembly missing expected symbol testU128XorConst\n", .{});
+        return error.MissingDisassemblySymbol;
+    }
+
+    const forbidden = [_][]const u8{ "pxor", "por", "pand", "paddb" };
+    var line_it = mem.splitScalar(u8, dis.stdout, '\n');
+    while (line_it.next()) |line| {
+        for (forbidden) |mnem| {
+            var search_start: usize = 0;
+            while (mem.indexOfPos(u8, line, search_start, mnem)) |pos| {
+                search_start = pos + mnem.len;
+                const leading_ok = pos == 0 or line[pos - 1] == ' ' or line[pos - 1] == '\t';
+                const rest_raw = line[pos + mnem.len ..];
+                const trailing_ok = rest_raw.len > 0 and (rest_raw[0] == ' ' or rest_raw[0] == '\t');
+                if (!leading_ok or !trailing_ok) continue;
+                const operands = if (mem.indexOfScalar(u8, rest_raw, '#')) |hash| rest_raw[0..hash] else rest_raw;
+                if (mem.indexOfScalar(u8, operands, '(') != null or mem.indexOfScalar(u8, operands, '[') != null) {
+                    std.debug.print("[x86_64_sse2_unaligned_m128] forbidden unaligned legacy SSE2 mem op:\n  {s}\n", .{line});
+                    return error.UnalignedSse2MemoryOperand;
+                }
+            }
+        }
+    }
+
+    // 2. Compile and run on native x86_64-linux with baseline -mcpu=x86_64 -fno-llvm.
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        const exe_res = try std.process.run(arena, io, .{
+            .argv = &.{
+                compiler,
+                "build-exe",
+                "-target",
+                "x86_64-linux-none",
+                "-mcpu=x86_64",
+                "-fno-llvm",
+                "--zig-lib-dir",
+                lib_dir,
+                "--global-cache-dir",
+                global_cache,
+                "-femit-bin=sse2_run",
+                "sse2_run.zig",
+            },
+            .cwd = .{ .path = dir },
+            .environ_map = &env_map,
+        });
+        if (exe_res.term != .exited or exe_res.term.exited != 0) {
+            std.debug.print("[x86_64_sse2_unaligned_m128] build-exe failed (term={any}):\n{s}\n", .{ exe_res.term, exe_res.stderr });
+            return error.Sse2ExeBuildFailed;
+        }
+        const run_exe = try Dir.path.join(arena, &.{ dir, "sse2_run" });
+        const run_res = try std.process.run(arena, io, .{
+            .argv = &.{run_exe},
+            .cwd = .{ .path = dir },
+        });
+        if (run_res.term != .exited or run_res.term.exited != 0) {
+            std.debug.print("[x86_64_sse2_unaligned_m128] sse2_run failed (term={any}):\n{s}\n", .{ run_res.term, run_res.stderr });
+            return error.Sse2ExeRunFailed;
+        }
+    }
+}
+
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("error: " ++ fmt ++ "\n", args);
     std.process.exit(1);
+}
+
+test "parseJobsArg" {
+    const testing = std.testing;
+
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 4, .consumed_next = false } }, parseJobsArg("-j4", null));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 12, .consumed_next = false } }, parseJobsArg("-j12", "ignored"));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 4, .consumed_next = true } }, parseJobsArg("-j", "4"));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 6, .consumed_next = true } }, parseJobsArg("--jobs", "6"));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 4, .consumed_next = false } }, parseJobsArg("--jobs=4", null));
+    try testing.expectEqual(JobsArgParseResult{ .parsed = .{ .jobs = 1, .consumed_next = false } }, parseJobsArg("--jobs=1", null));
+
+    try testing.expectEqual(JobsArgParseResult.missing_value, parseJobsArg("-j", null));
+    try testing.expectEqual(JobsArgParseResult.missing_value, parseJobsArg("--jobs", null));
+    try testing.expectEqual(JobsArgParseResult.missing_value, parseJobsArg("--jobs=", null));
+
+    switch (parseJobsArg("-j0", null)) {
+        .invalid_value => |v| try testing.expectEqualStrings("0", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("--jobs=0", null)) {
+        .invalid_value => |v| try testing.expectEqualStrings("0", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("-j", "0")) {
+        .invalid_value => |v| try testing.expectEqualStrings("0", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("--jobs", "abc")) {
+        .invalid_value => |v| try testing.expectEqualStrings("abc", v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseJobsArg("-jabc", null)) {
+        .invalid_value => |v| try testing.expectEqualStrings("abc", v),
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectEqual(JobsArgParseResult.not_jobs, parseJobsArg("--infra", null));
+    try testing.expectEqual(JobsArgParseResult.not_jobs, parseJobsArg("-v", null));
+    try testing.expectEqual(JobsArgParseResult.not_jobs, parseJobsArg("--compiler", "./zest"));
+}
+
+test "bounded worker pool executes all items once" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    const PoolTestCtx = struct {
+        counts: []std.atomic.Value(u32),
+        active: std.atomic.Value(usize),
+        max_active: std.atomic.Value(usize),
+    };
+    const worker = struct {
+        fn run(ctx: *PoolTestCtx, idx: usize) void {
+            const cur = ctx.active.fetchAdd(1, .acq_rel) + 1;
+            var prev_max = ctx.max_active.load(.monotonic);
+            while (cur > prev_max) {
+                if (ctx.max_active.cmpxchgWeak(prev_max, cur, .acq_rel, .monotonic)) |actual| {
+                    prev_max = actual;
+                } else break;
+            }
+            _ = ctx.counts[idx].fetchAdd(1, .monotonic);
+            _ = ctx.active.fetchSub(1, .acq_rel);
+        }
+    }.run;
+
+    // 1. Empty task list (no-op).
+    {
+        var empty_counts = [_]std.atomic.Value(u32){};
+        var ctx: PoolTestCtx = .{
+            .counts = &empty_counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 4, 0, &ctx, worker);
+        try testing.expectEqual(@as(usize, 0), ctx.max_active.load(.monotonic));
+    }
+
+    // 2. Single worker (deterministic sequential path).
+    {
+        var counts: [16]std.atomic.Value(u32) = undefined;
+        for (&counts) |*c| c.* = .init(0);
+        var ctx: PoolTestCtx = .{
+            .counts = &counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 1, counts.len, &ctx, worker);
+        for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), ctx.max_active.load(.monotonic));
+    }
+
+    // 3. Multi-worker bounded concurrency (jobs = 4, total = 64).
+    {
+        var counts: [64]std.atomic.Value(u32) = undefined;
+        for (&counts) |*c| c.* = .init(0);
+        var ctx: PoolTestCtx = .{
+            .counts = &counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 4, counts.len, &ctx, worker);
+        for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+        try testing.expect(ctx.max_active.load(.monotonic) <= 4);
+    }
+
+    // 4. More jobs than tasks (jobs = 8, total = 3).
+    {
+        var counts: [3]std.atomic.Value(u32) = undefined;
+        for (&counts) |*c| c.* = .init(0);
+        var ctx: PoolTestCtx = .{
+            .counts = &counts,
+            .active = .init(0),
+            .max_active = .init(0),
+        };
+        try runBoundedPool(io, 8, counts.len, &ctx, worker);
+        for (&counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+        try testing.expect(ctx.max_active.load(.monotonic) <= 3);
+    }
+}
+
+test "parseGlobalCacheDirArg handles separate, equals, missing, and empty values" {
+    const testing = std.testing;
+
+    switch (parseGlobalCacheDirArg("--global-cache-dir", "/tmp/zig-global")) {
+        .parsed => |p| {
+            try testing.expectEqualStrings("/tmp/zig-global", p.path);
+            try testing.expect(p.consumed_next);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseGlobalCacheDirArg("--global-cache-dir=/tmp/zig-global", null)) {
+        .parsed => |p| {
+            try testing.expectEqualStrings("/tmp/zig-global", p.path);
+            try testing.expect(!p.consumed_next);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseGlobalCacheDirArg("--global-cache-dir=rel/cache", "ignored")) {
+        .parsed => |p| {
+            try testing.expectEqualStrings("rel/cache", p.path);
+            try testing.expect(!p.consumed_next);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir", null));
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir", ""));
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir=", null));
+    try testing.expectEqual(GlobalCacheArgParseResult.missing_value, parseGlobalCacheDirArg("--global-cache-dir=", "/ignored"));
+
+    try testing.expectEqual(GlobalCacheArgParseResult.not_global_cache, parseGlobalCacheDirArg("--compiler", "./zest"));
+    try testing.expectEqual(GlobalCacheArgParseResult.not_global_cache, parseGlobalCacheDirArg("--global-cache-dir-other", "/tmp/x"));
+}
+
+test "resolveGlobalCacheDir respects CLI > env > default priority and anchors relative paths" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const cwd = "/work/repo";
+
+    // CLI absolute overrides env.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, "/ci/global-cache", "/env/cache");
+        defer alloc.free(resolved);
+        try testing.expectEqualStrings("/ci/global-cache", resolved);
+    }
+
+    // CLI relative is anchored against cwd and overrides env.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, "custom/cache", "/env/cache");
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, "custom/cache" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    // Env absolute is used when CLI is unset.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, "/runner/tmp/zig-global-cache");
+        defer alloc.free(resolved);
+        try testing.expectEqualStrings("/runner/tmp/zig-global-cache", resolved);
+    }
+
+    // Env relative is anchored against cwd when CLI is unset.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, "env-cache/zig");
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, "env-cache/zig" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    // Empty env string is ignored and falls back to default.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, "");
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, ".zig-cache", "zest-tests-global" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+
+    // Both unset falls back to <cwd>/.zig-cache/zest-tests-global.
+    {
+        const resolved = try resolveGlobalCacheDir(alloc, cwd, null, null);
+        defer alloc.free(resolved);
+        const expected = try Dir.path.join(alloc, &.{ cwd, ".zig-cache", "zest-tests-global" });
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolved);
+    }
+}
+
+test "infra_tests uses LPT ordering with long-pole tests first and unique entries" {
+    const testing = std.testing;
+
+    try testing.expect(infra_tests.len >= 3);
+    try testing.expectEqualStrings("zest_build_windows_coff_no_pdb_crash", infra_tests[0].name);
+    try testing.expectEqualStrings("zest_build_default_prefix_zest_out", infra_tests[1].name);
+    try testing.expectEqualStrings("zest_ssa_coff_zst_const_ptrs", infra_tests[2].name);
+
+    for (infra_tests, 0..) |a, i| {
+        try testing.expect(a.name.len > 0);
+        for (infra_tests[i + 1 ..]) |b| {
+            try testing.expect(!mem.eql(u8, a.name, b.name));
+            try testing.expect(a.func != b.func);
+        }
+    }
 }

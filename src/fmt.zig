@@ -8,7 +8,7 @@ const Color = std.zig.Color;
 const fatal = std.process.fatal;
 
 const usage_fmt =
-    \\Usage: zig fmt [file]...
+    \\Usage: zest fmt [file]...
     \\
     \\   Formats the input files and modifies them in-place.
     \\   Arguments can be files or directories, which are searched
@@ -312,7 +312,10 @@ fn fmtPathFile(
         break :mode .zig;
     };
 
-    var tree = try std.zig.Ast.parse(gpa, source_code, .{ .mode = mode });
+    var tree = try std.zig.Ast.parse(gpa, source_code, .{
+        .mode = mode,
+        .is_zest = mem.endsWith(u8, sub_path, ".zest"),
+    });
     defer tree.deinit(gpa);
 
     if (tree.errors.len != 0) {
