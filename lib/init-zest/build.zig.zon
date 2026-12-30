@@ -3,6 +3,7 @@
     .version = "0.1.0",
     .fingerprint = .FINGERPRINT,
     .minimum_zig_version = "_ZIGVER",
+    .minimum_zest_version = "_ZESTVER",
     .dependencies = .{},
     .paths = .{
         "build.zig",

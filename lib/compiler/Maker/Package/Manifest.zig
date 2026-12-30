@@ -38,6 +38,15 @@ pub const ErrorMessage = struct {
     off: u32,
 };
 
+/// Result of checking a package's declared `minimum_zest_version` against
+/// the active Zest toolchain version.
+pub const VersionCheck = enum {
+    /// No requirement was declared, or the active Zest version satisfies it.
+    compatible,
+    /// The active Zest version is older than the package requires.
+    incompatible,
+};
+
 name: []const u8,
 id: u32,
 version: std.SemanticVersion,
@@ -46,6 +55,10 @@ dependencies: std.array_hash_map.String(Dependency),
 dependencies_node: Ast.Node.OptionalIndex,
 paths: std.array_hash_map.String(void),
 minimum_zig_version: ?std.SemanticVersion,
+minimum_zest_version: ?std.SemanticVersion,
+/// Token index of the `minimum_zest_version` string literal, retained so
+/// version mismatch diagnostics can point directly at the declared value.
+minimum_zest_version_tok: Ast.OptionalTokenIndex,
 
 errors: []ErrorMessage,
 arena_state: std.heap.ArenaAllocator.State,
@@ -77,6 +90,8 @@ pub fn parse(gpa: Allocator, ast: *const Ast, rng: std.Random, options: ParseOpt
         .paths = .empty,
         .allow_missing_paths_field = options.allow_missing_paths_field,
         .minimum_zig_version = null,
+        .minimum_zest_version = null,
+        .minimum_zest_version_tok = .none,
         .buf = .empty,
     };
     defer p.buf.deinit(gpa);
@@ -98,6 +113,8 @@ pub fn parse(gpa: Allocator, ast: *const Ast, rng: std.Random, options: ParseOpt
         .dependencies_node = p.dependencies_node,
         .paths = try p.paths.clone(p.arena),
         .minimum_zig_version = p.minimum_zig_version,
+        .minimum_zest_version = p.minimum_zest_version,
+        .minimum_zest_version_tok = p.minimum_zest_version_tok,
         .errors = try p.arena.dupe(ErrorMessage, p.errors.items),
         .arena_state = arena_instance.state,
     };
@@ -106,6 +123,57 @@ pub fn parse(gpa: Allocator, ast: *const Ast, rng: std.Random, options: ParseOpt
 pub fn deinit(man: *Manifest, gpa: Allocator) void {
     man.arena_state.promote(gpa).deinit();
     man.* = undefined;
+}
+
+/// Returns whether `actual` satisfies a package's declared `required`
+/// `minimum_zest_version` using strict SemVer 2.0 ordering (build metadata
+/// such as `+zig.0.17.1` is ignored per spec).
+///
+/// Strictly monotonic:
+/// `0.4.0-dev.3 < 0.4.0-dev.4 < 0.4.0-dev.10 < 0.4.0-rc.1 < 0.4.0`.
+pub fn checkMinimumZestVersion(
+    required: std.SemanticVersion,
+    actual: std.SemanticVersion,
+) VersionCheck {
+    return if (actual.order(required) == .lt) .incompatible else .compatible;
+}
+
+/// Validates `man.minimum_zest_version` (when declared) against `actual`,
+/// appending a source-located diagnostic to `eb` when incompatible.
+///
+/// Returns `.incompatible` after recording the error so callers (`Maker.zig`
+/// and fork/fetch validators) can fail fast with a single message naming both
+/// the required and active Zest versions.
+pub fn validateMinimumZestVersion(
+    man: Manifest,
+    ast: Ast,
+    /// ErrorBundle null-terminated string index
+    src_path: u32,
+    actual: std.SemanticVersion,
+    eb: *std.zig.ErrorBundle.Wip,
+) Allocator.Error!VersionCheck {
+    const required = man.minimum_zest_version orelse return .compatible;
+    if (checkMinimumZestVersion(required, actual) == .compatible) return .compatible;
+
+    const tok = man.minimum_zest_version_tok.unwrap() orelse 0;
+    const start_loc = ast.tokenLocation(0, tok);
+    const tok_start = ast.tokenStart(tok);
+    try eb.addRootErrorMessage(.{
+        .msg = try eb.printString(
+            "package requires minimum_zest_version '{f}', but active Zest version is '{f}'",
+            .{ required, actual },
+        ),
+        .src_loc = try eb.addSourceLocation(.{
+            .src_path = src_path,
+            .span_start = tok_start,
+            .span_end = @intCast(tok_start + ast.tokenSlice(tok).len),
+            .span_main = tok_start,
+            .line = @intCast(start_loc.line),
+            .column = @intCast(start_loc.column),
+            .source_line = try eb.addString(ast.source[start_loc.line_start..start_loc.line_end]),
+        }),
+    });
+    return .incompatible;
 }
 
 pub fn copyErrorsIntoBundle(
@@ -149,6 +217,8 @@ const Parse = struct {
     paths: std.array_hash_map.String(void),
     allow_missing_paths_field: bool,
     minimum_zig_version: ?std.SemanticVersion,
+    minimum_zest_version: ?std.SemanticVersion,
+    minimum_zest_version_tok: Ast.OptionalTokenIndex,
 
     const InnerError = error{ ParseFailure, OutOfMemory };
 
@@ -198,6 +268,23 @@ const Parse = struct {
                 const version_text = try parseString(p, field_init);
                 p.minimum_zig_version = std.SemanticVersion.parse(version_text) catch |err| v: {
                     try appendError(p, ast.nodeMainToken(field_init), "unable to parse semantic version: {s}", .{@errorName(err)});
+                    break :v null;
+                };
+            } else if (mem.eql(u8, field_name, "minimum_zest_version")) {
+                if (p.minimum_zest_version_tok != .none) {
+                    try appendError(p, name_token, "duplicate field: 'minimum_zest_version'", .{});
+                    continue;
+                }
+                const version_text = try parseString(p, field_init);
+                const version_tok = ast.nodeMainToken(field_init);
+                p.minimum_zest_version_tok = .fromToken(version_tok);
+                p.minimum_zest_version = std.SemanticVersion.parse(version_text) catch |err| v: {
+                    try appendError(
+                        p,
+                        version_tok,
+                        "unable to parse minimum_zest_version semantic version: {s}",
+                        .{@errorName(err)},
+                    );
                     break :v null;
                 };
             } else {
@@ -587,6 +674,7 @@ pub fn load(
     error_bundle: *std.zig.ErrorBundle.Wip,
     manifest: *Manifest,
     allow_missing_paths_field: bool,
+    actual_zest_version: ?std.SemanticVersion,
 ) !void {
     const manifest_bytes = try manifest_path.root_dir.handle.readFileAllocOptions(
         io,
@@ -611,9 +699,19 @@ pub fn load(
         .allow_missing_paths_field = allow_missing_paths_field,
     });
 
-    if (manifest.errors.len > 0) {
+    const zest_incompatible = if (actual_zest_version) |actual_zest|
+        if (manifest.minimum_zest_version) |required|
+            checkMinimumZestVersion(required, actual_zest) == .incompatible
+        else
+            false
+    else
+        false;
+    if (manifest.errors.len > 0 or zest_incompatible) {
         const src_path = try error_bundle.printString("{f}", .{manifest_path});
         try manifest.copyErrorsIntoBundle(ast.*, src_path, error_bundle);
+        if (actual_zest_version) |actual_zest| {
+            _ = try manifest.validateMinimumZestVersion(ast.*, src_path, actual_zest, error_bundle);
+        }
         return error.ErrorsBundled;
     }
 }
@@ -667,6 +765,7 @@ test "basic" {
     );
 
     try testing.expect(manifest.minimum_zig_version == null);
+    try testing.expect(manifest.minimum_zest_version == null);
 }
 
 test "minimum_zig_version" {
@@ -731,4 +830,321 @@ test "minimum_zig_version - invalid version" {
     try testing.expect(manifest.dependencies.count() == 0);
 
     try testing.expect(manifest.minimum_zig_version == null);
+}
+
+test "minimum_zest_version - valid and compatible" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .paths = .{""},
+        \\    .minimum_zest_version = "0.4.0",
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expect(manifest.errors.len == 0);
+    try testing.expectEqual(@as(?std.SemanticVersion, .{
+        .major = 0,
+        .minor = 4,
+        .patch = 0,
+    }), manifest.minimum_zest_version);
+
+    const dev3 = try std.SemanticVersion.parse("0.4.0-dev.3+zig.0.17.1.ecac9cab2");
+    const dev10 = try std.SemanticVersion.parse("0.4.0-dev.10+zig.0.17.1.deadbeef0");
+    const rel_040 = try std.SemanticVersion.parse("0.4.0+zig.0.17.1");
+    const rel_040_other = try std.SemanticVersion.parse("0.4.0+other.meta");
+    const older_039 = try std.SemanticVersion.parse("0.3.9+zig.0.17.1");
+
+    // Strict SemVer 2.0 monotonic ordering:
+    // 0.3.9 < 0.4.0-dev.2 < 0.4.0-dev.3 < 0.4.0-dev.4 < 0.4.0-dev.10 < 0.4.0-rc.1 < 0.4.0 < 0.4.1 < 0.5.0 < 1.0.0
+    try testing.expectEqual(VersionCheck.incompatible, checkMinimumZestVersion(manifest.minimum_zest_version.?, dev3));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(manifest.minimum_zest_version.?, rel_040));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(rel_040_other, rel_040));
+    try testing.expectEqual(VersionCheck.incompatible, checkMinimumZestVersion(manifest.minimum_zest_version.?, older_039));
+
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-rc.1"), rel_040));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-dev.2"), dev10));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-dev.2"), dev3));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-dev.3"), dev3));
+    try testing.expectEqual(VersionCheck.incompatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-dev.4"), dev3));
+    try testing.expectEqual(VersionCheck.incompatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-rc.1"), dev3));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.0-dev.3+zig.0.17.1.ecac9cab2"), rel_040));
+
+    // Major/minor/patch ordering.
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.9"), try std.SemanticVersion.parse("0.5.0")));
+    try testing.expectEqual(VersionCheck.incompatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.4.2"), try std.SemanticVersion.parse("0.4.1")));
+    try testing.expectEqual(VersionCheck.compatible, checkMinimumZestVersion(try std.SemanticVersion.parse("0.99.99"), try std.SemanticVersion.parse("1.0.0")));
+
+    var eb: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer eb.deinit();
+    const src_path = try eb.addString("build.zig.zon");
+    try testing.expectEqual(VersionCheck.compatible, try manifest.validateMinimumZestVersion(ast, src_path, rel_040, &eb));
+    try testing.expectEqual(@as(usize, 0), eb.root_list.items.len);
+}
+
+test "minimum_zest_version - incompatible diagnostic" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .paths = .{""},
+        \\    .minimum_zest_version = "99.0.0",
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expect(manifest.errors.len == 0);
+    const actual = try std.SemanticVersion.parse("0.4.0-dev.3+zig.0.17.1.ecac9cab2");
+
+    var eb: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer eb.deinit();
+    const src_path = try eb.addString("build.zig.zon");
+    try testing.expectEqual(VersionCheck.incompatible, try manifest.validateMinimumZestVersion(ast, src_path, actual, &eb));
+    try testing.expectEqual(@as(usize, 1), eb.root_list.items.len);
+
+    var bundle = try eb.toOwnedBundle("");
+    defer bundle.deinit(gpa);
+    const err_msg = bundle.getErrorMessage(bundle.getMessages()[0]);
+    const text = bundle.nullTerminatedString(err_msg.msg);
+    try testing.expect(mem.indexOf(u8, text, "minimum_zest_version") != null);
+    try testing.expect(mem.indexOf(u8, text, "99.0.0") != null);
+    try testing.expect(mem.indexOf(u8, text, "0.4.0-dev.3+zig.0.17.1.ecac9cab2") != null);
+    try testing.expect(err_msg.src_loc != .none);
+}
+
+test "minimum_zest_version - invalid version" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .minimum_zest_version = "X.4.0",
+        \\    .paths = .{""},
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), manifest.errors.len);
+    try testing.expect(manifest.minimum_zest_version == null);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "minimum_zest_version") != null);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "InvalidVersion") != null);
+}
+
+test "minimum_zest_version - empty string" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .minimum_zest_version = "",
+        \\    .paths = .{""},
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), manifest.errors.len);
+    try testing.expect(manifest.minimum_zest_version == null);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "minimum_zest_version") != null);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "InvalidVersion") != null);
+}
+
+test "minimum_zest_version - duplicate field" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .minimum_zest_version = "0.3.0",
+        \\    .minimum_zest_version = "0.4.0",
+        \\    .paths = .{""},
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    // Zig AST mode .zon itself does not reject duplicate struct init fields at parse time.
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), manifest.errors.len);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "duplicate field") != null);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "minimum_zest_version") != null);
+    try testing.expectEqual(@as(?std.SemanticVersion, .{
+        .major = 0,
+        .minor = 3,
+        .patch = 0,
+    }), manifest.minimum_zest_version);
+}
+
+test "minimum_zest_version - non-string literal" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .minimum_zest_version = 42,
+        \\    .paths = .{""},
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), manifest.errors.len);
+    try testing.expect(manifest.minimum_zest_version == null);
+    try testing.expect(mem.indexOf(u8, manifest.errors[0].msg, "expected string literal") != null);
+}
+
+test "minimum_zest_version - load validates against actual version" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const zon =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .minimum_zest_version = "0.4.0",
+        \\    .paths = .{""},
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = basename, .data = zon });
+
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const manifest_path: std.Build.Cache.Path = .{
+        .root_dir = .{ .path = "tmp", .handle = tmp.dir },
+        .sub_path = basename,
+    };
+
+    // Incompatible version fails inside Manifest.load with ErrorBundle populated.
+    {
+        var ast: Ast = undefined;
+        var manifest: Manifest = undefined;
+        var eb: std.zig.ErrorBundle.Wip = try .init(gpa);
+        defer eb.deinit();
+        const older = try std.SemanticVersion.parse("0.4.0-dev.3+zig.0.17.1.ecac9cab2");
+        try testing.expectError(error.ErrorsBundled, load(io, arena, manifest_path, &ast, &eb, &manifest, false, older));
+        try testing.expectEqual(@as(usize, 1), eb.root_list.items.len);
+    }
+
+    // Compatible version succeeds.
+    {
+        var ast: Ast = undefined;
+        var manifest: Manifest = undefined;
+        var eb: std.zig.ErrorBundle.Wip = try .init(gpa);
+        defer eb.deinit();
+        const matching = try std.SemanticVersion.parse("0.4.0+zig.0.17.1");
+        try load(io, arena, manifest_path, &ast, &eb, &manifest, false, matching);
+        try testing.expectEqual(@as(usize, 0), eb.root_list.items.len);
+    }
+
+    // Null actual_zest_version skips version enforcement.
+    {
+        var ast: Ast = undefined;
+        var manifest: Manifest = undefined;
+        var eb: std.zig.ErrorBundle.Wip = try .init(gpa);
+        defer eb.deinit();
+        try load(io, arena, manifest_path, &ast, &eb, &manifest, false, null);
+        try testing.expectEqual(@as(usize, 0), eb.root_list.items.len);
+    }
+}
+
+test "minimum_zig_version and minimum_zest_version together" {
+    const gpa = testing.allocator;
+
+    const example =
+        \\.{
+        \\    .name = .foo,
+        \\    .fingerprint = 0x8c736521490b23df,
+        \\    .version = "0.1.0",
+        \\    .minimum_zig_version = "0.17.1",
+        \\    .minimum_zest_version = "0.4.0-dev.3",
+        \\    .paths = .{""},
+        \\}
+    ;
+
+    var ast = try Ast.parse(gpa, example, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    try testing.expect(ast.errors.len == 0);
+
+    var rng = std.Random.DefaultPrng.init(0);
+    var manifest = try Manifest.parse(gpa, &ast, rng.random(), .{});
+    defer manifest.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), manifest.errors.len);
+    try testing.expectEqual(@as(?std.SemanticVersion, .{
+        .major = 0,
+        .minor = 17,
+        .patch = 1,
+    }), manifest.minimum_zig_version);
+    const zest_ver = manifest.minimum_zest_version orelse return error.TestFailed;
+    try testing.expectEqual(@as(usize, 0), zest_ver.major);
+    try testing.expectEqual(@as(usize, 4), zest_ver.minor);
+    try testing.expectEqual(@as(usize, 0), zest_ver.patch);
+    try testing.expectEqualStrings("dev.3", zest_ver.pre.?);
+    try testing.expect(zest_ver.build == null);
+
+    const actual = try std.SemanticVersion.parse("0.4.0-dev.3+zig.0.17.1.ecac9cab2");
+    var eb: std.zig.ErrorBundle.Wip = try .init(gpa);
+    defer eb.deinit();
+    const src_path = try eb.addString("build.zig.zon");
+    try testing.expectEqual(VersionCheck.compatible, try manifest.validateMinimumZestVersion(ast, src_path, actual, &eb));
+    try testing.expectEqual(@as(usize, 0), eb.root_list.items.len);
 }
