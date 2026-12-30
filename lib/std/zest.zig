@@ -23,14 +23,17 @@ pub const SimIo = @import("zest/sim_io.zig").SimIo;
 
 /// Native M:N Linux `io_uring` async runtime with Core `.zest` scheduler and `PBUF_RING`.
 pub const uring = @import("zest/uring.zig");
+/// Convenience alias for `std.zest.uring.Uring`.
 pub const Uring = uring.Uring;
 
 /// Native Windows IOCP async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives.
 pub const iocp = @import("zest/iocp.zig");
+/// Convenience alias for `std.zest.iocp.Iocp`.
 pub const Iocp = iocp.Iocp;
 
 /// Native Darwin kqueue async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives.
 pub const kqueue = @import("zest/kqueue.zig");
+/// Convenience alias for `std.zest.kqueue.Kqueue`.
 pub const Kqueue = kqueue.Kqueue;
 
 /// Zero-privilege Go-style CPU (`SIGPROF`) and heap/allocator profiler emitting `.pb.gz` profiles.
@@ -2966,15 +2969,20 @@ pub fn Mutex(comptime T: type) type {
 
 /// Fixed-capacity structured concurrency scope that joins all spawned tasks before exit.
 pub const Scope = struct {
+    /// Maximum number of concurrent threads tracked by a single `Scope`.
     pub const max_tasks = 16;
 
     threads: [max_tasks]?std.Thread = @splat(null),
     len: usize = 0,
 
+    /// Initializes an empty `Scope` with no active worker threads.
     pub fn init() Scope {
         return .{};
     }
 
+    /// Spawns `func` with `args` onto a new OS thread owned by this scope.
+    ///
+    /// Returns `error.ScopeFull` when `max_tasks` threads are already active.
     pub fn spawn(self: *Scope, comptime func: anytype, args: anytype) !void {
         if (self.len >= max_tasks) return error.ScopeFull;
         const t = try std.Thread.spawn(.{}, func, args);
@@ -2982,6 +2990,7 @@ pub const Scope = struct {
         self.len += 1;
     }
 
+    /// Blocks until every thread spawned into this scope has completed and resets `len` to `0`.
     pub fn waitAll(self: *Scope) void {
         for (self.threads[0..self.len]) |*slot| {
             if (slot.*) |t| {
@@ -2992,6 +3001,7 @@ pub const Scope = struct {
         self.len = 0;
     }
 
+    /// Joins any still-running threads before releasing the scope.
     pub fn deinit(self: *Scope) void {
         self.waitAll();
     }

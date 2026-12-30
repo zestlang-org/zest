@@ -1,6 +1,6 @@
 # Install & Build Zest
 
-Zest `v0.3.0` ships as a single compiler binary (`zest`) bundled with the standard library, `std.zest`, and per-target checksum files (`SHA256SUMS-*.txt`). No LLVM or external linker is required.
+Zest `v0.4.0` ships as a single compiler binary (`zest`) bundled with the standard library, `std.zest`, and per-target checksum files (`SHA256SUMS-*.txt`). No LLVM or external linker is required.
 
 ---
 
@@ -10,35 +10,35 @@ Download the archive and matching `SHA256SUMS-*.txt` file for your platform, ver
 
 ### Linux (`x86_64`)
 
-Archive: `zest-0.3.0-x86_64-linux.tar.xz` (native `io_uring` async I/O — Linux 5.19+ recommended — plus zero-privilege `pprof` CPU profiler).
+Archive: `zest-0.4.0-x86_64-linux.tar.xz` (native `io_uring` async I/O — Linux 5.19+ recommended — plus zero-privilege `pprof` CPU profiler).
 
 ```bash
 sha256sum -c SHA256SUMS-x86_64-linux.txt
-tar -xf zest-0.3.0-x86_64-linux.tar.xz
-export PATH="$PWD/zest-0.3.0-x86_64-linux/bin:$PATH"
+tar -xf zest-0.4.0-x86_64-linux.tar.xz
+export PATH="$PWD/zest-0.4.0-x86_64-linux/bin:$PATH"
 zest version
 ```
 
 ### macOS (`aarch64` / Apple Silicon)
 
-Archive: `zest-0.3.0-aarch64-macos.tar.xz` (native Apple Silicon binary with native `kqueue` async I/O and NEON auto-vectorization).
+Archive: `zest-0.4.0-aarch64-macos.tar.xz` (native Apple Silicon binary with native `kqueue` async I/O and NEON auto-vectorization).
 
 ```zsh
 shasum -a 256 -c SHA256SUMS-aarch64-macos.txt
-tar -xf zest-0.3.0-aarch64-macos.tar.xz
-export PATH="$PWD/zest-0.3.0-aarch64-macos/bin:$PATH"
+tar -xf zest-0.4.0-aarch64-macos.tar.xz
+export PATH="$PWD/zest-0.4.0-aarch64-macos/bin:$PATH"
 zest version
 ```
 
 ### Windows (`x86_64`)
 
-Archive: `zest-0.3.0-x86_64-windows.zip` (native `bin\zest.exe` with native `IOCP` async I/O).
+Archive: `zest-0.4.0-x86_64-windows.zip` (native `bin\zest.exe` with native `IOCP` async I/O).
 
 ```powershell
-Get-FileHash .\zest-0.3.0-x86_64-windows.zip -Algorithm SHA256
+Get-FileHash .\zest-0.4.0-x86_64-windows.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS-x86_64-windows.txt
-Expand-Archive .\zest-0.3.0-x86_64-windows.zip -DestinationPath .\zest
-$env:PATH = "$PWD\zest\zest-0.3.0-x86_64-windows\bin;$env:PATH"
+Expand-Archive .\zest-0.4.0-x86_64-windows.zip -DestinationPath .\zest
+$env:PATH = "$PWD\zest\zest-0.4.0-x86_64-windows\bin;$env:PATH"
 zest.exe version
 ```
 
@@ -62,7 +62,6 @@ zest build run
 ### Prerequisites
 
 - **Upstream Zig `0.17.1`** (or an existing `zest` binary) in `PATH` to bootstrap.
-- **Optional:** An LLVM-enabled Zig `0.17.1` binary if you want to run `zest translate-cpp` (which invokes `zig c++` for Clang 22 AST dumping via `--zig-exe` or `ZEST_CLANG_ZIG`).
 
 > **Note on compiling standalone `.c` files (`-Duse-llvm=false`):** A zero-LLVM Zest build compiles `.zest`, `.zig`, and C headers (`@cImport`) directly. Compiling standalone `.c` source files into object files (`addCSourceFile`) currently requires an LLVM-enabled compiler or an external C compiler, because Zig's built-in `aro` C frontend does not yet emit C object files.
 
@@ -94,7 +93,7 @@ The built compiler binary is written to `./zest-out/bin/zest` (`.\zest-out\bin\z
 
 Zest maintains dual versioning ([`src/zest_version.zig`](../../src/zest_version.zig)):
 
-- `zest version`, `builtin.zest_version`, and `builtin.zest_version_string` report Zest's release version (`0.3.0+zig.0.17.1` on tagged releases, or `0.3.0-dev.<N>+zig.0.17.1.<sha>` on dev commits).
+- `zest version`, `builtin.zest_version`, and `builtin.zest_version_string` report Zest's release version (`0.4.0+zig.0.17.1` on tagged releases, or `0.4.0-dev.<N>+zig.0.17.1.<sha>` on dev commits).
 - `builtin.zig_version` stays `0.17.1` (and `builtin.zig_version_string` / `zest env`'s `.version` stay `"0.17.1"`) so existing `lib/std`, `build.zig.zon` packages, and ZLS work unchanged. `zest env` also prints `.zest_version`.
 
 ## Running the Test Suites

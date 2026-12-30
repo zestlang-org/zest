@@ -256,3 +256,15 @@ pub fn SlotMap(comptime T: type) type {
         }
     };
 }
+
+test "example: SlotMap.insert Insert and look up a generational handle" {
+    const gpa = std.testing.allocator;
+    var map = SlotMap(u32).init();
+    defer map.deinit(gpa);
+
+    const h = try map.insert(gpa, 42);
+    try std.testing.expectEqual(@as(?u32, 42), map.getCopy(h));
+    try std.testing.expect(map.remove(gpa, h));
+    // Stale handle is safely rejected after removal.
+    try std.testing.expectEqual(@as(?u32, null), map.getCopy(h));
+}

@@ -54,7 +54,7 @@ WebAssembly (`wasm32`) and other architectures compile via Zig's built-in non-LL
 | **Alias Analysis & LICM** | `licm.zig`, `mach_licm.zig` | Alias analysis, `nocapture` analysis, Loop-Invariant Code Motion, scalar promotion, and loop unswitching (at both SSA and machine-IR levels). |
 | **Range Analysis & BCE** | `range.zig` | `ReleaseSafe` value-range propagation that statically proves slice accesses in-bounds and elides redundant bounds checks. |
 | **SIMD Auto-Vectorization** | `vec_loop.zig` | Post-range loop vectorization targeting AVX2 on `x86_64` and NEON `v128` on `aarch64`, with VEX/FMA lowering on `x86_64`. |
-| **Greedy Register Allocation** | `regalloc.zig` | Segmented greedy register allocator with block-boundary splitting, spill-slot reuse, memory-operand folding, and affinity bundles. |
+| **Greedy Register Allocation & Codegen (`0.4`)** | `regalloc.zig`, `arch/{x86_64,aarch64}/` | Segmented greedy register allocator with block-boundary splitting, spill-slot reuse, memory-operand folding, affinity bundles, shrink-wrapping, `.text.unlikely` cold splitting, omit-FP, and fast inline `memset`/`memcpy`. |
 | **Static Stack Budgets** | `stack_budget.zig` | Computes exact per-function frame sizes and propagates worst-case transitive call-graph stack depth via iterative 3-color DFS (`ZEST_STACK_BUDGET=summary`). |
 
 ---
@@ -91,6 +91,7 @@ Enabling `-fzest` adds zero runtime penalty and actively speeds up `matmul_f64` 
 - **Where LLVM still beats `ZestSSA`:**
   - **Zig lexer (`std.zig.Tokenizer.next`):** `795 ms` vs `741 ms` under LLVM (`+7.4%` slower).
   - **`aarch64` large struct returns (`sret`):** NEON auto-vectorization has shipped; returning large structs by value (`sret`) on `aarch64` remains in progress.
+  - *(Shipped in `0.4`)*: function inliner improvements, shrink-wrapping, `.text.unlikely` cold-block splitting, omit-frame-pointer, and fast `memset`/`memcpy` lowering.
 
 ---
 

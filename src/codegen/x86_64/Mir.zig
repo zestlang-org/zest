@@ -15,6 +15,11 @@ table: []const Inst.Index,
 /// When true, `table` holds 4-byte PC-relative `i32` offsets (`target - table_base`)
 /// resolved intra-function with zero linker relocations (used by ZestSSA `br_table`).
 table_rel32: bool = false,
+/// Optional MIR instruction index marking the start of a strictly cold tail suffix
+/// eligible for ELF `.text.unlikely` out-of-line splitting (`<fn>.cold`, 1-byte aligned).
+/// Invariants when non-null: `0 < cold_split_idx < instructions.len`, the hot prefix
+/// never falls through into `cold_split_idx`, and no jump-table entry targets `>= cold_split_idx`.
+cold_split_idx: ?u32 = null,
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
@@ -1624,6 +1629,11 @@ pub const Inst = struct {
         /// Uses `ip_index` payload.
         pseudo_dbg_var_val,
 
+        /// Raw pre-encoded machine instruction bytes (e.g. AVX-512 EVEX & `k0..k7` VEX opmask
+        /// encodings emitted by `zest_ssa/arch/x86_64/evex.zig`) stored in `mir.extra`.
+        /// Uses `bytes` payload (zero relocations, `len <= 15`).
+        pseudo_raw_bytes,
+
         /// Tombstone
         /// Emitter should skip this instruction.
         pseudo_dead_none,
@@ -2018,6 +2028,16 @@ pub fn emit(
     const fn_info = zcu.typeToFunc(.fromInterned(func.ty)).?;
     const nav = func.owner_nav;
     const mod = zcu.navFileScope(nav).mod.?;
+    const ip = &zcu.intern_pool;
+    const nav_resolved = ip.getNav(nav).resolved.?;
+    const nav_align = nav_resolved.@"align";
+    const has_linksection = nav_resolved.@"linksection" != .none;
+    const is_whole_cold = func.analysisUnordered(ip).branch_hint == .cold or
+        Zcu.Type.fromInterned(fn_info.return_type).isNoReturn(zcu);
+    const loop_align_mask: u32 = if (is_whole_cold and !has_linksection and nav_align == .none)
+        0
+    else
+        Emit.computeLoopAlignMask(&mod.resolved_target.result, mod.optimize_mode, nav_align);
     var em: Emit = .{
         .lower = .{
             .target = &mod.resolved_target.result,
@@ -2032,6 +2052,8 @@ pub fn emit(
         .atom_id = atom_id,
         .debug_output = debug_output,
         .w = w,
+        .loop_align_mask = loop_align_mask,
+        .cold_split_fqn = if (!is_whole_cold and !has_linksection) ip.getNav(nav).fqn.toSlice(ip) else null,
 
         .prev_di_loc = .{
             .line = func.lbrace_line,
@@ -2074,12 +2096,18 @@ fn dumpTraceMap(
     const fqn = zcu.intern_pool.getNav(nav).fqn.toSlice(&zcu.intern_pool);
     w.print("=== ZEST_TRACE MAP {s} ===\n", .{fqn}) catch return;
     const mir_len = mir.instructions.len;
+    const split_idx: ?usize = if (mir.cold_split_idx) |si|
+        if (si > 0 and si < mir_len and offsets[si] == 0) @intCast(si) else null
+    else
+        null;
     for (0..mir_len) |i| {
+        const in_cold = if (split_idx) |si| i >= si else false;
+        const region_end: usize = if (split_idx) |si| (if (in_cold) mir_len else si) else mir_len;
         const off_start = offsets[i];
-        if (i + 1 < mir_len and offsets[i + 1] == off_start) continue;
-        var off_end: u32 = total_bytes;
+        if (i + 1 < region_end and offsets[i + 1] == off_start) continue;
+        var off_end: u32 = if (in_cold) off_start else total_bytes;
         var j: usize = i + 1;
-        while (j < mir_len) : (j += 1) {
+        while (j < region_end) : (j += 1) {
             if (offsets[j] > off_start) {
                 off_end = offsets[j];
                 break;
@@ -2137,6 +2165,7 @@ pub fn emitLazy(
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const mod = comp.root_mod;
+    const lazy_align = target_util.defaultFunctionAlignment(&mod.resolved_target.result);
     var em: Emit = .{
         .lower = .{
             .target = &mod.resolved_target.result,
@@ -2151,6 +2180,7 @@ pub fn emitLazy(
         .atom_id = atom_id,
         .debug_output = debug_output,
         .w = w,
+        .loop_align_mask = Emit.computeLoopAlignMask(&mod.resolved_target.result, mod.optimize_mode, lazy_align),
 
         .prev_di_loc = undefined,
         .prev_di_pc = undefined,
@@ -2229,4 +2259,5 @@ const Register = bits.Register;
 const Emit = @import("Emit.zig");
 const codegen = @import("../../codegen.zig");
 const link = @import("../../link.zig");
+const target_util = @import("../../target.zig");
 const Zcu = @import("../../Zcu.zig");

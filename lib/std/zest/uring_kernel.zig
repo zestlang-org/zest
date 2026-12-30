@@ -963,7 +963,6 @@ pub const Kernel = struct {
             linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER,
             null,
         );
-        errdefer w0.io_uring.deinit();
 
         w0.pbuf.init(w0.io_uring.fd, self.enable_pbuf_ring, self.force_non_incremental_pbuf);
         w0.ring_enabled.store(true, .release);

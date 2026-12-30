@@ -9,7 +9,7 @@ const AstGen = std.zig.AstGen;
 const Zir = std.zig.Zir;
 
 const usage =
-    \\zig reduce [options] ./checker root_source_file.zig [-- [argv]]
+    \\zest reduce [options] ./checker root_source_file.zig [-- [argv]]
     \\
     \\root_source_file.zig is relative to --main-mod-path.
     \\

@@ -210,6 +210,7 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
         try elf_file.compactNonIncrementalFile();
     }
     try elf_file.writeElfHeader();
+    try elf_file.flushMemBuf();
 
     if (diags.hasErrors()) return error.AlreadyReported;
 }
@@ -386,7 +387,6 @@ fn writeAtoms(elf_file: *Elf) !void {
 
 fn writeSyntheticSections(elf_file: *Elf) !void {
     const comp = elf_file.base.comp;
-    const io = comp.io;
     const gpa = comp.gpa;
     const slice = elf_file.sections.slice();
 
@@ -423,7 +423,7 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
             shdr.sh_offset + shdr.sh_size,
         });
 
-        try elf_file.base.file.?.writePositionalAll(io, @ptrCast(relocs.items), shdr.sh_offset);
+        try elf_file.writeOutputPositionalAll(@ptrCast(relocs.items), shdr.sh_offset);
     }
 
     if (elf_file.section_indexes.eh_frame) |shndx| {
@@ -443,7 +443,7 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
             shdr.sh_offset + sh_size,
         });
         assert(writer.buffered().len == sh_size - existing_size);
-        try elf_file.base.file.?.writePositionalAll(io, writer.buffered(), shdr.sh_offset + existing_size);
+        try elf_file.writeOutputPositionalAll(writer.buffered(), shdr.sh_offset + existing_size);
     }
     if (elf_file.section_indexes.eh_frame_rela) |shndx| {
         const shdr = slice.items(.shdr)[shndx];
@@ -461,7 +461,7 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
             shdr.sh_offset,
             shdr.sh_offset + shdr.sh_size,
         });
-        try elf_file.base.file.?.writePositionalAll(io, @ptrCast(relocs.items), shdr.sh_offset);
+        try elf_file.writeOutputPositionalAll(@ptrCast(relocs.items), shdr.sh_offset);
     }
 
     try writeGroups(elf_file);
@@ -471,7 +471,6 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
 
 fn writeGroups(elf_file: *Elf) !void {
     const comp = elf_file.base.comp;
-    const io = comp.io;
     const gpa = comp.gpa;
     for (elf_file.group_sections.items) |cgs| {
         const shdr = elf_file.sections.items(.shdr)[cgs.shndx];
@@ -485,6 +484,6 @@ fn writeGroups(elf_file: *Elf) !void {
             shdr.sh_offset,
             shdr.sh_offset + shdr.sh_size,
         });
-        try elf_file.base.file.?.writePositionalAll(io, writer.buffered(), shdr.sh_offset);
+        try elf_file.writeOutputPositionalAll(writer.buffered(), shdr.sh_offset);
     }
 }

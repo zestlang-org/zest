@@ -102,6 +102,11 @@ comment_merge_section_index: ?Merge.Section.Index = null,
 /// Initialized on creation, appended to as inputs are added, printed during `flush`.
 dump_argv_list: std.ArrayList([]const u8),
 
+/// In-memory output buffer used for non-incremental relocatable object builds (`.Obj`).
+/// Absorbs thousands of tiny atom/DWARF positional writes, reads, copies, and `ftruncate`
+/// calls in RAM and flushes the final compacted object file in a single `pwrite` syscall.
+mem_buf: ?compact.MemBuf = null,
+
 const SectionIndexes = struct {
     copy_rel: ?u32 = null,
     dynamic: ?u32 = null,
@@ -309,6 +314,10 @@ pub fn createEmpty(
     const is_obj = output_mode == .Obj;
     const is_obj_or_ar = is_obj or (output_mode == .Lib and link_mode == .static);
 
+    if (is_obj and comp.cache_use != .incremental) {
+        self.mem_buf = .{};
+    }
+
     const io = comp.io;
 
     // What path should this ELF linker code output to?
@@ -461,6 +470,7 @@ pub fn deinit(self: *Elf) void {
     self.rela_plt.deinit(gpa);
     self.group_sections.deinit(gpa);
     self.dump_argv_list.deinit(gpa);
+    if (self.mem_buf) |*buf| buf.deinit(gpa);
 }
 
 pub fn navSymbol(self: *Elf, nav: InternPool.Nav.Index) link.Error!link.File.SymbolId {
@@ -482,8 +492,6 @@ pub fn uavSymbol(
 
 /// Returns end pos of collision, if any.
 fn detectAllocCollision(self: *Elf, start: u64, size: u64) !?u64 {
-    const comp = self.base.comp;
-    const io = comp.io;
     const small_ptr = self.ptr_width == .p32;
     const ehdr_size: u64 = if (small_ptr) @sizeOf(elf.Elf32_Ehdr) else @sizeOf(elf.Elf64_Ehdr);
     if (start < ehdr_size)
@@ -523,7 +531,7 @@ fn detectAllocCollision(self: *Elf, start: u64, size: u64) !?u64 {
         }
     }
 
-    if (at_end) try self.base.file.?.setLength(io, end);
+    if (at_end) try self.setOutputLength(end);
     return null;
 }
 
@@ -553,8 +561,6 @@ pub fn findFreeSpace(self: *Elf, object_size: u64, min_alignment: u64) !u64 {
 }
 
 pub fn growSection(self: *Elf, shdr_index: u32, needed_size: u64, min_alignment: u64) !void {
-    const comp = self.base.comp;
-    const io = comp.io;
     const shdr = &self.sections.items(.shdr)[shdr_index];
 
     if (shdr.sh_type != elf.SHT_NOBITS) {
@@ -581,7 +587,7 @@ pub fn growSection(self: *Elf, shdr_index: u32, needed_size: u64, min_alignment:
 
             shdr.sh_offset = new_offset;
         } else if (shdr.sh_offset + allocated_size == std.math.maxInt(u64)) {
-            try self.base.file.?.setLength(io, shdr.sh_offset + needed_size);
+            try self.setOutputLength(shdr.sh_offset + needed_size);
         }
     }
 
@@ -1427,7 +1433,6 @@ pub fn compactNonIncrementalFile(self: *Elf) !void {
     const gpa = comp.gpa;
     const io = comp.io;
     const out_file = self.base.file orelse return;
-    const compact = @import("Elf/compact.zig");
 
     const small_ptr = self.ptr_width == .p32;
     const ehdr_size: u64 = if (small_ptr) @sizeOf(elf.Elf32_Ehdr) else @sizeOf(elf.Elf64_Ehdr);
@@ -1501,7 +1506,7 @@ pub fn compactNonIncrementalFile(self: *Elf) !void {
 
     const end_offset = compact.planRegions(regions.items, header_end) catch return;
     const max_old_end = compact.maxOldEnd(regions.items) catch return;
-    const orig_len = try out_file.length(io);
+    const orig_len: u64 = if (self.mem_buf) |buf| buf.bytes.items.len else try out_file.length(io);
     // Compaction must never grow the output file.
     if (end_offset > orig_len) return;
 
@@ -1514,13 +1519,22 @@ pub fn compactNonIncrementalFile(self: *Elf) !void {
     }
     if (!any_moved and end_offset >= orig_len) return;
 
-    // Zero-extend if any segment's trailing alignment/filesz padding extends past
-    // current EOF so overlap-safe copies never hit UnexpectedEndOfFile.
-    if (max_old_end > orig_len) {
-        try out_file.setLength(io, max_old_end);
-    }
+    if (self.mem_buf != null) {
+        if (max_old_end > orig_len) {
+            try self.setOutputLength(max_old_end);
+        }
+        const buf = &self.mem_buf.?;
+        compact.applyCompactionSlice(buf.bytes.items, regions.items, header_end, end_offset);
+        buf.bytes.items.len = @intCast(end_offset);
+    } else {
+        // Zero-extend if any segment's trailing alignment/filesz padding extends past
+        // current EOF so overlap-safe copies never hit UnexpectedEndOfFile.
+        if (max_old_end > orig_len) {
+            try out_file.setLength(io, max_old_end);
+        }
 
-    try compact.applyCompaction(io, out_file, regions.items, header_end, end_offset);
+        try compact.applyCompaction(io, out_file, regions.items, header_end, end_offset);
+    }
 
     const phndxs = self.sections.items(.phndx);
     for (regions.items) |r| {
@@ -4691,21 +4705,57 @@ fn fillFileByte(self: *Elf, file_offset: u64, len: u64, pad_buf: []const u8) err
     }
 }
 
-pub fn pwriteAll(elf_file: *Elf, bytes: []const u8, offset: u64) error{AlreadyReported}!void {
-    const comp = elf_file.base.comp;
-    const io = comp.io;
-    const diags = &comp.link_diags;
-    elf_file.base.file.?.writePositionalAll(io, bytes, offset) catch |err|
-        return diags.fail("failed to write: {t}", .{err});
+/// Writes `bytes` at `offset` into the in-memory object buffer (when enabled for
+/// non-incremental `.Obj` builds) or directly to `base.file` otherwise, avoiding
+/// per-atom/per-DWARF `pwritev` syscalls on hot relocatable builds.
+pub fn writeOutputPositionalAll(self: *Elf, bytes: []const u8, offset: u64) !void {
+    if (self.mem_buf) |*buf| {
+        return buf.writePositionalAll(self.base.comp.gpa, bytes, offset);
+    }
+    try self.base.file.?.writePositionalAll(self.base.comp.io, bytes, offset);
 }
 
-pub fn setLength(elf_file: *Elf, length: u64) error{AlreadyReported}!void {
+/// Reads from `offset` out of the in-memory object buffer (when enabled) or `base.file`
+/// otherwise, matching POSIX short-read and past-EOF `0` semantics.
+pub fn readOutputPositionalAll(self: *Elf, buffer: []u8, offset: u64) !usize {
+    if (self.mem_buf) |*buf| {
+        return buf.readPositionalAll(buffer, offset);
+    }
+    return self.base.file.?.readPositionalAll(self.base.comp.io, buffer, offset);
+}
+
+/// Updates the logical output length in `mem_buf` (zero-filling on growth) or via
+/// `ftruncate` on `base.file` when unbuffered.
+pub fn setOutputLength(self: *Elf, length: u64) !void {
+    if (self.mem_buf) |*buf| {
+        return buf.setLength(self.base.comp.gpa, length);
+    }
+    try self.base.file.?.setLength(self.base.comp.io, length);
+}
+
+/// Performs an overlap-safe range copy within `mem_buf` (when buffered) or directly
+/// within `base.file` via `link.File.copyRangeAll2` otherwise.
+pub fn copyOutputRange(self: *Elf, old_offset: u64, new_offset: u64, size: u64) !void {
+    if (self.mem_buf) |*buf| {
+        return buf.copyRange(self.base.comp.gpa, old_offset, new_offset, size);
+    }
+    const io = self.base.comp.io;
+    const out_file = self.base.file.?;
+    try link.File.copyRangeAll2(io, out_file, out_file, old_offset, new_offset, size);
+}
+
+/// Flushes the in-memory object buffer to `base.file` in a single positional write,
+/// truncating `base.file` if the output shrank since a prior flush.
+pub fn flushMemBuf(self: *Elf) !void {
+    const buf = &(self.mem_buf orelse return);
+    try buf.flushToFile(self.base.comp.io, self.base.file.?);
+}
+
+pub fn pwriteAll(elf_file: *Elf, bytes: []const u8, offset: u64) error{AlreadyReported}!void {
     const comp = elf_file.base.comp;
-    const io = comp.i;
     const diags = &comp.link_diags;
-    elf_file.base.file.?.setLength(io, length) catch |err| {
-        return diags.fail("failed to set file end pos: {s}", .{@errorName(err)});
-    };
+    elf_file.writeOutputPositionalAll(bytes, offset) catch |err|
+        return diags.fail("failed to write: {t}", .{err});
 }
 
 pub fn cast(elf_file: *Elf, comptime T: type, x: anytype) error{AlreadyReported}!T {
@@ -4717,6 +4767,7 @@ pub fn cast(elf_file: *Elf, comptime T: type, x: anytype) error{AlreadyReported}
 }
 
 const std = @import("std");
+const compact = @import("Elf/compact.zig");
 const Io = std.Io;
 const build_options = @import("build_options");
 const builtin = @import("builtin");

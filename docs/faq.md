@@ -15,7 +15,7 @@ If you want first-class references inside structs (`struct Foo<'a> { s: &'a str 
 
 ## Why fork Zig instead of contributing upstream?
 
-Upstream Zig maintains a strict policy against AI-generated or AI-assisted contributions. Zest is developed heavily with AI assistance. Keeping Zest as a separate fork respects upstream's boundaries while letting us iterate freely on compile-time safety (`-fzest`), the zero-LLVM `ZestSSA` backend, native async runtimes, GPU compute, and C/C++20 translators.
+Upstream Zig maintains a strict policy against AI-generated or AI-assisted contributions. Zest is developed heavily with AI assistance. Keeping Zest as a separate fork respects upstream's boundaries while letting us iterate freely on compile-time safety (`-fzest`), the zero-LLVM `ZestSSA` backend, native async runtimes, GPU compute, and C translation.
 
 Zest stays close to **Zig `0.17.1`** (`builtin.zig_version` stays `0.17.1`, `builtin.zig_version_string` stays `"0.17.1"`), so existing `.zig` files, `build.zig.zon` manifests, and ZLS continue to work.
 
@@ -33,7 +33,6 @@ It depends on whether you are importing headers or compiling `.c` source files:
 
 - **C headers (`@cImport`) and `zest translate-c`:** Work out of the box without LLVM (via Zig's built-in `aro` frontend).
 - **Standalone `.c` source files (`addCSourceFile`):** Currently require an LLVM-enabled compiler or an external C compiler, because `aro` does not yet emit C object files.
-- **C++20 translation (`zest translate-cpp`):** Needs an LLVM-enabled `zig` binary for `zig c++` Clang AST dumping (pass `--zig-exe` or set `ZEST_CLANG_ZIG`).
 
 ---
 
@@ -51,7 +50,7 @@ This keeps every unsafe operation visible in your module graph and `build.zig` r
 
 ## What is the license? Is Zest open-core or proprietary?
 
-Zest is **MIT-licensed** (forked from Zig `0.17.1`; see `LICENSE` in the repository root). Every compiler feature documented here — `-fzest` static checking, `ZestSSA`, `std.zest`, GPU compute & tracing, `pprof`, `translate-c -fidiomatic`, `translate-cpp`, and the Lean 4 proofs — is part of the MIT-licensed open-source repository.
+Zest is **MIT-licensed** (forked from Zig `0.17.1`; see `LICENSE` in the repository root). Every compiler feature documented here — `-fzest` static checking, `ZestSSA`, `std.zest`, GPU compute & tracing, `pprof`, `translate-c -fidiomatic`, and the Lean 4 proofs — is part of the MIT-licensed open-source repository.
 
 ---
 

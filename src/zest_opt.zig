@@ -30,6 +30,8 @@ const unwrap_block = @import("zest_opt/unwrap_block.zig");
 pub const CachedAir = inline_pass.CachedAir;
 pub const DeferredCodegen = inline_pass.DeferredCodegen;
 pub const InlineCache = inline_pass.InlineCache;
+pub const MAX_DEFERRED_AIR_BYTES = inline_pass.MAX_DEFERRED_AIR_BYTES;
+pub const analyzeBatchForSingleCallers = inline_pass.analyzeBatchForSingleCallers;
 pub const cacheFuncAir = inline_pass.cacheFuncAir;
 pub const prepareInlineCache = inline_pass.prepareInlineCache;
 pub const inlineSmallCalls = inline_pass.inlineSmallCalls;
@@ -101,4 +103,8 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
     if (trace_matched) {
         dumpTraceAir(zcu, fqn, "AIR_POST", air.*);
     }
+}
+
+test {
+    _ = inline_pass;
 }

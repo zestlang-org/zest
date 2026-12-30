@@ -104,6 +104,10 @@ multi_exports: std.array_hash_map.Auto(AnalUnit, extern struct {
     index: u32,
     len: u32,
 }) = .{},
+/// Monotonic counter incremented whenever `single_exports` or `multi_exports` is mutated.
+/// Accessed exclusively on the Sema thread; lets `ZestOpt.InlineCache.syncExportedNavs`
+/// skip rebuilding its snapshot in O(1) even when removals and additions keep counts equal.
+exports_gen: u64 = 0,
 
 /// Key is the digest returned by `Builtin.hash`; value is the corresponding module.
 builtin_modules: std.array_hash_map.Auto(Cache.BinDigest, *Module) = .empty,
@@ -142,6 +146,12 @@ import_table: std.array_hash_map.Custom(
 /// Reconstructed on every update, after AstGen and before Sema.
 /// Value is why the file is alive.
 alive_files: std.array_hash_map.Auto(File.Index, File.Reference) = .empty,
+
+/// Set once at least one `std/` file has been loaded lazily during Sema.
+/// Allows `computeAliveFiles` to skip `import_table` lookups for `std/` imports
+/// on the first update while still traversing previously-loaded `std/` files on
+/// subsequent incremental or `--watch` updates.
+has_lazy_std_files: bool = false,
 
 /// If this is populated, a "file exists in multiple modules" error should be emitted.
 /// This causes file errors to not be shown, because we don't really know which files
@@ -3908,6 +3918,7 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
             }
             break :exports;
         };
+        zcu.exports_gen +%= 1;
         for (base..base + len) |exp_index_usize| {
             const exp_index: Export.Index = @fromBackingInt(@intCast(exp_index_usize));
             if (zcu.failed_exports.fetchSwapRemove(exp_index)) |failed_kv| {
@@ -4530,6 +4541,17 @@ fn resolveReferencesInner(zcu: *Zcu) Allocator.Error!std.array_hash_map.Auto(Ana
 
 pub fn analysisRoots(zcu: *Zcu) []*Module {
     return zcu.analysis_roots_buffer[0..zcu.analysis_roots_len];
+}
+
+/// Returns whether `path` resides under the standard library root (`zcu.std_mod.root`).
+/// Only `std/` files defer transitive AstGen/ZIR discovery until Sema evaluates their
+/// `@import(...)`; other `zig_lib` modules (such as `aro`, `translate-c`, `resinator`)
+/// remain eagerly discovered so their named module dependencies are always pre-populated.
+pub fn isLazyStdFile(zcu: *const Zcu, path: Compilation.Path) bool {
+    return switch (path.isNested(zcu.std_mod.root)) {
+        .yes => true,
+        .no, .different_roots => false,
+    };
 }
 
 pub fn fileByIndex(zcu: *const Zcu, file_index: File.Index) *File {

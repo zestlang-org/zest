@@ -38,6 +38,7 @@ const Allocator = std.mem.Allocator;
 
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
+const eval = @import("eval.zig");
 const licm = @import("licm.zig");
 const simplify_cfg = @import("simplify_cfg.zig");
 
@@ -56,24 +57,56 @@ const Cfg = cfg_mod.Cfg;
 const LoopId = cfg_mod.LoopId;
 
 pub const VecConfig = struct {
-    /// Preferred vector register width in bytes: 0 = disabled, 16 = v128, 32 = v256.
+    /// Preferred vector register width in bytes: 0 = disabled, 16 = v128, 32 = v256, 64 = v512.
     vec_bytes: u8 = 0,
     /// Maximum unroll factor for single-reduction loops (1, 2, or 4).
     unroll_factor: u8 = 1,
+    /// Maximum unroll factor for single-store elementwise `store_map` loops (default `2` for
+    /// 16-register targets; `4` on 32-register targets like AArch64 NEON).
+    store_map_max_unroll: u8 = 2,
     /// Target supports integer lane multiply for i16 (`pmullw`/`vpmullw`).
     has_int_mul_i16: bool = false,
     /// Target supports integer lane multiply for i32 (`pmulld`/`vpmulld`).
     has_int_mul_i32: bool = false,
+    /// Target supports integer lane multiply for i64 (`vpmullq`, AVX-512DQ + VL).
+    has_int_mul_i64: bool = false,
     /// Target supports packed f32/f64 add/sub/mul.
     has_float_vec: bool = false,
     /// Target supports integer lane `smin`/`smax`/`umin`/`umax` (`i8`/`i16`/`i32`).
     has_int_minmax: bool = false,
+    /// Target supports 64-bit integer lane `smin`/`smax`/`umin`/`umax` (`vpminsq`/`vpmaxsq`/`vpminuq`/`vpmaxuq`, AVX-512F + VL).
+    has_int_minmax_i64: bool = false,
     /// Target supports widening contiguous integer loads (`vpmovzx*`/`vpmovsx*`).
     has_load_ext: bool = false,
     /// Target supports packed floating-point FMA (`vfmadd132ps/pd`).
     has_fma: bool = false,
     /// Target supports lane-wise vector compare + blend (`vcmp` + `vselect`).
     has_vselect: bool = false,
+    /// Target supports uniform lane-wise vector shifts (`vshift_imm` / `vshift` for `i16`/`i32`/`i64`).
+    has_vshift: bool = false,
+    /// Target supports 64-bit signed arithmetic right vector shift (`vpsraq`, AVX-512F + VL).
+    has_vshift_sra_i64: bool = false,
+    /// Target supports contiguous narrowing vector stores (`.vstore_trunc`: `i32->{i8,i16}`, `i16->i8`, `i64->i32`).
+    has_store_trunc: bool = false,
+    /// Target supports full-width lane reversal (`.vrev`) for reverse-stride vector loads and stores.
+    has_vrev: bool = false,
+    /// Target supports full-width lane interleaving (`.vinterleave_lo` / `.vinterleave_hi`) for stride-2 paired stores.
+    has_vinterleave: bool = false,
+    /// Target supports packed f32/f64 divide (`.vbin .div`) and square root (`.vun .fsqrt`).
+    has_float_div_sqrt: bool = false,
+    /// Target supports x86_64 SSE4.1+/AVX2 DSP & rounding vector ops: `.vun` (`.abs`, `.ffloor`,
+    /// `.fceil`, `.ftrunc`, `.fround_even`), `.vbin(.uavg)` (`vpavgb/w`), and `.vbin(.maddwd)` (`vpmaddwd`).
+    has_vec_dsp: bool = false,
+    /// Target supports AVX-512VPOPCNTDQ (`vpopcntd`/`vpopcntq`, 32/64-bit lane popcount).
+    has_vec_popcnt_dq: bool = false,
+    /// Target supports AVX-512BITALG (`vpopcntb`/`vpopcntw`, 8/16-bit lane popcount).
+    has_vec_popcnt_bw: bool = false,
+    /// Target supports AVX-512VNNI (`vpdpbusd` u8*i8->i32, `vpdpwssd` i16*i16->i32).
+    has_avx512vnni: bool = false,
+    /// Target supports 4x4-way 8-bit integer dot-product accumulate (`.vdot`: ARMv8.2+ `SDOT`/`UDOT`).
+    has_dotprod: bool = false,
+    /// Target supports signed saturating integer lane add/sub (`.sadd_sat` / `.ssub_sat`, e.g. NEON `SQADD`/`SQSUB`).
+    has_sat_arith: bool = false,
 };
 
 pub const Stats = struct {
@@ -90,16 +123,162 @@ pub const Stats = struct {
 };
 
 const MAX_REDUCTIONS = 4;
+const MAX_STORES = 4;
+const MAX_PTR_IVS = 4;
+const MAX_AUX_INT_IVS = 2;
+const MAX_HOISTED_PTR_LOADS = 8;
+const MAX_REV_SUB_GUARDS = 4;
+const MAX_HDR_PARAMS = 1 + MAX_REDUCTIONS + MAX_PTR_IVS + MAX_AUX_INT_IVS;
 const MAX_SLP_LANES = 8;
 const MAX_LOAD_BASES = 8;
 const MAX_VISITED_LOADS = 32;
 const MAX_EXPR_DEPTH = 16;
 
+/// Classifies the induction variable and loop bound shape matched by `matchInnerLoop`.
+const IvKind = enum {
+    /// Unsigned `iv < limit` (`ult`/`ugt` or inverted `uge`/`ule`), `iv_ty` in `{.i32, ptr_int_ty}`, step `+1`.
+    unsigned_lt,
+    /// Signed `iv < limit` (`slt`/`sgt` or inverted `sge`/`sle`), `iv_ty` in `{.i32, ptr_int_ty}`, step `+1`.
+    signed_lt,
+    /// Countdown `cnt != 0` (`ne` or inverted `eq`), `iv_ty` in `{.i32, ptr_int_ty}`, step `-1`
+    /// (decrement in either `header` or `body`), paired with unit-stride pointer IVs.
+    countdown_ne_zero,
+};
+
+/// Classifies how a contiguous unit-stride memory address evolves across loop iterations.
+const AddrKind = enum(u8) {
+    /// Forward indexed addressing `base + iv * elem_bytes + const_off`.
+    iv_fwd,
+    /// Reverse indexed addressing `base + (rev_base - iv) * elem_bytes + const_off` (`.none` => `-iv`).
+    iv_rev,
+    /// Header pointer IV `m.ptr_ivs[iv_idx]` stepping by `+elem_bytes` or `-elem_bytes`.
+    ptr_iv,
+    /// Auxiliary integer IV `base + m.aux_int_ivs[iv_idx] * elem_bytes + const_off` (step `+1` or `-1`).
+    aux_int_iv,
+};
+
 const UnitStrideAddr = struct {
+    /// Invariant base pointer dominating `header`, OR `hoisted_ptr_loads[k].load_id` when
+    /// `hoisted_ptr_idx != null`, OR the header `.ptr` block param when `kind == .ptr_iv`.
     base: InstId,
     const_off: i32,
-    /// Stride / element byte size in memory (may be narrower than loop `elem_bytes` for `vload_ext`).
+    /// Stride / element byte size in memory (may be narrower than loop `elem_bytes` for
+    /// `.vload_ext` or `.vstore_trunc`).
     elem_bytes: u32 = 0,
+    /// `+1` for forward contiguous accesses, `-1` for reverse contiguous accesses (`.vrev`).
+    stride_dir: i8 = 1,
+    /// Element-stride multiplier per loop iteration (`1` = unit-stride, `2` = stride-2 interleaved store pair).
+    stride_mult: u8 = 1,
+    kind: AddrKind = .iv_fwd,
+    /// Index into `m.ptr_ivs` (`.ptr_iv`) or `m.aux_int_ivs` (`.aux_int_iv`).
+    iv_idx: u8 = 0,
+    /// Optional loop-invariant operand `C` in `sub(C, iv)` for `.iv_rev` (`.none` means `-iv`).
+    rev_base: InstId = .none,
+    /// Width of the subtraction operand for `.iv_rev` (`.i32` or `ptr_int_ty`).
+    rev_sub_ty: ScalarType = .i64,
+    /// True iff an `i32` index (`aux_int_iv` or `iv_rev` subtraction) was widened via `zext` instead of `sext`.
+    index_is_zext: bool = false,
+    /// When non-null, `base` is a loop-body pointer-table load `m.hoisted_ptr_loads[hoisted_ptr_idx.?]`
+    /// hoisted into `vec_alias` behind strict store-vs-table-slot disjointness guards.
+    hoisted_ptr_idx: ?u8 = null,
+
+    fn strideBytes(self: UnitStrideAddr) u32 {
+        return self.elem_bytes * self.stride_mult;
+    }
+
+    fn identical(a: UnitStrideAddr, b: UnitStrideAddr) bool {
+        return a.base == b.base and a.const_off == b.const_off and
+            a.elem_bytes == b.elem_bytes and a.stride_dir == b.stride_dir and
+            a.stride_mult == b.stride_mult and
+            a.kind == b.kind and a.iv_idx == b.iv_idx and
+            a.rev_base == b.rev_base and a.index_is_zext == b.index_is_zext and
+            a.hoisted_ptr_idx == b.hoisted_ptr_idx;
+    }
+};
+
+const SatNarrowOpKind = enum(u8) {
+    direct_i16,
+    zext_i8,
+    sext_i8,
+    iconst_i16,
+};
+
+const SatNarrowOperand = struct {
+    kind: SatNarrowOpKind,
+    id: InstId,
+    /// Original `.i32` `.zext`/`.sext` instruction ID used as the `splat_cache` key for
+    /// `.zext_i8`/`.sext_i8` so `zext(v)` and `sext(v)` of the same loop-invariant `i8`
+    /// never collide in `splat_cache`.
+    ext_id: InstId = .none,
+    imm16: u16 = 0,
+};
+
+/// Describes a provably overflow-exact narrowing of `trunc(i32 -> i8)` of
+/// `clamp(a +/- b, [0, 255] or [-128, 127])` from `v4i32` (4 lanes) to `v8i16` (8 lanes)
+/// via `.sadd_sat` / `.ssub_sat` + `.smin`/`.smax` + `.vstore_trunc(.i16 -> .i8)`.
+///
+/// Mathematical soundness: for all `a, b in [-32768, 32767]` and any `[lo, hi] subset [-32768, 32767]`,
+/// `clamp_i32(a +/- b, lo, hi) == clamp_i16(sat_i16(a +/- b), lo, hi)` bit-for-bit.
+const SatNarrowI16 = struct {
+    is_sub: bool,
+    a: SatNarrowOperand,
+    b: SatNarrowOperand,
+    lo: i16,
+    hi: i16,
+};
+
+const StoreInfo = struct {
+    store_id: InstId,
+    /// Compute-type expression to evaluate in `m.elem_ty` (unwrapped past outer `.trunc`
+    /// when `store_elem != m.vec_elem`). For stride-2 interleaved pairs, this is the even lane.
+    val_id: InstId,
+    /// Optional odd-lane compute expression for stride-2 interleaved 2-store pairs
+    /// (`addr.stride_mult == 2`); `.none` for ordinary unit-stride stores.
+    odd_val_id: InstId = .none,
+    /// Element type actually written to memory (`== m.vec_elem` for normal stores, or
+    /// narrower `{.i8, .i16, .i32}` for `.vstore_trunc`).
+    store_elem: VecElem,
+    addr: UnitStrideAddr,
+    /// Non-null when this `i32 -> i8` clamped add/sub store was narrowed to `v8i16` saturating
+    /// arithmetic (`SQADD`/`SQSUB` + `SQXTUN`/`SQXTN`).
+    sat_narrow: ?SatNarrowI16 = null,
+};
+
+const PtrIvInfo = struct {
+    param_idx: u32,
+    param_id: InstId,
+    next_id: InstId,
+    /// Constant signed byte stride per iteration (`+/- 1, 2, 4, 8`).
+    stride_bytes: i32,
+};
+
+const AuxIntIvInfo = struct {
+    param_idx: u32,
+    param_id: InstId,
+    next_id: InstId,
+    ty: ScalarType,
+    /// Constant signed element step per iteration (`+1` or `-1`).
+    step: i8,
+    /// Set when an `i32` auxiliary IV is widened via `sext` (guarded against signed 32-bit wrap).
+    used_sext: bool = false,
+    /// Set when an `i32` auxiliary IV is widened via `zext` (guarded against unsigned 32-bit wrap).
+    used_zext: bool = false,
+};
+
+/// A loop-invariant pointer-table load `p = load ptr [table_ptr + table_off]` found inside `body`
+/// (e.g. `in[0][i]`, `out[0][i]` in planar DSP kernels). Hoisted into `vec_alias` once we prove
+/// at runtime that no store in the vectorized trip count overlaps `[table_ptr + table_off, +ptr_bytes)`.
+const HoistedPtrLoad = struct {
+    load_id: InstId,
+    table_ptr: InstId,
+    table_off: i32,
+    flags: MemFlags,
+};
+
+/// Runtime non-wrap guard for an `i32` reverse subtraction `sub(inv_id, iv)` widened to `i64`.
+const RevSubGuard = struct {
+    inv_id: InstId,
+    is_zext: bool,
 };
 
 const ReductionInfo = struct {
@@ -141,6 +320,20 @@ const MatchedLoop = struct {
     exit_unique_pred: bool = false,
     iv_param_idx: u32,
     iv_id: InstId,
+    iv_kind: IvKind = .unsigned_lt,
+    iv_ty: ScalarType = .i64,
+    /// Set when a signed `i32` IV is indexed through `zext(iv -> i64)`: `vec_entry` must
+    /// guard `iv_in >= 0` so negative `iv` falls back to scalar instead of jumping by `2^32`.
+    needs_nonneg_iv: bool = false,
+    /// Set when a signed `i32` IV is negated via `sext(0 - iv)` / `sext(-iv)`: `vec_entry`
+    /// must guard `iv_in != INT32_MIN` so `-iv` never wraps in `i32`.
+    needs_not_i32_min: bool = false,
+    /// Runtime non-wrap guards for `i32` `sub(inv, iv)` reverse indices widened to `i64`.
+    rev_sub_guards: [MAX_REV_SUB_GUARDS]RevSubGuard = undefined,
+    num_rev_sub_guards: u8 = 0,
+    /// Optional countdown step instruction (`sub(cnt, 1)` or `add(cnt, -1)`) located in `header`
+    /// (C `while (len-- != 0)` form).
+    hdr_iv_step_id: InstId = .none,
     limit_id: InstId,
     limit_in_header_const: ?u64,
     elem_ty: ScalarType,
@@ -150,12 +343,18 @@ const MatchedLoop = struct {
     kind: LoopKind,
     reductions: [MAX_REDUCTIONS]ReductionInfo = undefined,
     num_reductions: u8 = 0,
-    store_id: InstId = .none,
-    store_val: InstId = .none,
-    store_addr: UnitStrideAddr = .{ .base = .none, .const_off = 0, .elem_bytes = 0 },
+    stores: [MAX_STORES]StoreInfo = undefined,
+    num_stores: u8 = 0,
+    ptr_ivs: [MAX_PTR_IVS]PtrIvInfo = undefined,
+    num_ptr_ivs: u8 = 0,
+    aux_int_ivs: [MAX_AUX_INT_IVS]AuxIntIvInfo = undefined,
+    num_aux_int_ivs: u8 = 0,
+    hoisted_ptr_loads: [MAX_HOISTED_PTR_LOADS]HoistedPtrLoad = undefined,
+    num_hoisted_ptr_loads: u8 = 0,
     load_bases: [MAX_LOAD_BASES]UnitStrideAddr = undefined,
     num_load_bases: u8 = 0,
     visited_loads: [MAX_VISITED_LOADS]InstId = undefined,
+    visited_load_addrs: [MAX_VISITED_LOADS]UnitStrideAddr = undefined,
     num_visited_loads: u8 = 0,
     // SLP lane-parallel multi-accumulator fields (`kind == .slp_accum`).
     slp_lanes: [MAX_SLP_LANES]SlpLaneInfo = undefined,
@@ -168,7 +367,7 @@ const MatchedLoop = struct {
 
 pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) Allocator.Error!Stats {
     var stats: Stats = .{};
-    if (vec_cfg.vec_bytes != 16 and vec_cfg.vec_bytes != 32) return stats;
+    if (vec_cfg.vec_bytes != 16 and vec_cfg.vec_bytes != 32 and vec_cfg.vec_bytes != 64) return stats;
     if (cfg.loops.len == 0) return stats;
 
     // Identify innermost loops (no other loop has this loop as parent).
@@ -262,12 +461,45 @@ fn elemShift(elem_bytes: u32) u3 {
     };
 }
 
+/// Shift amount `log2(stride_bytes)` for power-of-two per-iteration strides `1..16` bytes
+/// (covers unit-stride `1,2,4,8` and stride-2 interleaved `2,4,8,16`).
+fn strideShift(stride_bytes: u32) u3 {
+    return switch (stride_bytes) {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        16 => 4,
+        else => unreachable,
+    };
+}
+
 fn reductionOps(op: Opcode) ?struct { bin: VecBinOp, red: VecRedOp } {
     return switch (op) {
         .add => .{ .bin = .add, .red = .add },
         .bit_and => .{ .bin = .bit_and, .red = .bit_and },
         .bit_or => .{ .bin = .bit_or, .red = .bit_or },
         .bit_xor => .{ .bin = .bit_xor, .red = .bit_xor },
+        else => null,
+    };
+}
+
+fn scalarShiftToVecShift(op: Opcode, elem_ty: ScalarType, vec_cfg: VecConfig) ?ir.VecShiftOp {
+    if (!vec_cfg.has_vshift) return null;
+    return switch (elem_ty) {
+        .i16, .i32 => switch (op) {
+            .shl => .shl,
+            .shr_u => .shr_u,
+            .shr_s => .shr_s,
+            else => null,
+        },
+        // SSE2/AVX2 lack `psraq`/`vpsraq`; AVX-512F+VL enables native 64-bit arithmetic right shift.
+        .i64 => switch (op) {
+            .shl => .shl,
+            .shr_u => .shr_u,
+            .shr_s => if (vec_cfg.has_vshift_sra_i64) .shr_s else null,
+            else => null,
+        },
         else => null,
     };
 }
@@ -279,6 +511,7 @@ fn scalarBinToVecBin(op: Opcode, elem_ty: ScalarType, vec_cfg: VecConfig) ?VecBi
             .fadd => .add,
             .fsub => .sub,
             .fmul => .mul,
+            .fdiv => if (vec_cfg.has_float_div_sqrt) .div else null,
             else => null,
         };
     }
@@ -289,6 +522,7 @@ fn scalarBinToVecBin(op: Opcode, elem_ty: ScalarType, vec_cfg: VecConfig) ?VecBi
             .mul => switch (elem_ty) {
                 .i16 => if (vec_cfg.has_int_mul_i16) .mul else null,
                 .i32 => if (vec_cfg.has_int_mul_i32) .mul else null,
+                .i64 => if (vec_cfg.has_int_mul_i64) .mul else null,
                 else => null,
             },
             .bit_and => .bit_and,
@@ -300,7 +534,205 @@ fn scalarBinToVecBin(op: Opcode, elem_ty: ScalarType, vec_cfg: VecConfig) ?VecBi
     return null;
 }
 
+/// Maps scalar unary ops to packed `.vun` operations when the target supports the
+/// corresponding SIMD instruction (`[v]sqrtps/pd`, `[v]roundps/pd`, `vpopcnt{b,w,d,q}`).
+fn scalarUnToVecUn(op: Opcode, elem_ty: ScalarType, vec_cfg: VecConfig) ?ir.VecUnOp {
+    if (op == .popcnt) {
+        return switch (elem_ty) {
+            .i8, .i16 => if (vec_cfg.has_vec_popcnt_bw) .popcnt else null,
+            .i32, .i64 => if (vec_cfg.has_vec_popcnt_dq) .popcnt else null,
+            else => null,
+        };
+    }
+    if (elem_ty != .f32 and elem_ty != .f64) return null;
+    return switch (op) {
+        .fsqrt => if (vec_cfg.has_float_div_sqrt) .fsqrt else null,
+        .ffloor => if (vec_cfg.has_vec_dsp) .ffloor else null,
+        .fceil => if (vec_cfg.has_vec_dsp) .fceil else null,
+        .ftrunc => if (vec_cfg.has_vec_dsp) .ftrunc else null,
+        .fround_even => if (vec_cfg.has_vec_dsp) .fround_even else null,
+        else => null,
+    };
+}
+
+/// Matches signed integer `abs(x)` expressed as `select(icmp(slt/sle/sgt/sge, x, 0), neg(x), x)`
+/// (or `sub(0, x)` and swapped operand/arm forms) on `i8`/`i16`/`i32` for 1-instruction
+/// `[v]pabsb`/`[v]pabsw`/`[v]pabsd` (`vun .abs`).
+fn matchIntAbs(func: *const Func, sel_id: InstId, vec_cfg: VecConfig) ?InstId {
+    if (!vec_cfg.has_vec_dsp) return null;
+    const sel = func.instConst(sel_id);
+    if (sel.op != .select) return null;
+    if (sel.ty != .i8 and sel.ty != .i16 and sel.ty != .i32) return null;
+    const ci = func.instConst(sel.data.select.cond);
+    if (ci.op != .icmp or ci.block != sel.block) return null;
+    const ca = ci.data.icmp.a;
+    const cb = ci.data.icmp.b;
+    if (func.instConst(ca).ty != sel.ty or func.instConst(cb).ty != sel.ty) return null;
+    const x_id: InstId, const cond_x_vs_0: ICmpCond = if (isConstVal(func, cb, 0))
+        .{ ca, ci.data.icmp.cond }
+    else if (isConstVal(func, ca, 0))
+        .{ cb, ci.data.icmp.cond.swap() }
+    else
+        return null;
+    const neg_arm: InstId, const pos_arm: InstId = switch (cond_x_vs_0) {
+        .slt, .sle => .{ sel.data.select.t, sel.data.select.f },
+        .sgt, .sge => .{ sel.data.select.f, sel.data.select.t },
+        else => return null,
+    };
+    if (pos_arm != x_id) return null;
+    const neg_i = func.instConst(neg_arm);
+    if (neg_i.op == .neg and neg_i.data.un.a == x_id) return x_id;
+    if (neg_i.op == .sub and isConstVal(func, neg_i.data.bin.a, 0) and neg_i.data.bin.b == x_id) return x_id;
+    return null;
+}
+
+const UavgMatch = struct {
+    a: InstId,
+    b: InstId,
+};
+
+/// Matches unsigned rounding average `((zext(a) + zext(b) + 1) >> 1)` (in any commutative
+/// add association, using `shr_u` or `shr_s` by `1`) on widened `u8` or `u16` operands ->
+/// single-instruction `[v]pavgb` / `[v]pavgw` (`.vbin .uavg`).
+///
+/// Soundness: `0 <= a + b + 1 <= 2*(2^W - 1) + 1 = 2^(W+1) - 1`, which is strictly positive
+/// in any strictly wider `i16`/`i32`/`i64` type (`wide_bits > narrow_bits`), so both `shr_u`
+/// and `shr_s` by `1` produce the exact value `(a + b + 1) >> 1` in `[0, 2^W - 1]`.
+fn matchUavgExpr(func: *const Func, wide_id: InstId, elem_ty: ScalarType, vec_cfg: VecConfig) ?UavgMatch {
+    if (!vec_cfg.has_vec_dsp) return null;
+    if (elem_ty != .i8 and elem_ty != .i16) return null;
+    const sh = func.instConst(wide_id);
+    if (sh.op != .shr_u and sh.op != .shr_s) return null;
+    const wide_bits = sh.ty.bitSize(func.target);
+    if (wide_bits <= elem_ty.bitSize(func.target)) return null;
+    const amt = getConstInt(func, sh.data.bin.b) orelse return null;
+    if ((amt & (wide_bits - 1)) != 1) return null;
+
+    const outer = func.instConst(sh.data.bin.a);
+    if (outer.op != .add or outer.ty != sh.ty) return null;
+
+    // Collect the 3 additive terms of `(x + y) + z`: must be `{zext(a), zext(b), iconst(1)}`.
+    const pairs = [2][2]InstId{
+        .{ outer.data.bin.a, outer.data.bin.b },
+        .{ outer.data.bin.b, outer.data.bin.a },
+    };
+    for (pairs) |p| {
+        const inner = func.instConst(p[0]);
+        if (inner.op != .add or inner.ty != sh.ty) continue;
+        const terms = [3]InstId{ inner.data.bin.a, inner.data.bin.b, p[1] };
+        var saw_one = false;
+        var zexts: [2]InstId = .{ .none, .none };
+        var nz: usize = 0;
+        var ok = true;
+        for (terms) |tid| {
+            if (!saw_one and isConstVal(func, tid, 1)) {
+                saw_one = true;
+                continue;
+            }
+            const ti = func.instConst(tid);
+            if (ti.op == .zext and func.instConst(ti.data.un.a).ty == elem_ty and nz < 2) {
+                zexts[nz] = ti.data.un.a;
+                nz += 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (ok and saw_one and nz == 2) {
+            return .{ .a = zexts[0], .b = zexts[1] };
+        }
+    }
+    return null;
+}
+
+const MaddwdDotMatch = struct {
+    a_load: InstId,
+    b_load: InstId,
+    a_addr: UnitStrideAddr,
+    b_addr: UnitStrideAddr,
+    /// `.i16` for signed `i16*i16 -> i32` (`vpmaddwd`/`vpdpwssd`);
+    /// `.i8` for unsigned-byte * signed-byte `u8*i8 -> i32` (`vpdpbusd`, AVX-512VNNI).
+    elem: VecElem = .i16,
+    use_vnni: bool = false,
+};
+
+/// Recognizes single-accumulator widening integer dot-product reductions into `i32`:
+/// - `acc += sext(a[i]: i16) * sext(b[i]: i16)` -> `vpdpwssd` (AVX-512VNNI, 1 insn) or `vpmaddwd` + `vpaddd` (AVX2/SSE).
+/// - `acc += zext(a[i]: i8) * sext(b[i]: i8)` (or swapped) -> `vpdpbusd` (AVX-512VNNI, 4x lanes/iter!).
+///
+/// Exactness: ZestSSA `.add` and `.mul` wrap modulo `2^32`, matching `VPMADDWD`/`VPDPWSSD`/`VPDPBUSD`
+/// bit-for-bit across all input pairs.
+fn matchMaddwdDot(func: *const Func, m: *const MatchedLoop, vec_cfg: VecConfig) ?MaddwdDotMatch {
+    if (!vec_cfg.has_vec_dsp and !vec_cfg.has_avx512vnni) return null;
+    if (m.kind != .reduction or m.num_reductions != 1 or m.elem_ty != .i32) return null;
+    const red = m.reductions[0];
+    if (red.vec_bin_op != .add) return null;
+    const rhs = func.instConst(red.rhs_expr);
+    if (rhs.op != .mul or rhs.ty != .i32 or rhs.block != m.body) return null;
+    const ext_a = func.instConst(rhs.data.bin.a);
+    const ext_b = func.instConst(rhs.data.bin.b);
+    if (ext_a.block != m.body or ext_b.block != m.body) return null;
+
+    // 1. Signed `i16 * i16 -> i32` (`vpdpwssd` / `vpmaddwd`).
+    if (ext_a.op == .sext and ext_b.op == .sext) {
+        const ld_a_id = ext_a.data.un.a;
+        const ld_b_id = ext_b.data.un.a;
+        const ld_a = func.instConst(ld_a_id);
+        const ld_b = func.instConst(ld_b_id);
+        if (ld_a.op == .load and ld_b.op == .load and
+            ld_a.block == m.body and ld_b.block == m.body and
+            ld_a.ty == .i16 and ld_b.ty == .i16)
+        {
+            const addr_a = findVisitedLoadAddr(m, ld_a_id) orelse return null;
+            const addr_b = findVisitedLoadAddr(m, ld_b_id) orelse return null;
+            if (addr_a.stride_dir == 1 and addr_b.stride_dir == 1 and
+                addr_a.elem_bytes == 2 and addr_b.elem_bytes == 2)
+            {
+                return .{
+                    .a_load = ld_a_id,
+                    .b_load = ld_b_id,
+                    .a_addr = addr_a,
+                    .b_addr = addr_b,
+                    .elem = .i16,
+                    .use_vnni = vec_cfg.has_avx512vnni,
+                };
+            }
+        }
+    }
+
+    // 2. Unsigned `u8` * signed `i8` -> `i32` (`vpdpbusd`, AVX-512VNNI only).
+    if (vec_cfg.has_avx512vnni and ((ext_a.op == .zext and ext_b.op == .sext) or (ext_a.op == .sext and ext_b.op == .zext))) {
+        const u_ext = if (ext_a.op == .zext) ext_a else ext_b;
+        const s_ext = if (ext_a.op == .sext) ext_a else ext_b;
+        const ld_u_id = u_ext.data.un.a;
+        const ld_s_id = s_ext.data.un.a;
+        const ld_u = func.instConst(ld_u_id);
+        const ld_s = func.instConst(ld_s_id);
+        if (ld_u.op == .load and ld_s.op == .load and
+            ld_u.block == m.body and ld_s.block == m.body and
+            ld_u.ty == .i8 and ld_s.ty == .i8)
+        {
+            const addr_u = findVisitedLoadAddr(m, ld_u_id) orelse return null;
+            const addr_s = findVisitedLoadAddr(m, ld_s_id) orelse return null;
+            if (addr_u.stride_dir == 1 and addr_s.stride_dir == 1 and
+                addr_u.elem_bytes == 1 and addr_s.elem_bytes == 1)
+            {
+                return .{
+                    .a_load = ld_u_id,
+                    .b_load = ld_s_id,
+                    .a_addr = addr_u,
+                    .b_addr = addr_s,
+                    .elem = .i8,
+                    .use_vnni = true,
+                };
+            }
+        }
+    }
+    return null;
+}
+
 fn isMinMaxSupported(vop: VecBinOp, elem_ty: ScalarType, vec_cfg: VecConfig) bool {
+    if (elem_ty == .i64) return vec_cfg.has_int_minmax_i64;
     if (!vec_cfg.has_int_minmax) {
         // Baseline SSE2 supports only `pminub`/`pmaxub` (`i8` unsigned) and `pminsw`/`pmaxsw` (`i16` signed).
         if (vec_cfg.vec_bytes == 16) {
@@ -324,7 +756,7 @@ const MinMaxMatch = struct {
 fn matchIntMinMax(func: *const Func, sel_id: InstId, vec_cfg: VecConfig) ?MinMaxMatch {
     const sel = func.instConst(sel_id);
     if (sel.op != .select) return null;
-    if (sel.ty != .i8 and sel.ty != .i16 and sel.ty != .i32) return null;
+    if (sel.ty != .i8 and sel.ty != .i16 and sel.ty != .i32 and !(sel.ty == .i64 and vec_cfg.has_int_minmax_i64)) return null;
     const cond_id = sel.data.select.cond;
     const ci = func.instConst(cond_id);
     if (ci.op != .icmp or ci.block != sel.block) return null;
@@ -349,6 +781,376 @@ fn matchIntMinMax(func: *const Func, sel_id: InstId, vec_cfg: VecConfig) ?MinMax
     return .{ .bin_op = pair.bin, .red_op = pair.red, .cond_id = cond_id, .a = ca, .b = cb };
 }
 
+/// Classifies an `i32` operand as guaranteed to lie within signed `i16` (`[-32768, 32767]`),
+/// unwrapping `zext(i8)`, `sext(i8)`, `sext(i16)`, or an `i32` constant in `[-32768, 32767]`.
+/// Strictly rejects `zext(i16)` (whose values reach `65535 > 32767`).
+fn matchSatI16Operand(func: *const Func, id: InstId) ?SatNarrowOperand {
+    const inst = func.instConst(id);
+    if (inst.ty != .i32) return null;
+    switch (inst.op) {
+        .iconst => {
+            const s: i32 = @bitCast(@as(u32, @truncate(inst.data.imm64)));
+            if (s < std.math.minInt(i16) or s > std.math.maxInt(i16)) return null;
+            return .{ .kind = .iconst_i16, .id = id, .imm16 = @bitCast(@as(i16, @intCast(s))) };
+        },
+        .zext => {
+            const src_id = inst.data.un.a;
+            if (func.instConst(src_id).ty == .i8) {
+                return .{ .kind = .zext_i8, .id = src_id, .ext_id = id };
+            }
+            return null;
+        },
+        .sext => {
+            const src_id = inst.data.un.a;
+            const src_ty = func.instConst(src_id).ty;
+            if (src_ty == .i8) return .{ .kind = .sext_i8, .id = src_id, .ext_id = id };
+            if (src_ty == .i16) return .{ .kind = .direct_i16, .id = src_id };
+            return null;
+        },
+        else => return null,
+    }
+}
+
+/// Recognizes an `i32` clamp to `[0, 255]` or `[-128, 127]` around `add(a, b)` / `sub(a, b)`
+/// where both `a` and `b` are provably in signed `i16` (`[-32768, 32767]`), enabling exact
+/// `v8i16` `.sadd_sat`/`.ssub_sat` + `.vstore_trunc(.i16 -> .i8)` vectorization (2x lanes).
+fn matchI32SatNarrowClamp(func: *const Func, body: BlockId, val_id: InstId, vec_cfg: VecConfig) ?SatNarrowI16 {
+    if (!vec_cfg.has_sat_arith or !vec_cfg.has_int_minmax) return null;
+    const outer = func.instConst(val_id);
+    if (outer.ty != .i32 or outer.block != body) return null;
+
+    var x_id: InstId = .none;
+    var lo_v: i32 = 0;
+    var hi_v: i32 = 0;
+
+    if (matchBitmaskClamp(func, val_id, 8, vec_cfg)) |cm| {
+        if (cm.max_val != 255) return null;
+        x_id = cm.x;
+        lo_v = 0;
+        hi_v = 255;
+    } else if (outer.op == .select) blk_sel: {
+        // Case A: `smax(smin(x, hi), lo)` or `smin(smax(x, lo), hi)`.
+        if (matchIntMinMax(func, val_id, vec_cfg)) |mm_out| {
+            if (mm_out.bin_op == .smax or mm_out.bin_op == .smin) {
+                const out_is_smax = (mm_out.bin_op == .smax);
+                const out_c_opt: ?struct { inner: InstId, c: i32 } = blk_oc: {
+                    if (getConstInt(func, mm_out.b)) |cv| break :blk_oc .{ .inner = mm_out.a, .c = @bitCast(@as(u32, @truncate(cv))) };
+                    if (getConstInt(func, mm_out.a)) |cv| break :blk_oc .{ .inner = mm_out.b, .c = @bitCast(@as(u32, @truncate(cv))) };
+                    break :blk_oc null;
+                };
+                if (out_c_opt) |oc| {
+                    if (matchIntMinMax(func, oc.inner, vec_cfg)) |mm_in| {
+                        if ((out_is_smax and mm_in.bin_op == .smin) or (!out_is_smax and mm_in.bin_op == .smax)) {
+                            const in_c_opt: ?struct { x: InstId, c: i32 } = blk_ic: {
+                                if (getConstInt(func, mm_in.b)) |cv| break :blk_ic .{ .x = mm_in.a, .c = @bitCast(@as(u32, @truncate(cv))) };
+                                if (getConstInt(func, mm_in.a)) |cv| break :blk_ic .{ .x = mm_in.b, .c = @bitCast(@as(u32, @truncate(cv))) };
+                                break :blk_ic null;
+                            };
+                            if (in_c_opt) |ic| {
+                                x_id = ic.x;
+                                lo_v = if (out_is_smax) oc.c else ic.c;
+                                hi_v = if (out_is_smax) ic.c else oc.c;
+                                break :blk_sel;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case B: nested-if `select(icmp(x < lo), lo, smin(x, hi))` / `select(icmp(x > hi), hi, smax(x, lo))`.
+        const ci = func.instConst(outer.data.select.cond);
+        if (ci.op != .icmp or ci.block != body) return null;
+        if (func.instConst(ci.data.icmp.a).ty != .i32) return null;
+        const t_id = outer.data.select.t;
+        const f_id = outer.data.select.f;
+        const arm: struct { const_on_true: bool, bound_c: i32, inner_id: InstId } = blk_arm: {
+            if (getConstInt(func, t_id)) |cv| break :blk_arm .{ .const_on_true = true, .bound_c = @bitCast(@as(u32, @truncate(cv))), .inner_id = f_id };
+            if (getConstInt(func, f_id)) |cv| break :blk_arm .{ .const_on_true = false, .bound_c = @bitCast(@as(u32, @truncate(cv))), .inner_id = t_id };
+            return null;
+        };
+        const mm_in = matchIntMinMax(func, arm.inner_id, vec_cfg) orelse return null;
+        const inner_is_smin = (mm_in.bin_op == .smin);
+        if (!inner_is_smin and mm_in.bin_op != .smax) return null;
+        const in_pair: struct { x: InstId, inner_c: i32 } = blk_ip: {
+            if (getConstInt(func, mm_in.b)) |cv| break :blk_ip .{ .x = mm_in.a, .inner_c = @bitCast(@as(u32, @truncate(cv))) };
+            if (getConstInt(func, mm_in.a)) |cv| break :blk_ip .{ .x = mm_in.b, .inner_c = @bitCast(@as(u32, @truncate(cv))) };
+            return null;
+        };
+        const norm_cond: ICmpCond = blk_nc: {
+            if (ci.data.icmp.a == in_pair.x) {
+                if (getConstInt(func, ci.data.icmp.b)) |cv| {
+                    if (@as(i32, @bitCast(@as(u32, @truncate(cv)))) == arm.bound_c) break :blk_nc ci.data.icmp.cond;
+                }
+            }
+            if (ci.data.icmp.b == in_pair.x) {
+                if (getConstInt(func, ci.data.icmp.a)) |cv| {
+                    if (@as(i32, @bitCast(@as(u32, @truncate(cv)))) == arm.bound_c) break :blk_nc ci.data.icmp.cond.swap();
+                }
+            }
+            return null;
+        };
+        const valid_pol = if (inner_is_smin)
+            (if (arm.const_on_true) (norm_cond == .slt or norm_cond == .sle) else (norm_cond == .sge or norm_cond == .sgt))
+        else
+            (if (arm.const_on_true) (norm_cond == .sgt or norm_cond == .sge) else (norm_cond == .sle or norm_cond == .slt));
+        if (!valid_pol) return null;
+        x_id = in_pair.x;
+        lo_v = if (inner_is_smin) arm.bound_c else in_pair.inner_c;
+        hi_v = if (inner_is_smin) in_pair.inner_c else arm.bound_c;
+    } else return null;
+
+    if (!((lo_v == 0 and hi_v == 255) or (lo_v == -128 and hi_v == 127))) return null;
+
+    const x_inst = func.instConst(x_id);
+    if (x_inst.block != body or x_inst.ty != .i32) return null;
+    if (x_inst.op != .add and x_inst.op != .sub) return null;
+    const op_a = matchSatI16Operand(func, x_inst.data.bin.a) orelse return null;
+    const op_b = matchSatI16Operand(func, x_inst.data.bin.b) orelse return null;
+    return .{
+        .is_sub = (x_inst.op == .sub),
+        .a = op_a,
+        .b = op_b,
+        .lo = @intCast(lo_v),
+        .hi = @intCast(hi_v),
+    };
+}
+
+fn validateSatI16Operand(
+    func: *const Func,
+    cfg: *const Cfg,
+    m: *MatchedLoop,
+    op: SatNarrowOperand,
+    vec_cfg: VecConfig,
+) bool {
+    switch (op.kind) {
+        .iconst_i16 => return true,
+        .direct_i16 => return validateVecExpr(func, cfg, m, op.id, vec_cfg, 0, false),
+        .zext_i8, .sext_i8 => {
+            const inst = func.instConst(op.id);
+            if (isOutsideLoop(func, op.id, m.header, m.body)) {
+                return cfg.dominates(inst.block, m.header);
+            }
+            if (inst.block != m.body or inst.op != .load or inst.ty != .i8) return false;
+            if (!vec_cfg.has_load_ext) return false;
+            if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
+            const am = matchStridedAddrEx(
+                func,
+                cfg,
+                m.header,
+                m.body,
+                m.iv_id,
+                m.iv_kind,
+                m.iv_ty,
+                m.ptr_ivs[0..m.num_ptr_ivs],
+                m.aux_int_ivs[0..m.num_aux_int_ivs],
+                m,
+                1,
+                inst.data.load.ptr,
+                inst.data.load.off,
+                false,
+                vec_cfg.has_vrev,
+            ) orelse return false;
+            if (!applyAddrMatchGuards(m, am)) return false;
+            return recordLoad(m, op.id, am.addr);
+        },
+    }
+}
+
+fn collectSatI16OperandSplats(
+    gpa: Allocator,
+    func: *Func,
+    pre_bb: BlockId,
+    splat_cache: *SplatCache,
+    shift_cnt_cache: *SplatCache,
+    const_splats: *ConstSplatCache,
+    m: *const MatchedLoop,
+    op: SatNarrowOperand,
+    vec_ty: ScalarType,
+    vec_cfg: VecConfig,
+) Allocator.Error!void {
+    switch (op.kind) {
+        .iconst_i16 => {
+            if (!splat_cache.contains(op.id)) {
+                const c = try func.addIconst(gpa, pre_bb, .i16, op.imm16);
+                const sp = try func.appendInst(gpa, pre_bb, .vsplat, vec_ty, .{ .vsplat = .{ .elem = .i16, .a = c } });
+                try splat_cache.put(gpa, op.id, sp);
+            }
+        },
+        .direct_i16 => try collectSplats(gpa, func, pre_bb, splat_cache, shift_cnt_cache, const_splats, m, op.id, vec_ty, vec_cfg),
+        .zext_i8, .sext_i8 => {
+            if (isOutsideLoop(func, op.id, m.header, m.body) and !splat_cache.contains(op.ext_id)) {
+                const ext_op: ir.Opcode = if (op.kind == .sext_i8) .sext else .zext;
+                const w16 = try func.appendInst(gpa, pre_bb, ext_op, .i16, .{ .un = .{ .a = op.id } });
+                const sp = try func.appendInst(gpa, pre_bb, .vsplat, vec_ty, .{ .vsplat = .{ .elem = .i16, .a = w16 } });
+                try splat_cache.put(gpa, op.ext_id, sp);
+            }
+        },
+    }
+}
+
+fn emitSatI16Operand(
+    gpa: Allocator,
+    func: *Func,
+    pre_bb: BlockId,
+    loop_bb: BlockId,
+    m: *const MatchedLoop,
+    op: SatNarrowOperand,
+    vec_ty: ScalarType,
+    lanes: u32,
+    vec_cfg: VecConfig,
+    splat_cache: *const SplatCache,
+    shift_cnt_cache: *const SplatCache,
+    const_splats: *const ConstSplatCache,
+    addr_cache: *LoopAddrCache,
+    expr_cache: *SplatCache,
+    unroll_idx: u32,
+) Allocator.Error!InstId {
+    switch (op.kind) {
+        .iconst_i16 => return splat_cache.get(op.id).?,
+        .direct_i16 => return emitVecExpr(gpa, func, pre_bb, loop_bb, m, op.id, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx),
+        .zext_i8, .sext_i8 => {
+            if (isOutsideLoop(func, op.id, m.header, m.body)) {
+                return splat_cache.get(op.ext_id).?;
+            }
+            const addr = lookupVisitedLoadAddr(m, op.id);
+            const elem_ptr = try addr_cache.getAddrPtr(gpa, func, pre_bb, loop_bb, m, addr);
+            const total_off = chunkByteOff(addr, unroll_idx, lanes);
+            const vld = try func.appendInst(gpa, loop_bb, .vload_ext, vec_ty, .{
+                .vload_ext = .{
+                    .src_elem = .i8,
+                    .dst_elem = .i16,
+                    .signed = (op.kind == .sext_i8),
+                    .flags = MemFlags.fromAlign(1),
+                    .ptr = elem_ptr,
+                    .off = total_off,
+                },
+            });
+            return if (addr.stride_dir < 0)
+                try func.appendInst(gpa, loop_bb, .vrev, vec_ty, .{ .vrev = .{ .elem = .i16, .a = vld } })
+            else
+                vld;
+        },
+    }
+}
+
+const BitmaskClampMatch = struct {
+    x: InstId,
+    max_val: u32,
+};
+
+/// Recognizes the exact 32-bit bitmask-clamp idiom directly in the vectorizer so scalar
+/// loops keep their compact single-`cmov` form while vectorized loops lower directly to
+/// 2-op `vpminsd` + `vpmaxsd`:
+///   - Explicit (`implicit_trunc_bits == 0`):
+///       `select((x & ~M) != 0, ((~x) >>s 31) & M, x)` (or `== 0` with swapped arms)
+///     for any contiguous power-of-two-minus-one mask `M = (1 << p) - 1` (`1 <= p <= 31`).
+///   - Under an enclosing narrowing store `trunc -> i8/i16` (`implicit_trunc_bits` in `{8, 16}`):
+///       `select((x & ~M) != 0, (~x) >>s 31, x)` where `M == (1 << implicit_trunc_bits) - 1`
+///     (since `trunc((-1: i32) -> iN) == M` and `trunc(0 -> iN) == 0`).
+///
+/// Exact for all `2^32` signed `i32` inputs `x` (including `INT32_MIN`/`INT32_MAX`):
+///   - `(x & ~M) == 0`: sign bit 31 is 0 and all bits above `M` are 0, so `0 <= x <= M`.
+///   - `(x & ~M) != 0` and `x < 0`: `~x >= 0`, so `(~x) >>s 31 == 0`, giving `0`.
+///   - `(x & ~M) != 0` and `x >= 0`: `x > M` and `~x < 0`, so `(~x) >>s 31 == -1`, giving `M`.
+fn matchBitmaskClamp(
+    func: *const Func,
+    sel_id: InstId,
+    implicit_trunc_bits: u32,
+    vec_cfg: VecConfig,
+) ?BitmaskClampMatch {
+    const sel = func.instConst(sel_id);
+    if (sel.op != .select or sel.ty != .i32) return null;
+    if (!isMinMaxSupported(.smin, .i32, vec_cfg) or !isMinMaxSupported(.smax, .i32, vec_cfg)) return null;
+    const ci = func.instConst(sel.data.select.cond);
+    if (ci.op != .icmp) return null;
+    const cc = ci.data.icmp.cond;
+    if (cc != .ne and cc != .eq) return null;
+
+    const ca = func.instConst(ci.data.icmp.a);
+    const cb = func.instConst(ci.data.icmp.b);
+    const and_id: InstId = if (cb.op == .iconst and (cb.data.imm64 & 0xffff_ffff) == 0)
+        ci.data.icmp.a
+    else if (ca.op == .iconst and (ca.data.imm64 & 0xffff_ffff) == 0)
+        ci.data.icmp.b
+    else
+        return null;
+
+    const and_i = func.instConst(and_id);
+    if (and_i.op != .bit_and or and_i.ty != .i32) return null;
+    const aa = func.instConst(and_i.data.bin.a);
+    const ab = func.instConst(and_i.data.bin.b);
+    const x_id: InstId, const inv_mask_u32: u32 = if (ab.op == .iconst)
+        .{ and_i.data.bin.a, @truncate(ab.data.imm64) }
+    else if (aa.op == .iconst)
+        .{ and_i.data.bin.b, @truncate(aa.data.imm64) }
+    else
+        return null;
+
+    const max_val: u32 = ~inv_mask_u32;
+    if (max_val == 0 or max_val > 0x7fff_ffff) return null;
+    if ((max_val & (max_val +% 1)) != 0) return null;
+
+    const clamp_arm = if (cc == .ne) sel.data.select.t else sel.data.select.f;
+    const pass_arm = if (cc == .ne) sel.data.select.f else sel.data.select.t;
+    if (pass_arm != x_id) return null;
+
+    const isSignFillOfNotX = struct {
+        fn check(f: *const Func, cand_id: InstId, x: InstId) bool {
+            const sh = f.instConst(cand_id);
+            if (sh.op != .shr_s or sh.ty != .i32) return false;
+            const sh_amt = f.instConst(sh.data.bin.b);
+            if (sh_amt.op != .iconst or (sh_amt.data.imm64 & 31) != 31) return false;
+            const not_i = f.instConst(sh.data.bin.a);
+            if (not_i.op == .bit_not and not_i.data.un.a == x) return true;
+            if (not_i.op == .bit_xor) {
+                const xa = f.instConst(not_i.data.bin.a);
+                const xb = f.instConst(not_i.data.bin.b);
+                if (not_i.data.bin.a == x and xb.op == .iconst and (xb.data.imm64 & 0xffff_ffff) == 0xffff_ffff) return true;
+                if (not_i.data.bin.b == x and xa.op == .iconst and (xa.data.imm64 & 0xffff_ffff) == 0xffff_ffff) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    // First try explicit masked clamp `((~x) >>s 31) & M` (valid at any nesting depth).
+    const ca_inst = func.instConst(clamp_arm);
+    if (ca_inst.op == .bit_and and ca_inst.ty == .i32) {
+        const la = func.instConst(ca_inst.data.bin.a);
+        const lb = func.instConst(ca_inst.data.bin.b);
+        const fill_id: ?InstId = if (lb.op == .iconst and @as(u32, @truncate(lb.data.imm64)) == max_val)
+            ca_inst.data.bin.a
+        else if (la.op == .iconst and @as(u32, @truncate(la.data.imm64)) == max_val)
+            ca_inst.data.bin.b
+        else
+            null;
+        if (fill_id) |fid| {
+            if (isSignFillOfNotX(func, fid, x_id)) {
+                return .{ .x = x_id, .max_val = max_val };
+            }
+        }
+    }
+
+    // Second, when directly feeding a narrowing store `trunc -> i8/i16`, allow unmasked `(~x) >>s 31`.
+    if (implicit_trunc_bits > 0) {
+        const want_mask: u32 = (@as(u32, 1) << @intCast(implicit_trunc_bits)) - 1;
+        if (max_val == want_mask and isSignFillOfNotX(func, clamp_arm, x_id)) {
+            return .{ .x = x_id, .max_val = max_val };
+        }
+    }
+    return null;
+}
+
+/// Returns the implicit truncation width in bits (`8` or `16`) when a narrowing store
+/// truncates `i32` directly to `i8`/`i16`, or `0` otherwise.
+fn storeImplicitTruncBits(m: *const MatchedLoop, st: StoreInfo) u32 {
+    if (m.vec_elem != .i32 or st.store_elem == m.vec_elem) return 0;
+    return switch (st.store_elem) {
+        .i8 => 8,
+        .i16 => 16,
+        else => 0,
+    };
+}
+
 const VecSelectMatch = struct {
     is_float: bool,
     cond_u8: u8,
@@ -368,7 +1170,7 @@ fn matchVecSelect(func: *const Func, sel_id: InstId, elem_ty: ScalarType, vec_cf
     if (ci.block != sel.block) return null;
     if (ci.op == .icmp) {
         if (!elem_ty.isInt() or elem_ty == .i1 or elem_ty == .i128) return null;
-        if (elem_ty == .i64 and vec_cfg.vec_bytes != 32) return null;
+        if (elem_ty == .i64 and vec_cfg.vec_bytes < 32) return null;
         const ca = ci.data.icmp.a;
         const cb = ci.data.icmp.b;
         if (func.instConst(ca).ty != elem_ty or func.instConst(cb).ty != elem_ty) return null;
@@ -444,20 +1246,282 @@ fn matchIvPlusConst(func: *const Func, body: BlockId, iv: InstId, id: InstId) ?i
     return null;
 }
 
-/// Matches a unit-stride memory address `base + (iv + k) * elem_bytes + const_off`.
-/// When `allow_const_iv_shift` is false, requires `k == 0` (classic step-1 vector loops);
-/// when true, accepts small element offsets `k in 0..64` (used by SLP lane matching).
-fn matchStridedAddr(
+const AuxWiden = struct { idx: u8, is_zext: bool };
+
+const StridedAddrMatch = struct {
+    addr: UnitStrideAddr,
+    /// True iff `zext(iv -> ptr_int_ty)` was unwrapped on a signed `i32` IV (requires `iv_in >= 0`).
+    used_zext_on_signed_iv: bool = false,
+    /// True iff `sext(0 - iv)` / `sext(-iv)` was unwrapped on a signed `i32` IV (requires `iv_in != INT32_MIN`).
+    needs_not_i32_min: bool = false,
+    /// Optional non-wrap guard for an `i32` `sub(inv, iv)` widened to `i64`.
+    rev_sub_guard: ?RevSubGuard = null,
+    /// When non-null, `aux_int_ivs[aux_idx]` was widened via `sext`/`zext`.
+    aux_widen: ?AuxWiden = null,
+};
+
+fn isValidStoreTruncPair(src: VecElem, dst: VecElem) bool {
+    return (src == .i32 and (dst == .i8 or dst == .i16)) or
+        (src == .i16 and dst == .i8) or
+        (src == .i64 and dst == .i32);
+}
+
+/// Checks whether `load_id` is a non-volatile, non-atomic `.ptr` load in `body` from a
+/// loop-invariant address dominating `header` (e.g. `in[0]`, `out[0]` in planar DSP kernels).
+fn isCandidateHoistedPtrLoad(func: *const Func, cfg: *const Cfg, header: BlockId, body: BlockId, load_id: InstId) bool {
+    const inst = func.instConst(load_id);
+    if (inst.op != .load or inst.ty != .ptr or inst.block != body) return false;
+    if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
+    const tp = inst.data.load.ptr;
+    if (!isOutsideLoop(func, tp, header, body)) return false;
+    return cfg.dominates(func.instConst(tp).block, header);
+}
+
+/// Registers (or deduplicates) a hoisted pointer-table load on `m`, returning its index.
+fn recordHoistedPtrLoad(func: *const Func, m: *MatchedLoop, load_id: InstId) ?u8 {
+    for (m.hoisted_ptr_loads[0..m.num_hoisted_ptr_loads], 0..) |hpl, idx| {
+        if (hpl.load_id == load_id) return @intCast(idx);
+    }
+    if (m.num_hoisted_ptr_loads >= MAX_HOISTED_PTR_LOADS) return null;
+    const ld = func.instConst(load_id).data.load;
+    const idx = m.num_hoisted_ptr_loads;
+    m.hoisted_ptr_loads[idx] = .{
+        .load_id = load_id,
+        .table_ptr = ld.ptr,
+        .table_off = ld.off,
+        .flags = ld.flags,
+    };
+    m.num_hoisted_ptr_loads += 1;
+    return idx;
+}
+
+/// Records all runtime guard requirements from a matched address onto `m`.
+fn applyAddrMatchGuards(m: *MatchedLoop, am: StridedAddrMatch) bool {
+    if (am.used_zext_on_signed_iv) m.needs_nonneg_iv = true;
+    if (am.needs_not_i32_min) m.needs_not_i32_min = true;
+    if (am.aux_widen) |aw| {
+        if (aw.is_zext) {
+            m.aux_int_ivs[aw.idx].used_zext = true;
+        } else {
+            m.aux_int_ivs[aw.idx].used_sext = true;
+        }
+    }
+    if (am.rev_sub_guard) |rg| {
+        for (m.rev_sub_guards[0..m.num_rev_sub_guards]) |prev| {
+            if (prev.inv_id == rg.inv_id and prev.is_zext == rg.is_zext) return true;
+        }
+        if (m.num_rev_sub_guards >= MAX_REV_SUB_GUARDS) return false;
+        m.rev_sub_guards[m.num_rev_sub_guards] = rg;
+        m.num_rev_sub_guards += 1;
+    }
+    return true;
+}
+
+/// Matches `neg(iv)`, `sub(0, iv)`, or `sub(inv, iv)` in `body` where `inv` is loop-invariant
+/// dominating `header`. Returns `inv == .none` for `-iv` / `0 - iv`.
+fn matchRevSubOfIv(
     func: *const Func,
     cfg: *const Cfg,
     header: BlockId,
     body: BlockId,
     iv: InstId,
+    id: InstId,
+) ?InstId {
+    const inst = func.instConst(id);
+    if (inst.block != body) return null;
+    if (inst.op == .neg and inst.data.un.a == iv) return .none;
+    if (inst.op == .sub and inst.data.bin.b == iv) {
+        const lhs = inst.data.bin.a;
+        if (isConstVal(func, lhs, 0)) return .none;
+        if (isOutsideLoop(func, lhs, header, body) and cfg.dominates(func.instConst(lhs).block, header)) {
+            return lhs;
+        }
+    }
+    return null;
+}
+
+const IndexMatch = struct {
+    kind: AddrKind = .iv_fwd,
+    iv_idx: u8 = 0,
+    stride_dir: i8 = 1,
+    delta: i64 = 0,
+    rev_base: InstId = .none,
+    rev_sub_ty: ScalarType = .i64,
+    index_is_zext: bool = false,
+    used_zext_on_signed_iv: bool = false,
+    needs_not_i32_min: bool = false,
+    rev_sub_guard: ?RevSubGuard = null,
+    aux_widen: ?AuxWiden = null,
+};
+
+/// Unwraps an index value of type `ptr_int_ty` referencing either the primary induction variable
+/// `iv` (forward `iv` or reverse `-iv` / `inv - iv`) or an auxiliary integer IV `aux_int_ivs[k]`,
+/// unwrapping `sext`/`zext` on `i32` IVs and recording exact wrap-free runtime guard requirements.
+fn matchIvIndex(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    iv_kind: IvKind,
+    iv_ty: ScalarType,
+    aux_int_ivs: []const AuxIntIvInfo,
+    id: InstId,
+    allow_const_iv_shift: bool,
+    allow_rev: bool,
+) ?IndexMatch {
+    const ptr_int_ty = func.target.ptrIntType();
+    if (iv_ty == ptr_int_ty) {
+        if (id == iv) return .{ .kind = .iv_fwd, .delta = 0 };
+        if (allow_const_iv_shift) {
+            if (matchIvPlusConst(func, body, iv, id)) |d| {
+                return .{ .kind = .iv_fwd, .delta = d };
+            }
+        }
+        if (allow_rev and !allow_const_iv_shift) {
+            if (matchRevSubOfIv(func, cfg, header, body, iv, id)) |rev_inv| {
+                return .{
+                    .kind = .iv_rev,
+                    .stride_dir = -1,
+                    .rev_base = rev_inv,
+                    .rev_sub_ty = ptr_int_ty,
+                };
+            }
+        }
+    } else {
+        // Narrow `i32` primary IV extended to 64-bit `ptr_int_ty`.
+        assert(iv_ty == .i32 and ptr_int_ty == .i64);
+        const inst = func.instConst(id);
+        if (inst.block == body and inst.ty == .i64) {
+            if (inst.op == .sext and iv_kind == .signed_lt) {
+                const src = inst.data.un.a;
+                if (src == iv) return .{ .kind = .iv_fwd, .delta = 0 };
+                if (allow_const_iv_shift) {
+                    if (matchIvPlusConst(func, body, iv, src)) |d| {
+                        return .{ .kind = .iv_fwd, .delta = d };
+                    }
+                }
+                if (allow_rev and !allow_const_iv_shift) {
+                    if (matchRevSubOfIv(func, cfg, header, body, iv, src)) |rev_inv| {
+                        return .{
+                            .kind = .iv_rev,
+                            .stride_dir = -1,
+                            .rev_base = rev_inv,
+                            .rev_sub_ty = .i32,
+                            .index_is_zext = false,
+                            .needs_not_i32_min = rev_inv == .none,
+                            .rev_sub_guard = if (rev_inv != .none) .{ .inv_id = rev_inv, .is_zext = false } else null,
+                        };
+                    }
+                }
+            } else if (inst.op == .zext) {
+                const src = inst.data.un.a;
+                const used_zext_signed = iv_kind == .signed_lt;
+                if (src == iv) return .{ .kind = .iv_fwd, .delta = 0, .used_zext_on_signed_iv = used_zext_signed };
+                if (allow_const_iv_shift) {
+                    if (matchIvPlusConst(func, body, iv, src)) |d| {
+                        return .{ .kind = .iv_fwd, .delta = d, .used_zext_on_signed_iv = used_zext_signed };
+                    }
+                }
+                if (allow_rev and !allow_const_iv_shift) {
+                    if (matchRevSubOfIv(func, cfg, header, body, iv, src)) |rev_inv| {
+                        if (rev_inv != .none) {
+                            return .{
+                                .kind = .iv_rev,
+                                .stride_dir = -1,
+                                .rev_base = rev_inv,
+                                .rev_sub_ty = .i32,
+                                .index_is_zext = true,
+                                .rev_sub_guard = .{ .inv_id = rev_inv, .is_zext = true },
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Auxiliary integer IVs (`aux_int_ivs[k]`, stepping `+1` or `-1`).
+    if (!allow_const_iv_shift and aux_int_ivs.len > 0) {
+        const inst = func.instConst(id);
+        for (aux_int_ivs, 0..) |aux, k| {
+            if (aux.step < 0 and !allow_rev) continue;
+            if (aux.ty == ptr_int_ty) {
+                if (id == aux.param_id) {
+                    return .{
+                        .kind = .aux_int_iv,
+                        .iv_idx = @intCast(k),
+                        .stride_dir = aux.step,
+                    };
+                }
+            } else if (inst.block == body and inst.ty == .i64 and
+                (inst.op == .sext or inst.op == .zext) and inst.data.un.a == aux.param_id)
+            {
+                const is_zext = inst.op == .zext;
+                return .{
+                    .kind = .aux_int_iv,
+                    .iv_idx = @intCast(k),
+                    .stride_dir = aux.step,
+                    .index_is_zext = is_zext,
+                    .aux_widen = .{ .idx = @intCast(k), .is_zext = is_zext },
+                };
+            }
+        }
+    }
+
+    return null;
+}
+
+/// Matches a unit-stride memory address either via a unit-stride header pointer IV
+/// (`ptr_ivs[k]`, stride == `+/- elem_bytes`) or via indexed addressing
+/// `base + idx * elem_bytes + const_off` (forward or reverse primary IV, or auxiliary
+/// `+1`/`-1` integer IV, with optional hoisted loop-invariant pointer-table base load).
+fn matchStridedAddrEx(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    iv_kind: IvKind,
+    iv_ty: ScalarType,
+    ptr_ivs: []const PtrIvInfo,
+    aux_int_ivs: []const AuxIntIvInfo,
+    m_opt: ?*MatchedLoop,
     elem_bytes: u32,
     ptr_id: InstId,
     load_or_store_off: i32,
     allow_const_iv_shift: bool,
-) ?UnitStrideAddr {
+    allow_rev: bool,
+) ?StridedAddrMatch {
+    const eb_i32: i32 = @intCast(elem_bytes);
+    // 1. Direct pointer-IV access (`*p++` or `*p--`).
+    for (ptr_ivs, 0..) |piv, k| {
+        const dir: i8 = if (piv.stride_bytes == eb_i32)
+            1
+        else if (allow_rev and piv.stride_bytes == -eb_i32)
+            -1
+        else
+            continue;
+        if (ptr_id == piv.param_id) {
+            if (load_or_store_off > std.math.maxInt(i32) - 512 or load_or_store_off < std.math.minInt(i32) + 512) {
+                return null;
+            }
+            return .{
+                .addr = .{
+                    .base = ptr_id,
+                    .const_off = load_or_store_off,
+                    .elem_bytes = elem_bytes,
+                    .stride_dir = dir,
+                    .kind = .ptr_iv,
+                    .iv_idx = @intCast(k),
+                },
+            };
+        }
+    }
+
+    // Countdown loops (`cnt != 0`, step `-1`) only allow unit-stride pointer-IV accesses.
+    if (iv_kind == .countdown_ne_zero) return null;
+
     const ptr_inst = func.instConst(ptr_id);
     if (ptr_inst.op != .ptr_add) return null;
     if (ptr_inst.block != body) return null;
@@ -479,8 +1543,16 @@ fn matchStridedAddr(
         }
     }
 
-    if (!isOutsideLoop(func, base, header, body)) return null;
-    if (!cfg.dominates(func.instConst(base).block, header)) return null;
+    var hoisted_ptr_idx: ?u8 = null;
+    if (isOutsideLoop(func, base, header, body)) {
+        if (!cfg.dominates(func.instConst(base).block, header)) return null;
+    } else if (!allow_const_iv_shift and m_opt != null and isCandidateHoistedPtrLoad(func, cfg, header, body, base)) {
+        // Loop-invariant pointer-table load inside `body` (e.g. `in[0]` / `out[0]`):
+        // validate the address index first before recording so failed matches leave `m` clean.
+        hoisted_ptr_idx = 0xff; // sentinel resolved below once index matching succeeds
+    } else {
+        return null;
+    }
 
     // Unwrap `add(scaled_off, const_bytes)` when `allow_const_iv_shift` is enabled.
     if (allow_const_iv_shift) {
@@ -496,20 +1568,31 @@ fn matchStridedAddr(
         }
     }
 
-    const elem_delta_opt: ?i64 = blk: {
+    // Also unwrap outer 64-bit negation `neg(scaled)` / `sub(0, scaled)` on a forward index.
+    var outer_negated = false;
+    if (allow_rev and !allow_const_iv_shift) {
+        const oi_neg = func.instConst(off_id);
+        if (oi_neg.block == body) {
+            if (oi_neg.op == .neg) {
+                outer_negated = true;
+                off_id = oi_neg.data.un.a;
+            } else if (oi_neg.op == .sub and isConstVal(func, oi_neg.data.bin.a, 0)) {
+                outer_negated = true;
+                off_id = oi_neg.data.bin.b;
+            }
+        }
+    }
+
+    var idx_match = blk: {
+        const sub_allow_rev = allow_rev and !outer_negated;
         if (elem_bytes == 1) {
-            if (off_id == iv) break :blk 0;
-            if (allow_const_iv_shift) {
-                if (matchIvPlusConst(func, body, iv, off_id)) |d| break :blk d;
-            }
+            if (matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, off_id, allow_const_iv_shift, sub_allow_rev)) |im| break :blk im;
             const oi = func.instConst(off_id);
-            if (oi.op == .shl and isConstVal(func, oi.data.bin.b, 0)) {
-                if (oi.data.bin.a == iv) break :blk 0;
-                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+            if (oi.block == body and oi.op == .shl and isConstVal(func, oi.data.bin.b, 0)) {
+                break :blk matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.a, allow_const_iv_shift, sub_allow_rev);
             }
-            if (oi.op == .mul and isConstVal(func, oi.data.bin.b, 1)) {
-                if (oi.data.bin.a == iv) break :blk 0;
-                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+            if (oi.block == body and oi.op == .mul and isConstVal(func, oi.data.bin.b, 1)) {
+                break :blk matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.a, allow_const_iv_shift, sub_allow_rev);
             }
             break :blk null;
         }
@@ -517,33 +1600,59 @@ fn matchStridedAddr(
         if (oi.block != body) break :blk null;
         const sh = elemShift(elem_bytes);
         if (oi.op == .shl and isConstVal(func, oi.data.bin.b, sh)) {
-            if (oi.data.bin.a == iv) break :blk 0;
-            if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+            break :blk matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.a, allow_const_iv_shift, sub_allow_rev);
         }
         if (oi.op == .mul) {
             if (isConstVal(func, oi.data.bin.b, elem_bytes)) {
-                if (oi.data.bin.a == iv) break :blk 0;
-                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+                break :blk matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.a, allow_const_iv_shift, sub_allow_rev);
             }
             if (isConstVal(func, oi.data.bin.a, elem_bytes)) {
-                if (oi.data.bin.b == iv) break :blk 0;
-                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.b);
+                break :blk matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.b, allow_const_iv_shift, sub_allow_rev);
             }
         }
         break :blk null;
-    };
-    const elem_delta = elem_delta_opt orelse return null;
-    const total_off: i64 = extra_byte_off + elem_delta * @as(i64, elem_bytes);
+    } orelse return null;
 
-    // Ensure adding max unroll offset (e.g. +256 bytes) cannot overflow i32.
+    if (outer_negated) {
+        if (idx_match.kind != .iv_fwd or idx_match.delta != 0) return null;
+        idx_match.kind = .iv_rev;
+        idx_match.stride_dir = -1;
+        idx_match.rev_base = .none;
+        idx_match.rev_sub_ty = func.target.ptrIntType();
+    }
+
+    const total_off: i64 = extra_byte_off + idx_match.delta * @as(i64, elem_bytes);
+
+    // Ensure adding/subtracting max unroll offset (e.g. +/-256 bytes) cannot overflow i32.
     if (total_off > std.math.maxInt(i32) - 512 or total_off < std.math.minInt(i32) + 512) {
         return null;
     }
 
-    return .{ .base = base, .const_off = @intCast(total_off), .elem_bytes = elem_bytes };
+    if (hoisted_ptr_idx != null) {
+        hoisted_ptr_idx = recordHoistedPtrLoad(func, m_opt.?, base) orelse return null;
+    }
+
+    return .{
+        .addr = .{
+            .base = base,
+            .const_off = @intCast(total_off),
+            .elem_bytes = elem_bytes,
+            .stride_dir = idx_match.stride_dir,
+            .kind = idx_match.kind,
+            .iv_idx = idx_match.iv_idx,
+            .rev_base = idx_match.rev_base,
+            .rev_sub_ty = idx_match.rev_sub_ty,
+            .index_is_zext = idx_match.index_is_zext,
+            .hoisted_ptr_idx = hoisted_ptr_idx,
+        },
+        .used_zext_on_signed_iv = idx_match.used_zext_on_signed_iv,
+        .needs_not_i32_min = idx_match.needs_not_i32_min,
+        .rev_sub_guard = idx_match.rev_sub_guard,
+        .aux_widen = idx_match.aux_widen,
+    };
 }
 
-fn matchUnitStrideAddr(
+fn matchStridedAddr(
     func: *const Func,
     cfg: *const Cfg,
     header: BlockId,
@@ -552,21 +1661,240 @@ fn matchUnitStrideAddr(
     elem_bytes: u32,
     ptr_id: InstId,
     load_or_store_off: i32,
+    allow_const_iv_shift: bool,
 ) ?UnitStrideAddr {
-    return matchStridedAddr(func, cfg, header, body, iv, elem_bytes, ptr_id, load_or_store_off, false);
+    const res = matchStridedAddrEx(
+        func,
+        cfg,
+        header,
+        body,
+        iv,
+        .unsigned_lt,
+        func.target.ptrIntType(),
+        &.{},
+        &.{},
+        null,
+        elem_bytes,
+        ptr_id,
+        load_or_store_off,
+        allow_const_iv_shift,
+        false,
+    ) orelse return null;
+    return res.addr;
 }
 
-fn matchWidenedLoad(
+/// Matches a forward stride-2 store address with per-iteration byte stride `2 * elem_bytes`,
+/// supporting both:
+///   1. Pointer IVs stepping by `+2 * elem_bytes` (with optional constant `ptr_add(p, c)` + `off`,
+///      e.g. `*samples++ = even; *samples++ = odd;`), and
+///   2. Forward indexed accesses `base + (2 * iv) * elem_bytes + const_off` and
+///      `base + (2 * iv + 1) * elem_bytes + const_off` (with optional hoisted pointer-table base).
+///
+/// Returned `addr` carries `stride_mult = 2` and `elem_bytes = elem_bytes`; callers pair two
+/// such stores whose `const_off` differs by exact `+elem_bytes` into a single interleaved pair.
+fn matchStride2StoreAddr(
     func: *const Func,
     cfg: *const Cfg,
     header: BlockId,
     body: BlockId,
     iv: InstId,
+    iv_kind: IvKind,
+    iv_ty: ScalarType,
+    ptr_ivs: []const PtrIvInfo,
+    aux_int_ivs: []const AuxIntIvInfo,
+    m_opt: ?*MatchedLoop,
+    elem_bytes: u32,
+    ptr_id: InstId,
+    store_off: i32,
+) ?StridedAddrMatch {
+    const stride2: u32 = elem_bytes * 2;
+    const stride2_i32: i32 = @intCast(stride2);
+
+    // Unwrap an optional outer constant byte displacement `ptr_add(inner_ptr, const_c)`.
+    var cur_ptr = ptr_id;
+    var extra_byte_off: i64 = store_off;
+    {
+        const pi = func.instConst(cur_ptr);
+        if (pi.op == .ptr_add and pi.block == body) {
+            if (getConstInt(func, pi.data.bin.b)) |c_raw| {
+                const c_s: i64 = @bitCast(c_raw);
+                if (c_s >= -4096 and c_s <= 4096) {
+                    extra_byte_off += c_s;
+                    cur_ptr = pi.data.bin.a;
+                }
+            }
+        }
+    }
+
+    // 1. Direct pointer-IV access with stride `2 * elem_bytes` (`*s++ = even; *s++ = odd;`).
+    for (ptr_ivs, 0..) |piv, k| {
+        if (piv.stride_bytes != stride2_i32) continue;
+        if (cur_ptr == piv.param_id) {
+            if (extra_byte_off > std.math.maxInt(i32) - 1024 or extra_byte_off < std.math.minInt(i32) + 1024) {
+                return null;
+            }
+            return .{
+                .addr = .{
+                    .base = cur_ptr,
+                    .const_off = @intCast(extra_byte_off),
+                    .elem_bytes = elem_bytes,
+                    .stride_dir = 1,
+                    .stride_mult = 2,
+                    .kind = .ptr_iv,
+                    .iv_idx = @intCast(k),
+                },
+            };
+        }
+    }
+
+    // Countdown loops only allow pointer-IV addressing.
+    if (iv_kind == .countdown_ne_zero) return null;
+
+    // 2. Forward indexed stride-2 access `base + (2 * iv [+ 1]) * elem_bytes + const_off`.
+    const ptr_inst = func.instConst(cur_ptr);
+    if (ptr_inst.op != .ptr_add or ptr_inst.block != body) return null;
+    const base = ptr_inst.data.bin.a;
+    var off_id = ptr_inst.data.bin.b;
+
+    var hoisted_ptr_idx: ?u8 = null;
+    if (isOutsideLoop(func, base, header, body)) {
+        if (!cfg.dominates(func.instConst(base).block, header)) return null;
+    } else if (m_opt != null and isCandidateHoistedPtrLoad(func, cfg, header, body, base)) {
+        hoisted_ptr_idx = 0xff;
+    } else {
+        return null;
+    }
+
+    // Peel optional `add(scaled_off, const_bytes)` or `bit_or` is handled below on doubled index.
+    {
+        const oi0 = func.instConst(off_id);
+        if (oi0.op == .add and oi0.block == body) {
+            if (getConstInt(func, oi0.data.bin.b)) |c| {
+                const cs: i64 = @bitCast(c);
+                if (cs >= -4096 and cs <= 4096) {
+                    extra_byte_off += cs;
+                    off_id = oi0.data.bin.a;
+                }
+            }
+        }
+    }
+
+    const ptr_int_ty = func.target.ptrIntType();
+    const sh1 = elemShift(elem_bytes);
+    const sh2 = strideShift(stride2);
+
+    // Helper: matches `2 * idx` or `2 * idx + 1` in `ptr_int_ty` (wrap-free under `rem <= max_trips`).
+    const matchDoubled = struct {
+        fn match(f: *const Func, body_bb: BlockId, pty: ScalarType, id: InstId) ?struct { base_idx: InstId, odd_lane: bool } {
+            const di = f.instConst(id);
+            if (di.block != body_bb or di.ty != pty) return null;
+            // Odd lane: `(2 * idx) + 1` or `(2 * idx) | 1`.
+            if ((di.op == .add or di.op == .bit_or) and isConstVal(f, di.data.bin.b, 1)) {
+                const inner = match(f, body_bb, pty, di.data.bin.a) orelse return null;
+                if (inner.odd_lane) return null;
+                return .{ .base_idx = inner.base_idx, .odd_lane = true };
+            }
+            if ((di.op == .add or di.op == .bit_or) and isConstVal(f, di.data.bin.a, 1)) {
+                const inner = match(f, body_bb, pty, di.data.bin.b) orelse return null;
+                if (inner.odd_lane) return null;
+                return .{ .base_idx = inner.base_idx, .odd_lane = true };
+            }
+            // Even lane: `idx << 1`, `idx * 2`, or `idx + idx`.
+            if (di.op == .shl and isConstVal(f, di.data.bin.b, 1)) {
+                return .{ .base_idx = di.data.bin.a, .odd_lane = false };
+            }
+            if (di.op == .mul and isConstVal(f, di.data.bin.b, 2)) {
+                return .{ .base_idx = di.data.bin.a, .odd_lane = false };
+            }
+            if (di.op == .mul and isConstVal(f, di.data.bin.a, 2)) {
+                return .{ .base_idx = di.data.bin.b, .odd_lane = false };
+            }
+            if (di.op == .add and di.data.bin.a == di.data.bin.b) {
+                return .{ .base_idx = di.data.bin.a, .odd_lane = false };
+            }
+            return null;
+        }
+    }.match;
+
+    var idx_match: ?IndexMatch = null;
+    const oi = func.instConst(off_id);
+    if (oi.block == body) {
+        if (oi.op == .shl and isConstVal(func, oi.data.bin.b, sh2)) {
+            idx_match = matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.a, false, false);
+        } else if (oi.op == .mul and isConstVal(func, oi.data.bin.b, stride2)) {
+            idx_match = matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.a, false, false);
+        } else if (oi.op == .mul and isConstVal(func, oi.data.bin.a, stride2)) {
+            idx_match = matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, oi.data.bin.b, false, false);
+        } else {
+            // Try `(doubled_idx) << sh1` or `(doubled_idx) * elem_bytes` (or raw `doubled_idx` for `elem_bytes == 1`).
+            const unscaled: ?InstId = if (elem_bytes == 1)
+                off_id
+            else if (oi.op == .shl and isConstVal(func, oi.data.bin.b, sh1))
+                oi.data.bin.a
+            else if (oi.op == .mul and isConstVal(func, oi.data.bin.b, elem_bytes))
+                oi.data.bin.a
+            else if (oi.op == .mul and isConstVal(func, oi.data.bin.a, elem_bytes))
+                oi.data.bin.b
+            else
+                null;
+            if (unscaled) |u_id| {
+                if (matchDoubled(func, body, ptr_int_ty, u_id)) |dm| {
+                    if (matchIvIndex(func, cfg, header, body, iv, iv_kind, iv_ty, aux_int_ivs, dm.base_idx, false, false)) |im| {
+                        idx_match = im;
+                        if (dm.odd_lane) extra_byte_off += @as(i64, elem_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    const im = idx_match orelse return null;
+    if (im.stride_dir != 1 or im.delta != 0) return null;
+    if (extra_byte_off > std.math.maxInt(i32) - 1024 or extra_byte_off < std.math.minInt(i32) + 1024) {
+        return null;
+    }
+
+    if (hoisted_ptr_idx != null) {
+        hoisted_ptr_idx = recordHoistedPtrLoad(func, m_opt.?, base) orelse return null;
+    }
+
+    return .{
+        .addr = .{
+            .base = base,
+            .const_off = @intCast(extra_byte_off),
+            .elem_bytes = elem_bytes,
+            .stride_dir = 1,
+            .stride_mult = 2,
+            .kind = im.kind,
+            .iv_idx = im.iv_idx,
+            .rev_base = .none,
+            .rev_sub_ty = im.rev_sub_ty,
+            .index_is_zext = im.index_is_zext,
+            .hoisted_ptr_idx = hoisted_ptr_idx,
+        },
+        .used_zext_on_signed_iv = im.used_zext_on_signed_iv,
+        .needs_not_i32_min = im.needs_not_i32_min,
+        .rev_sub_guard = im.rev_sub_guard,
+        .aux_widen = im.aux_widen,
+    };
+}
+
+fn matchWidenedLoadEx(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    iv_kind: IvKind,
+    iv_ty: ScalarType,
+    ptr_ivs: []const PtrIvInfo,
+    aux_int_ivs: []const AuxIntIvInfo,
+    m_opt: ?*MatchedLoop,
     dst_elem_ty: ScalarType,
     expr_id: InstId,
     vec_cfg: VecConfig,
     allow_const_iv_shift: bool,
-) ?WidenedLoadMatch {
+) ?struct { wl: WidenedLoadMatch, am: StridedAddrMatch } {
     if (!vec_cfg.has_load_ext) return null;
     const inst = func.instConst(expr_id);
     if ((inst.op != .zext and inst.op != .sext) or inst.ty != dst_elem_ty or inst.block != body) return null;
@@ -581,24 +1909,63 @@ fn matchWidenedLoad(
     const src_ve = scalarToVecElem(ld.ty) orelse return null;
     if (src_ve.byteSize() >= dst_ve.byteSize()) return null;
 
-    const addr = matchStridedAddr(
+    const am = matchStridedAddrEx(
         func,
         cfg,
         header,
         body,
         iv,
+        iv_kind,
+        iv_ty,
+        ptr_ivs,
+        aux_int_ivs,
+        m_opt,
         src_ve.byteSize(),
         ld.data.load.ptr,
         ld.data.load.off,
         allow_const_iv_shift,
+        vec_cfg.has_vrev and !allow_const_iv_shift,
     ) orelse return null;
 
     return .{
-        .load_id = ld_id,
-        .src_elem = src_ve,
-        .signed = inst.op == .sext,
-        .addr = addr,
+        .wl = .{
+            .load_id = ld_id,
+            .src_elem = src_ve,
+            .signed = inst.op == .sext,
+            .addr = am.addr,
+        },
+        .am = am,
     };
+}
+
+fn matchWidenedLoad(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    dst_elem_ty: ScalarType,
+    expr_id: InstId,
+    vec_cfg: VecConfig,
+    allow_const_iv_shift: bool,
+) ?WidenedLoadMatch {
+    const res = matchWidenedLoadEx(
+        func,
+        cfg,
+        header,
+        body,
+        iv,
+        .unsigned_lt,
+        func.target.ptrIntType(),
+        &.{},
+        &.{},
+        null,
+        dst_elem_ty,
+        expr_id,
+        vec_cfg,
+        allow_const_iv_shift,
+    ) orelse return null;
+    return res.wl;
 }
 
 fn recordLoad(m: *MatchedLoop, load_id: InstId, addr: UnitStrideAddr) bool {
@@ -612,11 +1979,12 @@ fn recordLoad(m: *MatchedLoop, load_id: InstId, addr: UnitStrideAddr) bool {
     if (!load_seen) {
         if (m.num_visited_loads >= MAX_VISITED_LOADS) return false;
         m.visited_loads[m.num_visited_loads] = load_id;
+        m.visited_load_addrs[m.num_visited_loads] = addr;
         m.num_visited_loads += 1;
     }
     var found = false;
     for (m.load_bases[0..m.num_load_bases]) |lb| {
-        if (lb.base == addr.base and lb.const_off == addr.const_off and lb.elem_bytes == addr.elem_bytes) {
+        if (UnitStrideAddr.identical(lb, addr)) {
             found = true;
             break;
         }
@@ -627,6 +1995,19 @@ fn recordLoad(m: *MatchedLoop, load_id: InstId, addr: UnitStrideAddr) bool {
         m.num_load_bases += 1;
     }
     return true;
+}
+
+/// Looks up a previously validated in-loop load address, returning `null` if `load_id` was
+/// not recorded in `m.visited_loads` (for example, a loop-invariant preheader load).
+fn findVisitedLoadAddr(m: *const MatchedLoop, load_id: InstId) ?UnitStrideAddr {
+    for (m.visited_loads[0..m.num_visited_loads], 0..) |vid, idx| {
+        if (vid == load_id) return m.visited_load_addrs[idx];
+    }
+    return null;
+}
+
+fn lookupVisitedLoadAddr(m: *const MatchedLoop, load_id: InstId) UnitStrideAddr {
+    return findVisitedLoadAddr(m, load_id) orelse unreachable;
 }
 
 /// Finds the first contiguous strided load inside `expr_id` (used to anchor SLP lane ordering).
@@ -656,9 +2037,12 @@ fn findFirstLoadAddr(
             }
             return null;
         },
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => {
             return findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.bin.a, vec_cfg, depth + 1) orelse
                 findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.bin.b, vec_cfg, depth + 1);
+        },
+        .fsqrt, .ffloor, .fceil, .ftrunc, .fround_even => {
+            return findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.un.a, vec_cfg, depth + 1);
         },
         .fma => {
             return findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.fma.a, vec_cfg, depth + 1) orelse
@@ -715,19 +2099,23 @@ fn matchIsomorphicSlpExpr(
             if (@as(i64, wk.addr.const_off) != want_off) return false;
             return recordLoad(m, wk.load_id, w0.addr);
         },
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => {
             if (scalarBinToVecBin(inst0.op, m.elem_ty, vec_cfg) == null) return false;
             if (matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.a, instk.data.bin.a, lane_k, vec_cfg, depth + 1) and
                 matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.b, instk.data.bin.b, lane_k, vec_cfg, depth + 1))
             {
                 return true;
             }
-            const is_comm = inst0.op != .sub and inst0.op != .fsub;
+            const is_comm = inst0.op != .sub and inst0.op != .fsub and inst0.op != .fdiv;
             if (is_comm) {
                 return matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.a, instk.data.bin.b, lane_k, vec_cfg, depth + 1) and
                     matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.b, instk.data.bin.a, lane_k, vec_cfg, depth + 1);
             }
             return false;
+        },
+        .fsqrt, .ffloor, .fceil, .ftrunc, .fround_even => {
+            if (scalarUnToVecUn(inst0.op, m.elem_ty, vec_cfg) == null) return false;
+            return matchIsomorphicSlpExpr(func, cfg, m, inst0.data.un.a, instk.data.un.a, lane_k, vec_cfg, depth + 1);
         },
         .fma => {
             if (!vec_cfg.has_fma) return false;
@@ -1002,7 +2390,8 @@ fn matchSlpLoop(
     if (raw_count != k_count) return null;
     const vec_elem = scalarToVecElem(elem_ty) orelse return null;
     const eb = vec_elem.byteSize();
-    const lanes: u32 = vec_cfg.vec_bytes / eb;
+    const slp_vec_bytes: u32 = if (vec_cfg.vec_bytes == 64 and k_count >= 64 / eb) 64 else @min(vec_cfg.vec_bytes, 32);
+    const lanes: u32 = slp_vec_bytes / eb;
     if (lanes < 2 or k_count < lanes or (k_count % lanes) != 0) return null;
     if (k_count / lanes > 4) return null;
     // On targets without SSE4.1/AVX, `vinsert` is only available for `f64`.
@@ -1120,9 +2509,10 @@ fn matchInnerLoop(
     if (cond_inst.op != .icmp or cond_inst.block != header) return null;
 
     // Scan `body` for disallowed side-effects, loads, stores.
-    var store_id: InstId = .none;
-    var store_pos: ?usize = null;
-    var last_load_pos: ?usize = null;
+    var raw_store_ids: [MAX_STORES]InstId = undefined;
+    var num_raw_stores: usize = 0;
+    var first_store_pos: ?usize = null;
+    var last_data_load_pos: ?usize = null;
     var body_load_count: usize = 0;
     for (body_blk.insts.items, 0..) |iid, pos| {
         const inst = func.instConst(iid);
@@ -1130,14 +2520,20 @@ fn matchInnerLoop(
             .jmp => {},
             .load => {
                 if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return null;
-                last_load_pos = pos;
+                // Loop-invariant `.ptr` table loads (e.g. `out[1]` loaded after `store [out[0]+i]`)
+                // are hoisted before the vector loop behind strict store-vs-table disjointness checks,
+                // so only non-table data loads must precede `first_store_pos`.
+                if (!isCandidateHoistedPtrLoad(func, cfg, header, body, iid)) {
+                    last_data_load_pos = pos;
+                }
                 body_load_count += 1;
             },
             .store => {
                 if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return null;
-                if (store_id != .none) return null; // at most 1 store
-                store_id = iid;
-                store_pos = pos;
+                if (num_raw_stores >= MAX_STORES) return null;
+                if (first_store_pos == null) first_store_pos = pos;
+                raw_store_ids[num_raw_stores] = iid;
+                num_raw_stores += 1;
             },
             .call, .call_indirect, .call_ret2, .memcpy, .memmove, .memset, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .br_if, .br_table, .ret => return null,
             else => {
@@ -1148,26 +2544,50 @@ fn matchInnerLoop(
 
     // Try SLP lane-parallel multi-accumulator matching first when there is no store
     // and >= 2 accumulators (handles K-way unrolled FP & integer dot/sum loops).
-    if (store_id == .none and hdr_blk.params.items.len >= 3) {
+    if (num_raw_stores == 0 and hdr_blk.params.items.len >= 3) {
         if (matchSlpLoop(func, cfg, header, body, exit_bb, body_on_then, hdr_term_id, cond_id, body_load_count, vec_cfg)) |slp_m| {
             return slp_m;
         }
     }
 
-    if (hdr_blk.params.items.len > 1 + MAX_REDUCTIONS) return null;
+    if (hdr_blk.params.items.len > MAX_HDR_PARAMS) return null;
 
-    // Identify `(iv, limit)` from unsigned loop bound compare (`iv < limit`).
+    // Identify `(iv, limit, iv_kind)` from unsigned `<`, signed `<`, or countdown `!= 0`.
     var iv_id: InstId = .none;
     var limit_id: InstId = .none;
+    var iv_kind: IvKind = .unsigned_lt;
     if (body_on_then) {
         switch (cond_inst.data.icmp.cond) {
             .ult => {
                 iv_id = cond_inst.data.icmp.a;
                 limit_id = cond_inst.data.icmp.b;
+                iv_kind = .unsigned_lt;
             },
             .ugt => {
                 iv_id = cond_inst.data.icmp.b;
                 limit_id = cond_inst.data.icmp.a;
+                iv_kind = .unsigned_lt;
+            },
+            .slt => {
+                iv_id = cond_inst.data.icmp.a;
+                limit_id = cond_inst.data.icmp.b;
+                iv_kind = .signed_lt;
+            },
+            .sgt => {
+                iv_id = cond_inst.data.icmp.b;
+                limit_id = cond_inst.data.icmp.a;
+                iv_kind = .signed_lt;
+            },
+            .ne => {
+                if (isConstVal(func, cond_inst.data.icmp.b, 0)) {
+                    iv_id = cond_inst.data.icmp.a;
+                    limit_id = cond_inst.data.icmp.b;
+                    iv_kind = .countdown_ne_zero;
+                } else if (isConstVal(func, cond_inst.data.icmp.a, 0)) {
+                    iv_id = cond_inst.data.icmp.b;
+                    limit_id = cond_inst.data.icmp.a;
+                    iv_kind = .countdown_ne_zero;
+                } else return null;
             },
             else => return null,
         }
@@ -1176,17 +2596,41 @@ fn matchInnerLoop(
             .uge => {
                 iv_id = cond_inst.data.icmp.a;
                 limit_id = cond_inst.data.icmp.b;
+                iv_kind = .unsigned_lt;
             },
             .ule => {
                 iv_id = cond_inst.data.icmp.b;
                 limit_id = cond_inst.data.icmp.a;
+                iv_kind = .unsigned_lt;
+            },
+            .sge => {
+                iv_id = cond_inst.data.icmp.a;
+                limit_id = cond_inst.data.icmp.b;
+                iv_kind = .signed_lt;
+            },
+            .sle => {
+                iv_id = cond_inst.data.icmp.b;
+                limit_id = cond_inst.data.icmp.a;
+                iv_kind = .signed_lt;
+            },
+            .eq => {
+                if (isConstVal(func, cond_inst.data.icmp.b, 0)) {
+                    iv_id = cond_inst.data.icmp.a;
+                    limit_id = cond_inst.data.icmp.b;
+                    iv_kind = .countdown_ne_zero;
+                } else if (isConstVal(func, cond_inst.data.icmp.a, 0)) {
+                    iv_id = cond_inst.data.icmp.b;
+                    limit_id = cond_inst.data.icmp.a;
+                    iv_kind = .countdown_ne_zero;
+                } else return null;
             },
             else => return null,
         }
     }
 
     const ptr_int_ty = func.target.ptrIntType();
-    if (func.instConst(iv_id).ty != ptr_int_ty) return null;
+    const iv_ty = func.instConst(iv_id).ty;
+    if (iv_ty != ptr_int_ty and iv_ty != .i32) return null;
 
     var iv_param_idx: ?u32 = null;
     for (hdr_blk.params.items, 0..) |pid, pi| {
@@ -1208,28 +2652,57 @@ fn matchInnerLoop(
         if (!cfg.dominates(limit_inst.block, header)) return null;
     }
 
-    // Header must contain ONLY `cond`, optional `limit` iconst, and `hdr_term`.
+    // Verify `iv_next`:
+    //   - `unsigned_lt` / `signed_lt`: `add(iv, 1)` in `body`.
+    //   - `countdown_ne_zero`: `sub(iv, 1)` or `add(iv, -1)` in `body` OR `header` (C `while (len-- != 0)`).
+    const iv_next_id = back_args[iv_pidx];
+    const iv_next_inst = func.instConst(iv_next_id);
+    if (iv_next_inst.ty != iv_ty) return null;
+    var hdr_iv_step_id: InstId = .none;
+    var hdr_step_const_id: InstId = .none;
+    if (iv_kind == .countdown_ne_zero) {
+        if (iv_next_inst.block != body and iv_next_inst.block != header) return null;
+        const all_ones = eval.maskBits(@bitCast(@as(i64, -1)), iv_ty.bitSize(func.target));
+        const step_const_id: InstId = if (iv_next_inst.op == .sub and iv_next_inst.data.bin.a == iv_id and isConstVal(func, iv_next_inst.data.bin.b, 1))
+            iv_next_inst.data.bin.b
+        else if (iv_next_inst.op == .add and iv_next_inst.data.bin.a == iv_id and isConstVal(func, iv_next_inst.data.bin.b, all_ones))
+            iv_next_inst.data.bin.b
+        else if (iv_next_inst.op == .add and iv_next_inst.data.bin.b == iv_id and isConstVal(func, iv_next_inst.data.bin.a, all_ones))
+            iv_next_inst.data.bin.a
+        else
+            return null;
+        if (iv_next_inst.block == header) {
+            hdr_iv_step_id = iv_next_id;
+            if (func.instConst(step_const_id).block == header) hdr_step_const_id = step_const_id;
+        }
+    } else {
+        if (iv_next_inst.block != body or iv_next_inst.op != .add) return null;
+        const is_inc1 = (iv_next_inst.data.bin.a == iv_id and isConstVal(func, iv_next_inst.data.bin.b, 1)) or
+            (iv_next_inst.data.bin.b == iv_id and isConstVal(func, iv_next_inst.data.bin.a, 1));
+        if (!is_inc1) return null;
+    }
+
+    // Header must contain ONLY `cond`, optional `limit` iconst, optional countdown step (+ its const), and `hdr_term`.
     for (hdr_blk.insts.items) |hi| {
         if (hi == hdr_term_id or hi == cond_id) continue;
         if (limit_in_header_const != null and hi == limit_id) continue;
+        if (hdr_iv_step_id != .none and hi == hdr_iv_step_id) continue;
+        if (hdr_step_const_id != .none and hi == hdr_step_const_id) continue;
         return null;
     }
 
-    // Verify `iv_next = add iv, 1` in `body`.
-    const iv_next_id = back_args[iv_pidx];
-    const iv_next_inst = func.instConst(iv_next_id);
-    if (iv_next_inst.block != body or iv_next_inst.op != .add or iv_next_inst.ty != ptr_int_ty) return null;
-    const is_inc1 = (iv_next_inst.data.bin.a == iv_id and isConstVal(func, iv_next_inst.data.bin.b, 1)) or
-        (iv_next_inst.data.bin.b == iv_id and isConstVal(func, iv_next_inst.data.bin.a, 1));
-    if (!is_inc1) return null;
-
     // Verify NO instruction in `body` (or non-param instruction in `header`) is used outside `body`/`header`!
+    // For C `while (len-- != 0)` where `hdr_iv_step_id` lives in `header`, permit its use ONLY
+    // in `body`'s backedge terminator `jmp` (and nowhere else in `body` or outside the loop).
     {
         const ExtUseChecker = struct {
             func: *const Func,
             header: BlockId,
             body: BlockId,
+            body_term_id: InstId,
+            hdr_iv_step_id: InstId,
             cur_blk: BlockId = .none,
+            cur_inst: InstId = .none,
             bad: bool = false,
 
             fn check(self: *@This(), used: InstId) error{}!void {
@@ -1239,24 +2712,35 @@ fn matchInnerLoop(
                     self.bad = true;
                 }
                 if (uinst.block == self.header and uinst.op != .block_param and self.cur_blk != self.header) {
+                    if (used == self.hdr_iv_step_id and self.cur_blk == self.body and self.cur_inst == self.body_term_id) {
+                        return;
+                    }
                     self.bad = true;
                 }
             }
         };
-        var chk: ExtUseChecker = .{ .func = func, .header = header, .body = body };
+        var chk: ExtUseChecker = .{
+            .func = func,
+            .header = header,
+            .body = body,
+            .body_term_id = body_term_id,
+            .hdr_iv_step_id = hdr_iv_step_id,
+        };
         for (func.blocks.items, 0..) |*blk, bi| {
             chk.cur_blk = BlockId.fromIndex(@intCast(bi));
             for (blk.insts.items) |iid| {
+                chk.cur_inst = iid;
                 func.forEachOperand(func.instConst(iid), &chk, error{}, ExtUseChecker.check) catch unreachable;
                 if (chk.bad) return null;
             }
         }
     }
 
-    // If there's a store, every load must precede it (no post-store loads).
-    if (store_pos) |sp| {
-        if (last_load_pos) |lp_pos| {
-            if (lp_pos > sp) return null;
+    // If there are stores, every data load must strictly precede the first store (load-before-store
+    // evaluation order guarantees intra-iteration read-after-write safety across vector lanes).
+    if (first_store_pos) |fsp| {
+        if (last_data_load_pos) |lp_pos| {
+            if (lp_pos > fsp) return null;
         }
     }
 
@@ -1266,48 +2750,375 @@ fn matchInnerLoop(
         .exit_bb = exit_bb,
         .iv_param_idx = iv_pidx,
         .iv_id = iv_id,
+        .iv_kind = iv_kind,
+        .iv_ty = iv_ty,
+        .hdr_iv_step_id = hdr_iv_step_id,
         .limit_id = limit_id,
         .limit_in_header_const = limit_in_header_const,
         .elem_ty = .void,
         .vec_elem = .i64,
         .elem_bytes = 0,
         .elem_shift = 0,
-        .kind = if (store_id != .none) .store_map else .reduction,
+        .kind = if (num_raw_stores > 0) .store_map else .reduction,
     };
 
-    if (store_id != .none) {
-        // Pure elementwise map/store loop: must have NO extra header params besides `iv`.
-        if (hdr_blk.params.items.len != 1) return null;
-        const st_inst = func.instConst(store_id);
-        const val_id = st_inst.data.store.val;
-        const elem_ty = func.instConst(val_id).ty;
-        const vec_elem = scalarToVecElem(elem_ty) orelse return null;
-        const eb = vec_elem.byteSize();
-        if (vec_cfg.vec_bytes / eb < 2) return null;
-
-        const dst_addr = matchUnitStrideAddr(func, cfg, header, body, iv_id, eb, st_inst.data.store.ptr, st_inst.data.store.off) orelse return null;
-        matched.elem_ty = elem_ty;
-        matched.vec_elem = vec_elem;
-        matched.elem_bytes = eb;
-        matched.elem_shift = elemShift(eb);
-        matched.store_id = store_id;
-        matched.store_val = val_id;
-        matched.store_addr = dst_addr;
-
-        if (!validateVecExpr(func, cfg, &matched, val_id, vec_cfg, 0, false)) return null;
-        // Every `.load` in `body` must be consumed by `store_val` (never drop a dead faulting load).
-        if (matched.num_visited_loads != body_load_count) return null;
-        return matched;
+    // Collect any unit-stride pointer IVs (`p_next = ptr_add(p, +/-stride)` where `|stride|` in `{1,2,4,8}`).
+    for (hdr_blk.params.items, 0..) |pid, pi| {
+        if (pi == iv_pidx) continue;
+        if (func.instConst(pid).ty != .ptr) continue;
+        if (matched.num_ptr_ivs >= MAX_PTR_IVS) return null;
+        const p_next_id = back_args[pi];
+        const p_next = func.instConst(p_next_id);
+        if (p_next.block != body or p_next.op != .ptr_add or p_next.data.bin.a != pid) return null;
+        const stride_raw = getConstInt(func, p_next.data.bin.b) orelse return null;
+        const stride_s: i64 = if (ptr_int_ty == .i64)
+            @bitCast(stride_raw)
+        else
+            @as(i32, @bitCast(@as(u32, @truncate(stride_raw))));
+        const abs_s: u64 = @abs(stride_s);
+        const valid_stride = (abs_s == 1 or abs_s == 2 or abs_s == 4 or abs_s == 8) or
+            (stride_s == 16 and vec_cfg.has_vinterleave);
+        if (!valid_stride) return null;
+        if (stride_s < 0 and !vec_cfg.has_vrev) return null;
+        matched.ptr_ivs[matched.num_ptr_ivs] = .{
+            .param_idx = @intCast(pi),
+            .param_id = pid,
+            .next_id = p_next_id,
+            .stride_bytes = @intCast(stride_s),
+        };
+        matched.num_ptr_ivs += 1;
     }
 
-    // Pure reduction loop: must have 1..MAX_REDUCTIONS accumulators (and all other header params).
-    const num_reds = hdr_blk.params.items.len - 1;
+    if (num_raw_stores > 0) {
+        // Collect auxiliary `+1`/`-1` integer IVs (e.g. `j--` in `vector_fmul_window_c`).
+        for (hdr_blk.params.items, 0..) |pid, pi| {
+            if (pi == iv_pidx) continue;
+            const p_ty = func.instConst(pid).ty;
+            if (p_ty == .ptr) continue;
+            if (p_ty != .i32 and p_ty != ptr_int_ty) return null;
+            if (matched.num_aux_int_ivs >= MAX_AUX_INT_IVS) return null;
+            const a_next_id = back_args[pi];
+            const a_next = func.instConst(a_next_id);
+            if (a_next.block != body or a_next.ty != p_ty) return null;
+            const all_ones = eval.maskBits(@bitCast(@as(i64, -1)), p_ty.bitSize(func.target));
+            const step: i8 = if (a_next.op == .add and
+                ((a_next.data.bin.a == pid and isConstVal(func, a_next.data.bin.b, 1)) or
+                    (a_next.data.bin.b == pid and isConstVal(func, a_next.data.bin.a, 1))))
+                1
+            else if (vec_cfg.has_vrev and ((a_next.op == .sub and a_next.data.bin.a == pid and isConstVal(func, a_next.data.bin.b, 1)) or
+                (a_next.op == .add and ((a_next.data.bin.a == pid and isConstVal(func, a_next.data.bin.b, all_ones)) or
+                    (a_next.data.bin.b == pid and isConstVal(func, a_next.data.bin.a, all_ones))))))
+                -1
+            else
+                return null;
+            matched.aux_int_ivs[matched.num_aux_int_ivs] = .{
+                .param_idx = @intCast(pi),
+                .param_id = pid,
+                .next_id = a_next_id,
+                .ty = p_ty,
+                .step = step,
+            };
+            matched.num_aux_int_ivs += 1;
+        }
+
+        // Pure elementwise map/store loop: all header params besides `iv` must be unit-stride
+        // pointer IVs or auxiliary `+1`/`-1` integer IVs.
+        if (hdr_blk.params.items.len != 1 + matched.num_ptr_ivs + matched.num_aux_int_ivs) return null;
+
+        // Attempt 1: direct store-width vectorization (maximizes SIMD lane count for narrow
+        // `i8`/`i16` loops including C integer-promoted wrap-preserving trees).
+        // Attempt 2 (when `has_store_trunc && has_sat_arith`): `i32 -> i8` clamped add/sub
+        // narrowed to `v8i16` saturating arithmetic (`SQADD`/`SQSUB` + `SQXTUN`/`SQXTN`, 2x lanes).
+        // Attempt 3 (when `has_store_trunc`): general widened-compute + narrowing-store (`.vstore_trunc`).
+        const AttemptKind = enum { direct, sat_i16, widened };
+        const attempt_kinds = [_]AttemptKind{ .direct, .sat_i16, .widened };
+        for (attempt_kinds) |akind| {
+            if (akind == .sat_i16 and (!vec_cfg.has_store_trunc or !vec_cfg.has_sat_arith)) continue;
+            if (akind == .widened and !vec_cfg.has_store_trunc) continue;
+            const widened_mode = (akind == .widened);
+            const sat_i16_mode = (akind == .sat_i16);
+            var cand = matched;
+            cand.num_stores = 0;
+            cand.num_load_bases = 0;
+            cand.num_visited_loads = 0;
+            cand.num_hoisted_ptr_loads = 0;
+            cand.num_rev_sub_guards = 0;
+            cand.needs_nonneg_iv = false;
+            cand.needs_not_i32_min = false;
+            for (cand.aux_int_ivs[0..cand.num_aux_int_ivs]) |*aux| {
+                aux.used_sext = false;
+                aux.used_zext = false;
+            }
+
+            var elem_ty: ScalarType = .void;
+            var vec_elem: VecElem = .i64;
+            var eb: u32 = 0;
+            var saw_trunc_store = false;
+            var stores_ok = true;
+
+            const S2Cand = struct {
+                st_id: InstId,
+                val_id: InstId,
+                store_elem: VecElem,
+                addr: UnitStrideAddr,
+            };
+            var s2_cands: [MAX_STORES]S2Cand = undefined;
+            var num_s2: usize = 0;
+
+            for (raw_store_ids[0..num_raw_stores]) |st_id| {
+                const st_inst = func.instConst(st_id);
+                const raw_val_id = st_inst.data.store.val;
+                const st_ty = func.instConst(raw_val_id).ty;
+                const st_ve = scalarToVecElem(st_ty) orelse {
+                    stores_ok = false;
+                    break;
+                };
+                const st_eb = st_ve.byteSize();
+
+                var compute_val_id = raw_val_id;
+                var compute_ty = st_ty;
+                var sat_narrow: ?SatNarrowI16 = null;
+                if (sat_i16_mode) {
+                    const rv = func.instConst(raw_val_id);
+                    if (st_ve == .i8 and rv.op == .trunc and rv.block == body) {
+                        const inner_id = rv.data.un.a;
+                        if (matchI32SatNarrowClamp(func, body, inner_id, vec_cfg)) |sn| {
+                            compute_val_id = inner_id;
+                            compute_ty = .i16;
+                            sat_narrow = sn;
+                            saw_trunc_store = true;
+                        } else {
+                            stores_ok = false;
+                            break;
+                        }
+                    } else {
+                        stores_ok = false;
+                        break;
+                    }
+                } else if (widened_mode) {
+                    const rv = func.instConst(raw_val_id);
+                    if (rv.op == .trunc and rv.block == body) {
+                        const inner_id = rv.data.un.a;
+                        const inner_ty = func.instConst(inner_id).ty;
+                        if (scalarToVecElem(inner_ty)) |inner_ve| {
+                            if (isValidStoreTruncPair(inner_ve, st_ve)) {
+                                compute_val_id = inner_id;
+                                compute_ty = inner_ty;
+                                saw_trunc_store = true;
+                            }
+                        }
+                    }
+                }
+
+                if (elem_ty == .void) {
+                    elem_ty = compute_ty;
+                    vec_elem = scalarToVecElem(elem_ty) orelse {
+                        stores_ok = false;
+                        break;
+                    };
+                    eb = vec_elem.byteSize();
+                    if (vec_cfg.vec_bytes / eb < 2) {
+                        stores_ok = false;
+                        break;
+                    }
+                } else if (compute_ty != elem_ty) {
+                    stores_ok = false;
+                    break;
+                }
+
+                if (matchStridedAddrEx(
+                    func,
+                    cfg,
+                    header,
+                    body,
+                    iv_id,
+                    iv_kind,
+                    iv_ty,
+                    cand.ptr_ivs[0..cand.num_ptr_ivs],
+                    cand.aux_int_ivs[0..cand.num_aux_int_ivs],
+                    &cand,
+                    st_eb,
+                    st_inst.data.store.ptr,
+                    st_inst.data.store.off,
+                    false,
+                    vec_cfg.has_vrev,
+                )) |dst_match| {
+                    if (!applyAddrMatchGuards(&cand, dst_match)) {
+                        stores_ok = false;
+                        break;
+                    }
+                    // Reject duplicate stores targeting the exact same static address.
+                    for (cand.stores[0..cand.num_stores]) |prev| {
+                        if (UnitStrideAddr.identical(prev.addr, dst_match.addr)) {
+                            stores_ok = false;
+                            break;
+                        }
+                    }
+                    if (!stores_ok) break;
+                    cand.stores[cand.num_stores] = .{
+                        .store_id = st_id,
+                        .val_id = compute_val_id,
+                        .store_elem = st_ve,
+                        .addr = dst_match.addr,
+                        .sat_narrow = sat_narrow,
+                    };
+                    cand.num_stores += 1;
+                } else if (vec_cfg.has_vinterleave and sat_narrow == null) {
+                    const s2_match = matchStride2StoreAddr(
+                        func,
+                        cfg,
+                        header,
+                        body,
+                        iv_id,
+                        iv_kind,
+                        iv_ty,
+                        cand.ptr_ivs[0..cand.num_ptr_ivs],
+                        cand.aux_int_ivs[0..cand.num_aux_int_ivs],
+                        &cand,
+                        st_eb,
+                        st_inst.data.store.ptr,
+                        st_inst.data.store.off,
+                    ) orelse {
+                        stores_ok = false;
+                        break;
+                    };
+                    if (!applyAddrMatchGuards(&cand, s2_match)) {
+                        stores_ok = false;
+                        break;
+                    }
+                    s2_cands[num_s2] = .{
+                        .st_id = st_id,
+                        .val_id = compute_val_id,
+                        .store_elem = st_ve,
+                        .addr = s2_match.addr,
+                    };
+                    num_s2 += 1;
+                } else {
+                    stores_ok = false;
+                    break;
+                }
+            }
+            // Pair stride-2 store candidates into contiguous `(even, odd)` interleaved store pairs
+            // whose byte offsets differ by exact `+store_elem.byteSize()`.
+            if (stores_ok and num_s2 > 0) {
+                if ((num_s2 & 1) != 0) {
+                    stores_ok = false;
+                } else {
+                    var paired: [MAX_STORES]bool = @splat(false);
+                    for (0..num_s2) |i| {
+                        if (paired[i]) continue;
+                        const ca = s2_cands[i];
+                        const eb_i32: i32 = @intCast(ca.addr.elem_bytes);
+                        var found_partner: ?usize = null;
+                        var a_is_even = true;
+                        for (i + 1..num_s2) |j| {
+                            if (paired[j]) continue;
+                            const cb = s2_cands[j];
+                            if (ca.addr.base != cb.addr.base or
+                                ca.addr.kind != cb.addr.kind or
+                                ca.addr.iv_idx != cb.addr.iv_idx or
+                                ca.addr.elem_bytes != cb.addr.elem_bytes or
+                                ca.addr.hoisted_ptr_idx != cb.addr.hoisted_ptr_idx or
+                                ca.addr.index_is_zext != cb.addr.index_is_zext or
+                                ca.store_elem != cb.store_elem)
+                                continue;
+                            const diff = @as(i64, cb.addr.const_off) - @as(i64, ca.addr.const_off);
+                            if (diff == eb_i32 or diff == -eb_i32) {
+                                if (found_partner != null) {
+                                    stores_ok = false;
+                                    break;
+                                }
+                                found_partner = j;
+                                a_is_even = (diff == eb_i32);
+                            }
+                        }
+                        if (!stores_ok) break;
+                        const partner_idx = found_partner orelse {
+                            stores_ok = false;
+                            break;
+                        };
+                        paired[i] = true;
+                        paired[partner_idx] = true;
+                        const even_c = if (a_is_even) ca else s2_cands[partner_idx];
+                        const odd_c = if (a_is_even) s2_cands[partner_idx] else ca;
+                        for (cand.stores[0..cand.num_stores]) |prev| {
+                            if (UnitStrideAddr.identical(prev.addr, even_c.addr)) {
+                                stores_ok = false;
+                                break;
+                            }
+                        }
+                        if (!stores_ok or cand.num_stores >= MAX_STORES) {
+                            stores_ok = false;
+                            break;
+                        }
+                        cand.stores[cand.num_stores] = .{
+                            .store_id = even_c.st_id,
+                            .val_id = even_c.val_id,
+                            .odd_val_id = odd_c.val_id,
+                            .store_elem = even_c.store_elem,
+                            .addr = even_c.addr,
+                        };
+                        cand.num_stores += 1;
+                    }
+                }
+            }
+            if (!stores_ok) continue;
+            if ((widened_mode or sat_i16_mode) and !saw_trunc_store) continue;
+
+            cand.elem_ty = elem_ty;
+            cand.vec_elem = vec_elem;
+            cand.elem_bytes = eb;
+            cand.elem_shift = elemShift(eb);
+
+            var exprs_ok = true;
+            for (cand.stores[0..cand.num_stores]) |st| {
+                if (st.sat_narrow) |sn| {
+                    if (!validateSatI16Operand(func, cfg, &cand, sn.a, vec_cfg) or
+                        !validateSatI16Operand(func, cfg, &cand, sn.b, vec_cfg))
+                    {
+                        exprs_ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                const trunc_bits = storeImplicitTruncBits(&cand, st);
+                const val_ids = [2]InstId{ st.val_id, st.odd_val_id };
+                for (val_ids) |vid| {
+                    if (vid == .none) continue;
+                    if (trunc_bits != 0) {
+                        if (matchBitmaskClamp(func, vid, trunc_bits, vec_cfg)) |cm| {
+                            if (!validateVecExpr(func, cfg, &cand, cm.x, vec_cfg, 1, false)) {
+                                exprs_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if (!validateVecExpr(func, cfg, &cand, vid, vec_cfg, 0, false)) {
+                        exprs_ok = false;
+                        break;
+                    }
+                }
+                if (!exprs_ok) break;
+            }
+            if (!exprs_ok) continue;
+            // Every `.load` in `body` must be consumed either as a strided data load or as a
+            // hoisted pointer-table base load (never drop a dead potentially faulting load).
+            if (cand.num_visited_loads + cand.num_hoisted_ptr_loads != body_load_count) continue;
+            return cand;
+        }
+        return null;
+    }
+
+    // Pure reduction loop: must have 1..MAX_REDUCTIONS integer accumulators (plus optional pointer IVs).
+    const num_reds = hdr_blk.params.items.len - 1 - matched.num_ptr_ivs;
     if (num_reds == 0 or num_reds > MAX_REDUCTIONS) return null;
 
     var elem_ty: ScalarType = .void;
     for (hdr_blk.params.items, 0..) |pid, pi| {
         if (pi == iv_pidx) continue;
         const p_ty = func.instConst(pid).ty;
+        if (p_ty == .ptr) continue;
         // STRICT IEEE-754 SAFETY: never reassociate single-accumulator float reductions!
         if (!p_ty.isInt() or p_ty == .i1 or p_ty == .i128) return null;
         if (elem_ty == .void) {
@@ -1396,9 +3207,79 @@ fn matchInnerLoop(
     // Require at least one contiguous vector load in a reduction, and every `.load` in
     // `body` must be consumed by a reduction RHS (never drop a dead faulting load).
     if (matched.num_load_bases == 0) return null;
-    if (matched.num_visited_loads != body_load_count) return null;
+    if (matched.num_visited_loads + matched.num_hoisted_ptr_loads != body_load_count) return null;
 
     return matched;
+}
+
+/// Validates a C-integer-promoted expression of type `wide_ty` (`i32`/`i64`) that is
+/// immediately truncated to `m.elem_ty` (`i8`/`i16`), confirming every operation produces
+/// bit-exact identical low `m.elem_ty` bits when lowered directly at `m.elem_ty` vector width.
+fn validateNarrowedExpr(
+    func: *const Func,
+    cfg: *const Cfg,
+    m: *MatchedLoop,
+    wide_id: InstId,
+    vec_cfg: VecConfig,
+    depth: u32,
+    allow_const_iv_shift: bool,
+) bool {
+    if (depth >= MAX_EXPR_DEPTH) return false;
+    const inst = func.instConst(wide_id).*;
+    if (inst.ty != .i32 and inst.ty != .i64) return false;
+
+    if (isOutsideLoop(func, wide_id, m.header, m.body)) {
+        return cfg.dominates(inst.block, m.header);
+    }
+    if (inst.block == m.header) return false;
+
+    const wide_bits: u64 = inst.ty.bitSize(func.target);
+    const narrow_bits: u64 = m.vec_elem.bitWidth();
+
+    switch (inst.op) {
+        .iconst => return true,
+        .zext, .sext => {
+            const src = inst.data.un.a;
+            if (func.instConst(src).ty != m.elem_ty) return false;
+            return validateVecExpr(func, cfg, m, src, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {
+            if (scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg) == null) return false;
+            return validateNarrowedExpr(func, cfg, m, inst.data.bin.a, vec_cfg, depth + 1, allow_const_iv_shift) and
+                validateNarrowedExpr(func, cfg, m, inst.data.bin.b, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .shl => {
+            if (scalarShiftToVecShift(.shl, m.elem_ty, vec_cfg) == null) return false;
+            const c_raw = getConstInt(func, inst.data.bin.b) orelse return false;
+            const amt = c_raw & (wide_bits - 1);
+            if (amt >= narrow_bits) return false;
+            return validateNarrowedExpr(func, cfg, m, inst.data.bin.a, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .shr_u, .shr_s => {
+            if (matchUavgExpr(func, wide_id, m.elem_ty, vec_cfg)) |uavg| {
+                return validateVecExpr(func, cfg, m, uavg.a, vec_cfg, depth + 1, allow_const_iv_shift) and
+                    validateVecExpr(func, cfg, m, uavg.b, vec_cfg, depth + 1, allow_const_iv_shift);
+            }
+            const c_raw = getConstInt(func, inst.data.bin.b) orelse return false;
+            const amt = c_raw & (wide_bits - 1);
+            if (amt >= narrow_bits) return false;
+            const src_ext = func.instConst(inst.data.bin.a);
+            if (src_ext.block != m.body) return false;
+            // Soundness:
+            // - `shr_u(zext(x: i16), c)` and `shr_s(zext(x: i16), c)` both shift in 0s (because
+            //   `zext` guarantees all bits >= 16 including the wide sign bit are 0) -> `shr_u(x, c)`.
+            // - `shr_s(sext(x: i16), c)` shifts in `x`'s sign bit -> `shr_s(x, c)`.
+            if (src_ext.op == .zext) {
+                if (scalarShiftToVecShift(.shr_u, m.elem_ty, vec_cfg) == null) return false;
+            } else if (src_ext.op == .sext and inst.op == .shr_s) {
+                if (scalarShiftToVecShift(.shr_s, m.elem_ty, vec_cfg) == null) return false;
+            } else return false;
+            const orig = src_ext.data.un.a;
+            if (func.instConst(orig).ty != m.elem_ty) return false;
+            return validateVecExpr(func, cfg, m, orig, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        else => return false,
+    }
 }
 
 fn validateVecExpr(
@@ -1426,27 +3307,80 @@ fn validateVecExpr(
         .iconst, .fconst => return true,
         .load => {
             if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
-            const addr = matchStridedAddr(
+            const am = matchStridedAddrEx(
                 func,
                 cfg,
                 m.header,
                 m.body,
                 m.iv_id,
+                m.iv_kind,
+                m.iv_ty,
+                m.ptr_ivs[0..m.num_ptr_ivs],
+                m.aux_int_ivs[0..m.num_aux_int_ivs],
+                if (allow_const_iv_shift) null else m,
                 m.elem_bytes,
                 inst.data.load.ptr,
                 inst.data.load.off,
                 allow_const_iv_shift,
+                vec_cfg.has_vrev and !allow_const_iv_shift,
             ) orelse return false;
-            return recordLoad(m, expr_id, addr);
+            if (!applyAddrMatchGuards(m, am)) return false;
+            return recordLoad(m, expr_id, am.addr);
         },
         .zext, .sext => {
-            const wl = matchWidenedLoad(func, cfg, m.header, m.body, m.iv_id, m.elem_ty, expr_id, vec_cfg, allow_const_iv_shift) orelse return false;
-            return recordLoad(m, wl.load_id, wl.addr);
+            const wres = matchWidenedLoadEx(
+                func,
+                cfg,
+                m.header,
+                m.body,
+                m.iv_id,
+                m.iv_kind,
+                m.iv_ty,
+                m.ptr_ivs[0..m.num_ptr_ivs],
+                m.aux_int_ivs[0..m.num_aux_int_ivs],
+                if (allow_const_iv_shift) null else m,
+                m.elem_ty,
+                expr_id,
+                vec_cfg,
+                allow_const_iv_shift,
+            ) orelse return false;
+            if (!applyAddrMatchGuards(m, wres.am)) return false;
+            return recordLoad(m, wres.wl.load_id, wres.wl.addr);
         },
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+        .bit_not => {
+            if (!m.elem_ty.isInt() or m.elem_ty == .i1 or m.elem_ty == .i128) return false;
+            return validateVecExpr(func, cfg, m, inst.data.un.a, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .trunc => {
+            // Unwrap C integer-promotion trees `trunc(wide_expr: i32/i64 -> i8/i16)`.
+            if (m.elem_ty != .i8 and m.elem_ty != .i16) return false;
+            return validateNarrowedExpr(func, cfg, m, inst.data.un.a, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => {
             if (scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg) == null) return false;
             return validateVecExpr(func, cfg, m, inst.data.bin.a, vec_cfg, depth + 1, allow_const_iv_shift) and
                 validateVecExpr(func, cfg, m, inst.data.bin.b, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .fsqrt, .ffloor, .fceil, .ftrunc, .fround_even, .popcnt => {
+            if (scalarUnToVecUn(inst.op, m.elem_ty, vec_cfg) == null) return false;
+            return validateVecExpr(func, cfg, m, inst.data.un.a, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .shl, .shr_u, .shr_s => {
+            if (scalarShiftToVecShift(inst.op, m.elem_ty, vec_cfg) == null) return false;
+            const b_id = inst.data.bin.b;
+            const b_ok = if (getConstInt(func, b_id)) |c_raw| blk_c: {
+                // Match `eval.zig` / x86_64 scalar shift masking (`63` for `i64`, `31` for narrower
+                // integer types): reject constant shifts whose masked count `>= bitWidth` (matching
+                // `validateNarrowedExpr`) since `vshift_imm` requires `amt < bitWidth`.
+                const sh_mask: u64 = if (m.vec_elem == .i64) 63 else 31;
+                const amt = c_raw & sh_mask;
+                break :blk_c amt < m.vec_elem.bitWidth();
+            } else if (isOutsideLoop(func, b_id, m.header, m.body))
+                cfg.dominates(func.instConst(b_id).block, m.header)
+            else
+                false;
+            if (!b_ok) return false;
+            return validateVecExpr(func, cfg, m, inst.data.bin.a, vec_cfg, depth + 1, allow_const_iv_shift);
         },
         .fma => {
             if (!vec_cfg.has_fma or !m.elem_ty.isFloat()) return false;
@@ -1455,9 +3389,15 @@ fn validateVecExpr(
                 validateVecExpr(func, cfg, m, inst.data.fma.c, vec_cfg, depth + 1, allow_const_iv_shift);
         },
         .select => {
+            if (matchIntAbs(func, expr_id, vec_cfg)) |x_id| {
+                return validateVecExpr(func, cfg, m, x_id, vec_cfg, depth + 1, allow_const_iv_shift);
+            }
             if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
                 return validateVecExpr(func, cfg, m, mm.a, vec_cfg, depth + 1, allow_const_iv_shift) and
                     validateVecExpr(func, cfg, m, mm.b, vec_cfg, depth + 1, allow_const_iv_shift);
+            }
+            if (matchBitmaskClamp(func, expr_id, 0, vec_cfg)) |cm| {
+                return validateVecExpr(func, cfg, m, cm.x, vec_cfg, depth + 1, allow_const_iv_shift);
             }
             if (matchVecSelect(func, expr_id, m.elem_ty, vec_cfg)) |vs| {
                 return validateVecExpr(func, cfg, m, vs.ca, vec_cfg, depth + 1, allow_const_iv_shift) and
@@ -1553,11 +3493,134 @@ fn emitSplatInPre(
     return sp;
 }
 
+/// Materializes a uniform vector shift count `v128` register once in `pre_bb` with the
+/// scalar shift count masked to match ZestSSA scalar shift semantics (`63` for `.i64`,
+/// `31` for `.i16`/`.i32`) in its low 64 bits.
+///
+/// Why `31` (`0x1F`) is mandatory for `.i16` as well as `.i32`: `eval.zig` and x86_64
+/// scalar `shl`/`shr`/`sar r16, cl` mask shift counts by `0x1F` (NOT `0x0F`), so counts
+/// in `16..31` (including negative `i16` counts like `-16` = `0xFFF0`) shift all 16 bits
+/// out (yielding `0` for `shl`/`shr_u` or sign-fill for `shr_s`). Passing the `0..31`
+/// masked count to x86 `[v]psllw`/`[v]psrlw`/`[v]psraw` matches this bit-for-bit because
+/// x86 vector shifts naturally saturate counts `16..31` to `0` or sign-fill, while masking
+/// by `31` prevents counts `>= 32` from saturating instead of wrapping mod-32.
+fn emitShiftCntInPre(
+    gpa: Allocator,
+    func: *Func,
+    pre_bb: BlockId,
+    shift_cnt_cache: *SplatCache,
+    cnt_id: InstId,
+    vec_elem: VecElem,
+) Allocator.Error!InstId {
+    if (shift_cnt_cache.get(cnt_id)) |existing| return existing;
+    const cnt_ty = func.instConst(cnt_id).ty;
+    const mask_val: u64 = if (vec_elem == .i64) 63 else 31;
+    const c_mask = try func.addIconst(gpa, pre_bb, cnt_ty, mask_val);
+    const masked = try func.appendInst(gpa, pre_bb, .bit_and, cnt_ty, .{
+        .bin = .{ .a = cnt_id, .b = c_mask },
+    });
+    const cnt_i64: InstId = if (cnt_ty == .i64)
+        masked
+    else
+        try func.appendInst(gpa, pre_bb, .zext, .i64, .{ .un = .{ .a = masked } });
+    const vcnt = try func.appendInst(gpa, pre_bb, .vsplat, .v128, .{
+        .vsplat = .{ .elem = .i64, .a = cnt_i64 },
+    });
+    try shift_cnt_cache.put(gpa, cnt_id, vcnt);
+    return vcnt;
+}
+
+const ConstSplatCache = std.AutoHashMapUnmanaged(u32, InstId);
+
+/// Hoists `vzero` (key `0`) and `vsplat(max_val)` (key `max_val`) into `pre_bb` once so
+/// multiple bitmask clamps in the same loop share constant vector registers.
+fn hoistClampBoundSplats(
+    gpa: Allocator,
+    func: *Func,
+    pre_bb: BlockId,
+    const_splats: *ConstSplatCache,
+    max_val: u32,
+    vec_ty: ScalarType,
+) Allocator.Error!void {
+    if (!const_splats.contains(0)) {
+        const vz = try func.appendInst(gpa, pre_bb, .vzero, vec_ty, .{ .none = {} });
+        try const_splats.put(gpa, 0, vz);
+    }
+    if (!const_splats.contains(max_val)) {
+        const c = try func.addIconst(gpa, pre_bb, .i32, max_val);
+        const sp = try func.appendInst(gpa, pre_bb, .vsplat, vec_ty, .{
+            .vsplat = .{ .elem = .i32, .a = c },
+        });
+        try const_splats.put(gpa, max_val, sp);
+    }
+}
+
+/// Hoists truncated scalar splats for a C-integer-promoted `wide_id` tree into `pre_bb`.
+fn collectNarrowedSplats(
+    gpa: Allocator,
+    func: *Func,
+    pre_bb: BlockId,
+    cache: *SplatCache,
+    shift_cnt_cache: *SplatCache,
+    const_splats: *ConstSplatCache,
+    m: *const MatchedLoop,
+    wide_id: InstId,
+    vec_ty: ScalarType,
+    vec_cfg: VecConfig,
+) Allocator.Error!void {
+    const inst = func.instConst(wide_id).*;
+    if (isOutsideLoop(func, wide_id, m.header, m.body)) {
+        if (!cache.contains(wide_id)) {
+            const tr = try func.appendInst(gpa, pre_bb, .trunc, m.elem_ty, .{ .un = .{ .a = wide_id } });
+            const sp = try func.appendInst(gpa, pre_bb, .vsplat, vec_ty, .{
+                .vsplat = .{ .elem = m.vec_elem, .a = tr },
+            });
+            try cache.put(gpa, wide_id, sp);
+        }
+        return;
+    }
+    if (inst.op == .iconst) {
+        if (!cache.contains(wide_id)) {
+            const mask = eval.maskBits(inst.data.imm64, m.elem_ty.bitSize(func.target));
+            const c = try func.addIconst(gpa, pre_bb, m.elem_ty, mask);
+            const sp = try func.appendInst(gpa, pre_bb, .vsplat, vec_ty, .{
+                .vsplat = .{ .elem = m.vec_elem, .a = c },
+            });
+            try cache.put(gpa, wide_id, sp);
+        }
+        return;
+    }
+    switch (inst.op) {
+        .zext, .sext => {
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.un.a, vec_ty, vec_cfg);
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {
+            try collectNarrowedSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.bin.a, vec_ty, vec_cfg);
+            try collectNarrowedSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.bin.b, vec_ty, vec_cfg);
+        },
+        .shl => {
+            try collectNarrowedSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.bin.a, vec_ty, vec_cfg);
+        },
+        .shr_u, .shr_s => {
+            if (matchUavgExpr(func, wide_id, m.elem_ty, vec_cfg)) |uavg| {
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, uavg.a, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, uavg.b, vec_ty, vec_cfg);
+                return;
+            }
+            const src_ext = func.instConst(inst.data.bin.a);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, src_ext.data.un.a, vec_ty, vec_cfg);
+        },
+        else => unreachable,
+    }
+}
+
 fn collectSplats(
     gpa: Allocator,
     func: *Func,
     pre_bb: BlockId,
     cache: *SplatCache,
+    shift_cnt_cache: *SplatCache,
+    const_splats: *ConstSplatCache,
     m: *const MatchedLoop,
     expr_id: InstId,
     vec_ty: ScalarType,
@@ -1570,26 +3633,55 @@ fn collectSplats(
     }
     switch (inst.op) {
         .load, .zext, .sext => {},
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+        .bit_not => {
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.un.a, vec_ty, vec_cfg);
+            if (!cache.contains(expr_id)) {
+                const all_ones = eval.maskBits(@bitCast(@as(i64, -1)), m.elem_ty.bitSize(func.target));
+                const c = try func.addIconst(gpa, pre_bb, m.elem_ty, all_ones);
+                const sp = try func.appendInst(gpa, pre_bb, .vsplat, vec_ty, .{
+                    .vsplat = .{ .elem = m.vec_elem, .a = c },
+                });
+                try cache.put(gpa, expr_id, sp);
+            }
+        },
+        .trunc => {
+            try collectNarrowedSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.un.a, vec_ty, vec_cfg);
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => {
             assert(scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg) != null);
-            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.bin.a, vec_ty, vec_cfg);
-            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.bin.b, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.bin.a, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.bin.b, vec_ty, vec_cfg);
+        },
+        .fsqrt, .ffloor, .fceil, .ftrunc, .fround_even, .popcnt => {
+            assert(scalarUnToVecUn(inst.op, m.elem_ty, vec_cfg) != null);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.un.a, vec_ty, vec_cfg);
+        },
+        .shl, .shr_u, .shr_s => {
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.bin.a, vec_ty, vec_cfg);
+            if (getConstInt(func, inst.data.bin.b) == null) {
+                _ = try emitShiftCntInPre(gpa, func, pre_bb, shift_cnt_cache, inst.data.bin.b, m.vec_elem);
+            }
         },
         .fma => {
-            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.fma.a, vec_ty, vec_cfg);
-            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.fma.b, vec_ty, vec_cfg);
-            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.fma.c, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.fma.a, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.fma.b, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, inst.data.fma.c, vec_ty, vec_cfg);
         },
         .select => {
-            if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
-                try collectSplats(gpa, func, pre_bb, cache, m, mm.a, vec_ty, vec_cfg);
-                try collectSplats(gpa, func, pre_bb, cache, m, mm.b, vec_ty, vec_cfg);
+            if (matchIntAbs(func, expr_id, vec_cfg)) |x_id| {
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, x_id, vec_ty, vec_cfg);
+            } else if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, mm.a, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, mm.b, vec_ty, vec_cfg);
+            } else if (matchBitmaskClamp(func, expr_id, 0, vec_cfg)) |cm| {
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, cm.x, vec_ty, vec_cfg);
+                try hoistClampBoundSplats(gpa, func, pre_bb, const_splats, cm.max_val, vec_ty);
             } else {
                 const vs = matchVecSelect(func, expr_id, m.elem_ty, vec_cfg).?;
-                try collectSplats(gpa, func, pre_bb, cache, m, vs.ca, vec_ty, vec_cfg);
-                try collectSplats(gpa, func, pre_bb, cache, m, vs.cb, vec_ty, vec_cfg);
-                try collectSplats(gpa, func, pre_bb, cache, m, vs.t, vec_ty, vec_cfg);
-                try collectSplats(gpa, func, pre_bb, cache, m, vs.f, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, vs.ca, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, vs.cb, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, vs.t, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, shift_cnt_cache, const_splats, m, vs.f, vec_ty, vec_cfg);
             }
         },
         else => unreachable,
@@ -1599,47 +3691,244 @@ fn collectSplats(
 const BasePtrKey = struct {
     base: InstId,
     shift: u3,
+    stride_dir: i8 = 1,
+    kind: AddrKind = .iv_fwd,
+    iv_idx: u8 = 0,
+    rev_base: InstId = .none,
+    index_is_zext: bool = false,
 };
 const BasePtrCache = std.AutoHashMapUnmanaged(BasePtrKey, InstId);
 
-/// Caches `v_iv << shift` per shift amount (`0..3`) and `ptr_add(base, iv_byte_off)` per `(base, shift)`
-/// inside a single vectorized loop body so mixed-width loads (`vload_ext` + normal `load`/`store`)
-/// share address calculations cleanly.
+/// Resolves the effective base pointer for `addr` (substituting hoisted pointer-table loads
+/// when `hoisted_ptr_idx != null`).
+fn resolveEffectiveBase(addr: UnitStrideAddr, hoisted_ptrs: []const InstId) InstId {
+    if (addr.hoisted_ptr_idx) |hi| return hoisted_ptrs[hi];
+    return addr.base;
+}
+
+/// Emits the exact `t = 0` element pointer for `addr` in `bb` (before adding `addr.const_off`),
+/// shared by `LoopAddrCache` and `emitAddrRangeLoInt` so address computation and runtime alias
+/// guards share a single source of truth.
+fn emitAddrStartPtr(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    m: *const MatchedLoop,
+    addr: UnitStrideAddr,
+    iv_in_wide: InstId,
+    in_hdr_args: []const InstId,
+    hoisted_ptrs: []const InstId,
+    ptr_int_ty: ScalarType,
+) Allocator.Error!InstId {
+    if (addr.kind == .ptr_iv) {
+        return in_hdr_args[m.ptr_ivs[addr.iv_idx].param_idx];
+    }
+    const eff_base = resolveEffectiveBase(addr, hoisted_ptrs);
+    if (addr.kind == .iv_fwd and iv_in_wide == .none) {
+        return eff_base;
+    }
+    const sh = strideShift(addr.strideBytes());
+    const start_idx_wide: InstId = switch (addr.kind) {
+        .iv_fwd => iv_in_wide,
+        .iv_rev => blk: {
+            if (addr.rev_base == .none) {
+                const c0 = try func.addIconst(gpa, bb, ptr_int_ty, 0);
+                break :blk try func.appendInst(gpa, bb, .sub, ptr_int_ty, .{ .bin = .{ .a = c0, .b = iv_in_wide } });
+            }
+            if (addr.rev_sub_ty == ptr_int_ty) {
+                break :blk try func.appendInst(gpa, bb, .sub, ptr_int_ty, .{ .bin = .{ .a = addr.rev_base, .b = iv_in_wide } });
+            }
+            // Narrow `i32` reverse subtraction `sub(rev_base, iv)` widened to `i64`.
+            if (addr.index_is_zext) {
+                const diff32 = try func.appendInst(gpa, bb, .sub, .i32, .{
+                    .bin = .{ .a = addr.rev_base, .b = in_hdr_args[m.iv_param_idx] },
+                });
+                break :blk try func.appendInst(gpa, bb, .zext, ptr_int_ty, .{ .un = .{ .a = diff32 } });
+            }
+            const rev_wide = try func.appendInst(gpa, bb, .sext, ptr_int_ty, .{ .un = .{ .a = addr.rev_base } });
+            break :blk try func.appendInst(gpa, bb, .sub, ptr_int_ty, .{ .bin = .{ .a = rev_wide, .b = iv_in_wide } });
+        },
+        .aux_int_iv => blk: {
+            const aux = m.aux_int_ivs[addr.iv_idx];
+            const aux_in = in_hdr_args[aux.param_idx];
+            if (aux.ty == ptr_int_ty) break :blk aux_in;
+            const ext_op: Opcode = if (addr.index_is_zext) .zext else .sext;
+            break :blk try func.appendInst(gpa, bb, ext_op, ptr_int_ty, .{ .un = .{ .a = aux_in } });
+        },
+        .ptr_iv => unreachable,
+    };
+    const byte_off: InstId = if (sh == 0) start_idx_wide else blk: {
+        const c_sh = try func.addIconst(gpa, bb, ptr_int_ty, sh);
+        break :blk try func.appendInst(gpa, bb, .shl, ptr_int_ty, .{ .bin = .{ .a = start_idx_wide, .b = c_sh } });
+    };
+    return try func.appendInst(gpa, bb, .ptr_add, .ptr, .{ .bin = .{ .a = eff_base, .b = byte_off } });
+}
+
+/// Caches `v_iv << shift` (and `-(v_iv << shift)` for reverse-stride accesses) per shift amount
+/// (`0..3`) and `ptr_add(base_start, +/-iv_byte_off)` inside a single vectorized loop body so
+/// mixed-width loads (`vload_ext`), narrowing stores (`vstore_trunc`), reverse-stride accesses,
+/// pointer IVs, and auxiliary integer IVs share address calculations cleanly.
 const LoopAddrCache = struct {
     v_iv: InstId,
     ptr_int_ty: ScalarType,
-    shift_consts: [4]InstId = .{ .none, .none, .none, .none },
-    iv_offs: [4]InstId = .{ .none, .none, .none, .none },
+    iv_in_wide: InstId = .none,
+    in_hdr_args: []const InstId = &.{},
+    hoisted_ptrs: []const InstId = &.{},
+    shift_consts: [5]InstId = .{ .none, .none, .none, .none, .none },
+    iv_offs: [5]InstId = .{ .none, .none, .none, .none, .none },
+    neg_iv_offs: [5]InstId = .{ .none, .none, .none, .none, .none },
+    zero_const: InstId = .none,
+    base_starts: BasePtrCache = .empty,
     base_ptrs: BasePtrCache = .empty,
 
     fn deinit(self: *LoopAddrCache, gpa: Allocator) void {
+        self.base_starts.deinit(gpa);
         self.base_ptrs.deinit(gpa);
     }
 
-    fn getIvOff(self: *LoopAddrCache, gpa: Allocator, func: *Func, pre_bb: BlockId, loop_bb: BlockId, shift: u3) Allocator.Error!InstId {
-        if (shift == 0) return self.v_iv;
-        if (self.iv_offs[shift] != .none) return self.iv_offs[shift];
+    fn getShiftConst(self: *LoopAddrCache, gpa: Allocator, func: *Func, pre_bb: BlockId, shift: u3) Allocator.Error!InstId {
         if (self.shift_consts[shift] == .none) {
             self.shift_consts[shift] = try func.addIconst(gpa, pre_bb, self.ptr_int_ty, shift);
         }
-        const off = try func.appendInst(gpa, loop_bb, .shl, self.ptr_int_ty, .{
-            .bin = .{ .a = self.v_iv, .b = self.shift_consts[shift] },
-        });
-        self.iv_offs[shift] = off;
-        return off;
+        return self.shift_consts[shift];
     }
 
-    fn getBasePtr(self: *LoopAddrCache, gpa: Allocator, func: *Func, pre_bb: BlockId, loop_bb: BlockId, base: InstId, shift: u3) Allocator.Error!InstId {
-        const key: BasePtrKey = .{ .base = base, .shift = shift };
+    fn getIvOff(self: *LoopAddrCache, gpa: Allocator, func: *Func, pre_bb: BlockId, loop_bb: BlockId, shift: u3, stride_dir: i8) Allocator.Error!InstId {
+        const fwd_off: InstId = if (shift == 0) self.v_iv else blk: {
+            if (self.iv_offs[shift] == .none) {
+                const c_sh = try self.getShiftConst(gpa, func, pre_bb, shift);
+                self.iv_offs[shift] = try func.appendInst(gpa, loop_bb, .shl, self.ptr_int_ty, .{
+                    .bin = .{ .a = self.v_iv, .b = c_sh },
+                });
+            }
+            break :blk self.iv_offs[shift];
+        };
+        if (stride_dir >= 0) return fwd_off;
+        if (self.neg_iv_offs[shift] == .none) {
+            if (self.zero_const == .none) {
+                self.zero_const = try func.addIconst(gpa, pre_bb, self.ptr_int_ty, 0);
+            }
+            self.neg_iv_offs[shift] = try func.appendInst(gpa, loop_bb, .sub, self.ptr_int_ty, .{
+                .bin = .{ .a = self.zero_const, .b = fwd_off },
+            });
+        }
+        return self.neg_iv_offs[shift];
+    }
+
+    fn getAddrPtr(
+        self: *LoopAddrCache,
+        gpa: Allocator,
+        func: *Func,
+        pre_bb: BlockId,
+        loop_bb: BlockId,
+        m: *const MatchedLoop,
+        addr: UnitStrideAddr,
+    ) Allocator.Error!InstId {
+        const shift = strideShift(addr.strideBytes());
+        const eff_base = if (addr.kind == .ptr_iv)
+            self.in_hdr_args[m.ptr_ivs[addr.iv_idx].param_idx]
+        else
+            resolveEffectiveBase(addr, self.hoisted_ptrs);
+        const key: BasePtrKey = .{
+            .base = eff_base,
+            .shift = shift,
+            .stride_dir = addr.stride_dir,
+            .kind = addr.kind,
+            .iv_idx = addr.iv_idx,
+            .rev_base = addr.rev_base,
+            .index_is_zext = addr.index_is_zext,
+        };
         if (self.base_ptrs.get(key)) |p| return p;
-        const iv_off = try self.getIvOff(gpa, func, pre_bb, loop_bb, shift);
+        const start_p = self.base_starts.get(key) orelse blk: {
+            const sp = try emitAddrStartPtr(gpa, func, pre_bb, m, addr, self.iv_in_wide, self.in_hdr_args, self.hoisted_ptrs, self.ptr_int_ty);
+            try self.base_starts.put(gpa, key, sp);
+            break :blk sp;
+        };
+        const iv_off = try self.getIvOff(gpa, func, pre_bb, loop_bb, shift, addr.stride_dir);
         const p = try func.appendInst(gpa, loop_bb, .ptr_add, .ptr, .{
-            .bin = .{ .a = base, .b = iv_off },
+            .bin = .{ .a = start_p, .b = iv_off },
         });
         try self.base_ptrs.put(gpa, key, p);
         return p;
     }
 };
+
+/// Computes the constant memory byte displacement for chunk `unroll_idx` of `lanes` elements:
+/// - Forward (`stride_dir == 1`): `const_off + unroll_idx * lanes * elem_bytes`
+/// - Reverse (`stride_dir == -1`): `const_off - ((unroll_idx + 1) * lanes - 1) * elem_bytes`
+///   (pointing to the lowest-addressed element `[lane_(L-1) .. lane_0]` of this chunk).
+fn chunkByteOff(addr: UnitStrideAddr, unroll_idx: u32, lanes: u32) i32 {
+    if (addr.stride_dir >= 0) {
+        const disp: i32 = @intCast(unroll_idx * lanes * addr.strideBytes());
+        return addr.const_off + disp;
+    }
+    const rev_disp: i32 = @intCast(((unroll_idx + 1) * lanes - 1) * addr.elem_bytes);
+    return addr.const_off - rev_disp;
+}
+
+/// Lowers a validated C-integer-promoted `wide_id` tree directly at `m.elem_ty` vector width,
+/// caching emitted nodes in `expr_cache` so shared DAG operands emit once per unroll lane.
+fn emitNarrowedVecExpr(
+    gpa: Allocator,
+    func: *Func,
+    pre_bb: BlockId,
+    loop_bb: BlockId,
+    m: *const MatchedLoop,
+    wide_id: InstId,
+    vec_ty: ScalarType,
+    lanes: u32,
+    vec_cfg: VecConfig,
+    splat_cache: *const SplatCache,
+    shift_cnt_cache: *const SplatCache,
+    const_splats: *const ConstSplatCache,
+    addr_cache: *LoopAddrCache,
+    expr_cache: *SplatCache,
+    unroll_idx: u32,
+) Allocator.Error!InstId {
+    if (expr_cache.get(wide_id)) |cached| return cached;
+    const inst = func.instConst(wide_id).*;
+    if (isOutsideLoop(func, wide_id, m.header, m.body) or inst.op == .iconst) {
+        return splat_cache.get(wide_id).?;
+    }
+    const wide_bits: u64 = inst.ty.bitSize(func.target);
+    const res: InstId = switch (inst.op) {
+        .zext, .sext => try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.un.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx),
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => blk: {
+            const vop = scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg).?;
+            const va = try emitNarrowedVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vb = try emitNarrowedVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.b, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            break :blk try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                .vbin = .{ .op = vop, .elem = m.vec_elem, .a = va, .b = vb },
+            });
+        },
+        .shl => blk: {
+            const va = try emitNarrowedVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const amt: u8 = @intCast(getConstInt(func, inst.data.bin.b).? & (wide_bits - 1));
+            break :blk if (amt == 0) va else try func.appendInst(gpa, loop_bb, .vshift_imm, vec_ty, .{
+                .vshift_imm = .{ .op = .shl, .elem = m.vec_elem, .amt = amt, .a = va },
+            });
+        },
+        .shr_u, .shr_s => blk: {
+            if (matchUavgExpr(func, wide_id, m.elem_ty, vec_cfg)) |uavg| {
+                const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, uavg.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+                const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, uavg.b, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+                break :blk try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                    .vbin = .{ .op = .uavg, .elem = m.vec_elem, .a = va, .b = vb },
+                });
+            }
+            const src_ext = func.instConst(inst.data.bin.a);
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, src_ext.data.un.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const amt: u8 = @intCast(getConstInt(func, inst.data.bin.b).? & (wide_bits - 1));
+            const vop: ir.VecShiftOp = if (src_ext.op == .zext) .shr_u else .shr_s;
+            break :blk if (amt == 0) va else try func.appendInst(gpa, loop_bb, .vshift_imm, vec_ty, .{
+                .vshift_imm = .{ .op = vop, .elem = m.vec_elem, .amt = amt, .a = va },
+            });
+        },
+        else => unreachable,
+    };
+    try expr_cache.put(gpa, wide_id, res);
+    return res;
+}
 
 fn emitVecExpr(
     gpa: Allocator,
@@ -1652,46 +3941,45 @@ fn emitVecExpr(
     lanes: u32,
     vec_cfg: VecConfig,
     splat_cache: *const SplatCache,
+    shift_cnt_cache: *const SplatCache,
+    const_splats: *const ConstSplatCache,
     addr_cache: *LoopAddrCache,
+    expr_cache: *SplatCache,
     unroll_idx: u32,
 ) Allocator.Error!InstId {
+    if (expr_cache.get(expr_id)) |cached| return cached;
     const inst = func.instConst(expr_id).*;
     if (isOutsideLoop(func, expr_id, m.header, m.body) or inst.op == .iconst or inst.op == .fconst) {
         return splat_cache.get(expr_id).?;
     }
-    switch (inst.op) {
-        .load => {
-            const allow_shift = m.kind == .slp_accum;
-            // Re-extract `(base, const_off)` for this load.
-            const ptr_inst = func.instConst(inst.data.load.ptr);
-            const addr_info: struct { base: InstId, off: i32 } = if (!allow_shift)
-                .{ .base = ptr_inst.data.bin.a, .off = inst.data.load.off }
-            else blk: {
-                const a = matchStridedAddrExactBaseOff(func, m.header, m.body, m.iv_id, m.elem_bytes, inst.data.load.ptr, inst.data.load.off);
-                break :blk .{ .base = a.base, .off = a.const_off };
-            };
-            const elem_ptr = try addr_cache.getBasePtr(gpa, func, pre_bb, loop_bb, addr_info.base, m.elem_shift);
-            const lane_byte_disp: i32 = @intCast(unroll_idx * lanes * m.elem_bytes);
-            const total_off: i32 = addr_info.off + lane_byte_disp;
-            return try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
+    const res: InstId = switch (inst.op) {
+        .load => blk: {
+            const addr = if (m.kind == .slp_accum)
+                matchStridedAddrExactBaseOff(func, m.header, m.body, m.iv_id, m.elem_bytes, inst.data.load.ptr, inst.data.load.off)
+            else
+                lookupVisitedLoadAddr(m, expr_id);
+            const elem_ptr = try addr_cache.getAddrPtr(gpa, func, pre_bb, loop_bb, m, addr);
+            const total_off = chunkByteOff(addr, unroll_idx, lanes);
+            const vld = try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
                 .load = .{ .ptr = elem_ptr, .off = total_off, .flags = MemFlags.fromAlign(1) },
             });
+            break :blk if (addr.stride_dir < 0)
+                try func.appendInst(gpa, loop_bb, .vrev, vec_ty, .{ .vrev = .{ .elem = m.vec_elem, .a = vld } })
+            else
+                vld;
         },
-        .zext, .sext => {
-            const ld = func.instConst(inst.data.un.a);
+        .zext, .sext => blk: {
+            const ld_id = inst.data.un.a;
+            const ld = func.instConst(ld_id);
             const src_elem = scalarToVecElem(ld.ty).?;
             const src_eb = src_elem.byteSize();
-            const allow_shift = m.kind == .slp_accum;
-            const addr_info: struct { base: InstId, off: i32 } = if (!allow_shift)
-                .{ .base = func.instConst(ld.data.load.ptr).data.bin.a, .off = ld.data.load.off }
-            else blk: {
-                const a = matchStridedAddrExactBaseOff(func, m.header, m.body, m.iv_id, src_eb, ld.data.load.ptr, ld.data.load.off);
-                break :blk .{ .base = a.base, .off = a.const_off };
-            };
-            const elem_ptr = try addr_cache.getBasePtr(gpa, func, pre_bb, loop_bb, addr_info.base, elemShift(src_eb));
-            const lane_byte_disp: i32 = @intCast(unroll_idx * lanes * src_eb);
-            const total_off: i32 = addr_info.off + lane_byte_disp;
-            return try func.appendInst(gpa, loop_bb, .vload_ext, vec_ty, .{
+            const addr = if (m.kind == .slp_accum)
+                matchStridedAddrExactBaseOff(func, m.header, m.body, m.iv_id, src_eb, ld.data.load.ptr, ld.data.load.off)
+            else
+                lookupVisitedLoadAddr(m, ld_id);
+            const elem_ptr = try addr_cache.getAddrPtr(gpa, func, pre_bb, loop_bb, m, addr);
+            const total_off = chunkByteOff(addr, unroll_idx, lanes);
+            const vld = try func.appendInst(gpa, loop_bb, .vload_ext, vec_ty, .{
                 .vload_ext = .{
                     .src_elem = src_elem,
                     .dst_elem = m.vec_elem,
@@ -1701,45 +3989,99 @@ fn emitVecExpr(
                     .off = total_off,
                 },
             });
+            break :blk if (addr.stride_dir < 0)
+                try func.appendInst(gpa, loop_bb, .vrev, vec_ty, .{ .vrev = .{ .elem = m.vec_elem, .a = vld } })
+            else
+                vld;
         },
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+        .bit_not => blk: {
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.un.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vones = splat_cache.get(expr_id).?;
+            break :blk try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                .vbin = .{ .op = .bit_xor, .elem = m.vec_elem, .a = va, .b = vones },
+            });
+        },
+        .trunc => try emitNarrowedVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.un.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx),
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => blk: {
             const vop = scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg).?;
-            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.a, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.b, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            return try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.b, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            break :blk try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
                 .vbin = .{ .op = vop, .elem = m.vec_elem, .a = va, .b = vb },
             });
         },
-        .fma => {
-            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.a, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.b, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            const vc = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.c, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            return try func.appendInst(gpa, loop_bb, .vfma, vec_ty, .{
+        .fsqrt, .ffloor, .fceil, .ftrunc, .fround_even, .popcnt => blk: {
+            const vop = scalarUnToVecUn(inst.op, m.elem_ty, vec_cfg).?;
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.un.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            break :blk try func.appendInst(gpa, loop_bb, .vun, vec_ty, .{
+                .vun = .{ .op = vop, .elem = m.vec_elem, .a = va },
+            });
+        },
+        .shl, .shr_u, .shr_s => blk: {
+            const vop = scalarShiftToVecShift(inst.op, m.elem_ty, vec_cfg).?;
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            if (getConstInt(func, inst.data.bin.b)) |c_raw| {
+                const sh_mask: u64 = if (m.vec_elem == .i64) 63 else 31;
+                const amt = c_raw & sh_mask;
+                assert(amt < m.vec_elem.bitWidth());
+                break :blk if (amt == 0) va else try func.appendInst(gpa, loop_bb, .vshift_imm, vec_ty, .{
+                    .vshift_imm = .{ .op = vop, .elem = m.vec_elem, .amt = @intCast(amt), .a = va },
+                });
+            }
+            const vcnt = shift_cnt_cache.get(inst.data.bin.b).?;
+            break :blk try func.appendInst(gpa, loop_bb, .vshift, vec_ty, .{
+                .vshift = .{ .op = vop, .elem = m.vec_elem, .a = va, .cnt = vcnt },
+            });
+        },
+        .fma => blk: {
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.b, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vc = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.c, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            break :blk try func.appendInst(gpa, loop_bb, .vfma, vec_ty, .{
                 .vfma = .{ .elem = m.vec_elem, .a = va, .b = vb, .c = vc },
             });
         },
-        .select => {
+        .select => blk: {
+            if (matchIntAbs(func, expr_id, vec_cfg)) |x_id| {
+                const vx = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, x_id, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+                break :blk try func.appendInst(gpa, loop_bb, .vun, vec_ty, .{
+                    .vun = .{ .op = .abs, .elem = m.vec_elem, .a = vx },
+                });
+            }
             if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
-                const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, mm.a, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-                const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, mm.b, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-                return try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, mm.a, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+                const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, mm.b, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+                break :blk try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
                     .vbin = .{ .op = mm.bin_op, .elem = m.vec_elem, .a = va, .b = vb },
                 });
             }
+            if (matchBitmaskClamp(func, expr_id, 0, vec_cfg)) |cm| {
+                const vx = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, cm.x, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+                const v_max = const_splats.get(cm.max_val).?;
+                const v_zero = const_splats.get(0).?;
+                const v_hi = try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                    .vbin = .{ .op = .smin, .elem = .i32, .a = vx, .b = v_max },
+                });
+                break :blk try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                    .vbin = .{ .op = .smax, .elem = .i32, .a = v_hi, .b = v_zero },
+                });
+            }
             const vs = matchVecSelect(func, expr_id, m.elem_ty, vec_cfg).?;
-            const vca = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.ca, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            const vcb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.cb, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            const vt = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.t, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
-            const vf = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.f, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vca = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.ca, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vcb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.cb, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vt = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.t, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
+            const vf = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.f, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, addr_cache, expr_cache, unroll_idx);
             const mask = try func.appendInst(gpa, loop_bb, .vcmp, vec_ty, .{
                 .vcmp = .{ .elem = m.vec_elem, .is_float = vs.is_float, .cond = vs.cond_u8, .a = vca, .b = vcb },
             });
-            return try func.appendInst(gpa, loop_bb, .vselect, vec_ty, .{
+            break :blk try func.appendInst(gpa, loop_bb, .vselect, vec_ty, .{
                 .vselect = .{ .elem = m.vec_elem, .mask = mask, .t = vt, .f = vf },
             });
         },
         else => unreachable,
-    }
+    };
+    try expr_cache.put(gpa, expr_id, res);
+    return res;
 }
 
 /// Re-extracts `(base, const_off)` for a previously validated SLP load (without needing CFG).
@@ -1858,6 +4200,44 @@ fn emitCombineScalarRed(
     }
 }
 
+/// Matched 16-byte `i8`/`u8` dot-product reduction (`acc += sext/zext(a[i]) * sext/zext(b[i])`)
+/// eligible for 4x4-way `vdot` (`SDOT`/`UDOT` on ARMv8.2+ `FEAT_DotProd`), processing 16 bytes
+/// per vector register (4x throughput over `vload_ext` + `mul`).
+const DotProdMatch = struct {
+    signed: bool,
+    addr_a: UnitStrideAddr,
+    addr_b: UnitStrideAddr,
+};
+
+fn matchDotProdReduction(func: *const Func, m: *const MatchedLoop, vec_cfg: VecConfig, vec_bytes: u32) ?DotProdMatch {
+    if (!vec_cfg.has_dotprod or vec_bytes != 16) return null;
+    if (m.kind != .reduction or m.num_reductions != 1 or m.vec_elem != .i32) return null;
+    const red = m.reductions[0];
+    if (red.vec_bin_op != .add) return null;
+    const mul_inst = func.instConst(red.rhs_expr);
+    if (mul_inst.block != m.body or mul_inst.op != .mul or mul_inst.ty != .i32) return null;
+    const ext_a = func.instConst(mul_inst.data.bin.a);
+    const ext_b = func.instConst(mul_inst.data.bin.b);
+    if (ext_a.block != m.body or ext_b.block != m.body) return null;
+    if (ext_a.op != ext_b.op or (ext_a.op != .sext and ext_a.op != .zext)) return null;
+    const ld_a_id = ext_a.data.un.a;
+    const ld_b_id = ext_b.data.un.a;
+    const ld_a = func.instConst(ld_a_id);
+    const ld_b = func.instConst(ld_b_id);
+    if (ld_a.block != m.body or ld_b.block != m.body) return null;
+    if (ld_a.op != .load or ld_b.op != .load or ld_a.ty != .i8 or ld_b.ty != .i8) return null;
+    // `validateVecExpr` permits loop-invariant preheader loads as scalar splats without adding
+    // them to `m.visited_loads`; reject any non-visited load so it falls back to `vload_ext` + `vsplat`.
+    const addr_a = findVisitedLoadAddr(m, ld_a_id) orelse return null;
+    const addr_b = findVisitedLoadAddr(m, ld_b_id) orelse return null;
+    if (addr_a.stride_dir != 1 or addr_b.stride_dir != 1 or addr_a.elem_bytes != 1 or addr_b.elem_bytes != 1) return null;
+    return .{
+        .signed = (ext_a.op == .sext),
+        .addr_a = addr_a,
+        .addr_b = addr_b,
+    };
+}
+
 fn emitVecLoopStage(
     gpa: Allocator,
     func: *Func,
@@ -1866,13 +4246,16 @@ fn emitVecLoopStage(
     lanes: u32,
     uf: u32,
     vec_cfg: VecConfig,
+    dotprod_match: ?DotProdMatch,
     splat_cache: *const SplatCache,
+    shift_cnt_cache: *const SplatCache,
+    const_splats: *const ConstSplatCache,
     init_bb: BlockId,
     next_target: BlockId,
-    iv_in: InstId,
-    limit_val: InstId,
+    iv_in_wide: InstId,
     rem_in: InstId,
     in_hdr_args: []const InstId,
+    hoisted_ptrs: []const InstId,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
     const step: u64 = @as(u64, lanes) * @as(u64, uf);
@@ -1882,18 +4265,21 @@ fn emitVecLoopStage(
 
     const c_mask = try func.addIconst(gpa, init_bb, ptr_int_ty, mask_imm);
     const vec_trips = try func.appendInst(gpa, init_bb, .bit_and, ptr_int_ty, .{ .bin = .{ .a = rem_in, .b = c_mask } });
-    const vec_end = try func.appendInst(gpa, init_bb, .add, ptr_int_ty, .{ .bin = .{ .a = iv_in, .b = vec_trips } });
+    const c_zero = try func.addIconst(gpa, init_bb, ptr_int_ty, 0);
     const c_step = try func.addIconst(gpa, init_bb, ptr_int_ty, step);
 
     const loop_bb = try func.addBlock(gpa);
     const exit_bb = try func.addBlock(gpa);
 
-    // Block params of `loop_bb`: `[v_iv, v_acc(r=0,u=0), ..., v_acc(r=R-1,u=uf-1)]`.
+    // Block params of `loop_bb`: `[v_k (0-based element offset in [0, vec_trips)), v_acc(r, u)...]`.
+    // Using a 0-based trip index `v_k` unifies indexed bases (`base_start = base + iv_in_wide * eb`)
+    // with pointer IVs (`p_init`), auxiliary integer IVs, and reverse-stride accesses, and keeps
+    // loop termination `v_k_next <u vec_trips` 100% wrap-free across all IV edge cases.
     var init_args: std.ArrayListUnmanaged(InstId) = .empty;
     defer init_args.deinit(gpa);
-    try init_args.append(gpa, iv_in);
+    try init_args.append(gpa, c_zero);
 
-    const v_iv = try func.addBlockParam(gpa, loop_bb, ptr_int_ty);
+    const v_k = try func.addBlockParam(gpa, loop_bb, ptr_int_ty);
     var v_acc_params: [MAX_REDUCTIONS * 4]InstId = undefined;
     const total_vaccs: usize = @as(usize, m.num_reductions) * @as(usize, uf);
     if (m.kind == .reduction) {
@@ -1909,55 +4295,285 @@ fn emitVecLoopStage(
         }
     }
 
-    // Reserve shift constants in `init_bb` BEFORE appending `init_bb`'s terminator!
-    // Pre-populate shifts lazily via `LoopAddrCache` by appending loop body first, then `init_bb`'s jmp.
-    var addr_cache: LoopAddrCache = .{ .v_iv = v_iv, .ptr_int_ty = ptr_int_ty };
+    // Reserve shift constants & hoisted base start pointers in `init_bb` BEFORE appending
+    // `init_bb`'s terminator by populating `LoopAddrCache` while building `loop_bb` first.
+    var addr_cache: LoopAddrCache = .{
+        .v_iv = v_k,
+        .ptr_int_ty = ptr_int_ty,
+        .iv_in_wide = iv_in_wide,
+        .in_hdr_args = in_hdr_args,
+        .hoisted_ptrs = hoisted_ptrs,
+    };
     defer addr_cache.deinit(gpa);
 
     var v_acc_nexts: [MAX_REDUCTIONS * 4]InstId = undefined;
+    var expr_cache: SplatCache = .empty;
+    defer expr_cache.deinit(gpa);
+
+    const maddwd_dot = matchMaddwdDot(func, m, vec_cfg);
+
+    const emitOneStore = struct {
+        fn run(
+            g: Allocator,
+            f: *Func,
+            loop_b: BlockId,
+            ml: *const MatchedLoop,
+            st: StoreInfo,
+            dst_p: InstId,
+            val: InstId,
+            off: i32,
+        ) Allocator.Error!void {
+            if (st.store_elem == ml.vec_elem) {
+                _ = try f.appendInst(g, loop_b, .store, .void, .{
+                    .store = .{ .ptr = dst_p, .val = val, .off = off, .flags = MemFlags.fromAlign(1) },
+                });
+            } else {
+                _ = try f.appendInst(g, loop_b, .vstore_trunc, .void, .{
+                    .vstore_trunc = .{
+                        .src_elem = ml.vec_elem,
+                        .dst_elem = st.store_elem,
+                        .flags = MemFlags.fromAlign(1),
+                        .ptr = dst_p,
+                        .val = val,
+                        .off = off,
+                    },
+                });
+            }
+        }
+    }.run;
+
+    const evalStoreVal = struct {
+        fn run(
+            g: Allocator,
+            f: *Func,
+            init_b: BlockId,
+            loop_b: BlockId,
+            ml: *const MatchedLoop,
+            st: StoreInfo,
+            vid: InstId,
+            tb: u32,
+            vty: ScalarType,
+            ls: u32,
+            vcfg: VecConfig,
+            sc: *const SplatCache,
+            scc: *const SplatCache,
+            cs: *const ConstSplatCache,
+            ac: *LoopAddrCache,
+            ec: *SplatCache,
+            ui: u32,
+        ) Allocator.Error!InstId {
+            if (st.sat_narrow) |sn| {
+                const va = try emitSatI16Operand(g, f, init_b, loop_b, ml, sn.a, vty, ls, vcfg, sc, scc, cs, ac, ec, ui);
+                const vb = try emitSatI16Operand(g, f, init_b, loop_b, ml, sn.b, vty, ls, vcfg, sc, scc, cs, ac, ec, ui);
+                const v_sat = try f.appendInst(g, loop_b, .vbin, vty, .{
+                    .vbin = .{ .op = if (sn.is_sub) .ssub_sat else .sadd_sat, .elem = .i16, .a = va, .b = vb },
+                });
+                const hi_key: u32 = 0x10000 | @as(u32, @as(u16, @bitCast(sn.hi)));
+                const lo_key: u32 = 0x10000 | @as(u32, @as(u16, @bitCast(sn.lo)));
+                const v_hi_c = cs.get(hi_key).?;
+                const v_lo_c = cs.get(lo_key).?;
+                const v_hi = try f.appendInst(g, loop_b, .vbin, vty, .{
+                    .vbin = .{ .op = .smin, .elem = .i16, .a = v_sat, .b = v_hi_c },
+                });
+                return try f.appendInst(g, loop_b, .vbin, vty, .{
+                    .vbin = .{ .op = .smax, .elem = .i16, .a = v_hi, .b = v_lo_c },
+                });
+            }
+            if (tb != 0) {
+                if (matchBitmaskClamp(f, vid, tb, vcfg)) |cm| {
+                    // Do NOT enter `expr_cache` for implicit-trunc clamps: their `i32` lanes
+                    // only agree with the original scalar `select` modulo `2^tb`.
+                    const vx = try emitVecExpr(g, f, init_b, loop_b, ml, cm.x, vty, ls, vcfg, sc, scc, cs, ac, ec, ui);
+                    const v_max = cs.get(cm.max_val).?;
+                    const v_zero = cs.get(0).?;
+                    const v_hi = try f.appendInst(g, loop_b, .vbin, vty, .{
+                        .vbin = .{ .op = .smin, .elem = .i32, .a = vx, .b = v_max },
+                    });
+                    return try f.appendInst(g, loop_b, .vbin, vty, .{
+                        .vbin = .{ .op = .smax, .elem = .i32, .a = v_hi, .b = v_zero },
+                    });
+                }
+            }
+            return try emitVecExpr(g, f, init_b, loop_b, ml, vid, vty, ls, vcfg, sc, scc, cs, ac, ec, ui);
+        }
+    }.run;
+
+    // Pair adjacent narrowing `vstore_trunc` chunks `(u, u+1)` so their two `vstore_trunc`
+    // instructions are emitted immediately back-to-back, unlocking AArch64 `vstore_trunc_pair`
+    // coalescing (`SQXTUN`+`SQXTUN2`+`STR Q`/`STR D`). Safe even when `dst == src` because
+    // both chunks' loads complete strictly before either chunk's disjoint store.
+    const pair_vstore_trunc = (m.kind == .store_map and m.num_stores == 1 and
+        m.stores[0].store_elem != m.vec_elem and
+        m.stores[0].odd_val_id == .none and
+        m.stores[0].addr.stride_dir > 0 and
+        (uf & 1) == 0);
     var u: u32 = 0;
-    while (u < uf) : (u += 1) {
+    while (u < uf) : (u += if (pair_vstore_trunc) 2 else 1) {
+        if (pair_vstore_trunc) {
+            const st = m.stores[0];
+            const trunc_bits = storeImplicitTruncBits(m, st);
+            expr_cache.clearRetainingCapacity();
+            const val0 = try evalStoreVal(gpa, func, init_bb, loop_bb, m, st, st.val_id, trunc_bits, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, &addr_cache, &expr_cache, u);
+            expr_cache.clearRetainingCapacity();
+            const val1 = try evalStoreVal(gpa, func, init_bb, loop_bb, m, st, st.val_id, trunc_bits, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, &addr_cache, &expr_cache, u + 1);
+            const dst_ptr = try addr_cache.getAddrPtr(gpa, func, init_bb, loop_bb, m, st.addr);
+            try emitOneStore(gpa, func, loop_bb, m, st, dst_ptr, val0, chunkByteOff(st.addr, u, lanes));
+            try emitOneStore(gpa, func, loop_bb, m, st, dst_ptr, val1, chunkByteOff(st.addr, u + 1, lanes));
+            continue;
+        }
+        expr_cache.clearRetainingCapacity();
         switch (m.kind) {
             .reduction => {
-                for (m.reductions[0..m.num_reductions], 0..) |red, ri| {
-                    const slot = ri * @as(usize, uf) + u;
-                    const vrhs = try emitVecExpr(gpa, func, init_bb, loop_bb, m, red.rhs_expr, vec_ty, lanes, vec_cfg, splat_cache, &addr_cache, u);
-                    v_acc_nexts[slot] = try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
-                        .vbin = .{ .op = red.vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[slot], .b = vrhs },
+                if (maddwd_dot) |md| {
+                    const a_ptr = try addr_cache.getAddrPtr(gpa, func, init_bb, loop_bb, m, md.a_addr);
+                    const a_off = chunkByteOff(md.a_addr, u, lanes);
+                    const va = try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
+                        .load = .{ .ptr = a_ptr, .off = a_off, .flags = MemFlags.fromAlign(1) },
                     });
+                    const vb = if (md.a_load == md.b_load) va else blk_b: {
+                        const b_ptr = try addr_cache.getAddrPtr(gpa, func, init_bb, loop_bb, m, md.b_addr);
+                        const b_off = chunkByteOff(md.b_addr, u, lanes);
+                        break :blk_b try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
+                            .load = .{ .ptr = b_ptr, .off = b_off, .flags = MemFlags.fromAlign(1) },
+                        });
+                    };
+                    if (md.use_vnni) {
+                        v_acc_nexts[u] = try func.appendInst(gpa, loop_bb, .vdp, vec_ty, .{
+                            .vfma = .{ .elem = md.elem, .a = va, .b = vb, .c = v_acc_params[u] },
+                        });
+                    } else {
+                        const prod = try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                            .vbin = .{ .op = .maddwd, .elem = .i16, .a = va, .b = vb },
+                        });
+                        v_acc_nexts[u] = try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                            .vbin = .{ .op = .add, .elem = .i32, .a = v_acc_params[u], .b = prod },
+                        });
+                    }
+                    continue;
+                }
+                if (dotprod_match) |dp| {
+                    const slot = u;
+                    const ptr_a = try addr_cache.getAddrPtr(gpa, func, init_bb, loop_bb, m, dp.addr_a);
+                    const ptr_b = try addr_cache.getAddrPtr(gpa, func, init_bb, loop_bb, m, dp.addr_b);
+                    const va = try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
+                        .load = .{ .ptr = ptr_a, .off = chunkByteOff(dp.addr_a, u, lanes), .flags = MemFlags.fromAlign(1) },
+                    });
+                    const vb = if (UnitStrideAddr.identical(dp.addr_a, dp.addr_b))
+                        va
+                    else
+                        try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
+                            .load = .{ .ptr = ptr_b, .off = chunkByteOff(dp.addr_b, u, lanes), .flags = MemFlags.fromAlign(1) },
+                        });
+                    v_acc_nexts[slot] = try func.appendInst(gpa, loop_bb, .vdot, vec_ty, .{
+                        .vdot = .{ .signed = dp.signed, .a = va, .b = vb, .acc = v_acc_params[slot] },
+                    });
+                } else {
+                    for (m.reductions[0..m.num_reductions], 0..) |red, ri| {
+                        const slot = ri * @as(usize, uf) + u;
+                        const vrhs = try emitVecExpr(gpa, func, init_bb, loop_bb, m, red.rhs_expr, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, &addr_cache, &expr_cache, u);
+                        v_acc_nexts[slot] = try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                            .vbin = .{ .op = red.vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[slot], .b = vrhs },
+                        });
+                    }
                 }
             },
             .store_map => {
-                const vval = try emitVecExpr(gpa, func, init_bb, loop_bb, m, m.store_val, vec_ty, lanes, vec_cfg, splat_cache, &addr_cache, u);
-                const dst_ptr = try addr_cache.getBasePtr(gpa, func, init_bb, loop_bb, m.store_addr.base, m.elem_shift);
-                const total_off: i32 = m.store_addr.const_off + @as(i32, @intCast(u * lanes * m.elem_bytes));
-                _ = try func.appendInst(gpa, loop_bb, .store, .void, .{
-                    .store = .{ .ptr = dst_ptr, .val = vval, .off = total_off, .flags = MemFlags.fromAlign(1) },
-                });
+                // Evaluate ALL store value DAGs (including odd lanes of stride-2 interleaved pairs)
+                // before emitting ANY store so shared loads emit once via `expr_cache` and preserve
+                // load-before-store intra-iteration ordering.
+                var vvals: [MAX_STORES]InstId = undefined;
+                var vodd_vals: [MAX_STORES]InstId = @splat(.none);
+                for (m.stores[0..m.num_stores], 0..) |st, si| {
+                    const trunc_bits = storeImplicitTruncBits(m, st);
+                    vvals[si] = try evalStoreVal(gpa, func, init_bb, loop_bb, m, st, st.val_id, trunc_bits, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, &addr_cache, &expr_cache, u);
+                    if (st.odd_val_id != .none) {
+                        vodd_vals[si] = try evalStoreVal(gpa, func, init_bb, loop_bb, m, st, st.odd_val_id, trunc_bits, vec_ty, lanes, vec_cfg, splat_cache, shift_cnt_cache, const_splats, &addr_cache, &expr_cache, u);
+                    }
+                }
+                for (m.stores[0..m.num_stores], 0..) |st, si| {
+                    const dst_ptr = try addr_cache.getAddrPtr(gpa, func, init_bb, loop_bb, m, st.addr);
+                    const total_off = chunkByteOff(st.addr, u, lanes);
+                    if (st.odd_val_id != .none) {
+                        // Stride-2 interleaved 2-store pair: interleave `(even, odd)` at compute
+                        // width (commutes bit-exactly with trailing `.vstore_trunc`!) and store
+                        // two contiguous halves `[dst + off_lo]` and `[dst + off_lo + lanes * store_eb]`.
+                        const v_lo = try func.appendInst(gpa, loop_bb, .vinterleave_lo, vec_ty, .{
+                            .vinterleave = .{ .elem = m.vec_elem, .a = vvals[si], .b = vodd_vals[si] },
+                        });
+                        const v_hi = try func.appendInst(gpa, loop_bb, .vinterleave_hi, vec_ty, .{
+                            .vinterleave = .{ .elem = m.vec_elem, .a = vvals[si], .b = vodd_vals[si] },
+                        });
+                        const half_store_bytes: i32 = @intCast(lanes * st.addr.elem_bytes);
+                        try emitOneStore(gpa, func, loop_bb, m, st, dst_ptr, v_lo, total_off);
+                        try emitOneStore(gpa, func, loop_bb, m, st, dst_ptr, v_hi, total_off + half_store_bytes);
+                    } else {
+                        const store_val: InstId = if (st.addr.stride_dir < 0)
+                            try func.appendInst(gpa, loop_bb, .vrev, vec_ty, .{ .vrev = .{ .elem = m.vec_elem, .a = vvals[si] } })
+                        else
+                            vvals[si];
+                        try emitOneStore(gpa, func, loop_bb, m, st, dst_ptr, store_val, total_off);
+                    }
+                }
             },
             .slp_accum => unreachable,
         }
     }
 
-    // Now that all shift constants have been appended to `init_bb`, emit `init_bb`'s terminator!
+    // Now that all shift constants and base starts have been appended to `init_bb`, emit `init_bb`'s jmp.
     _ = try func.addJmp(gpa, init_bb, loop_bb, init_args.items);
 
-    const v_iv_next = try func.appendInst(gpa, loop_bb, .add, ptr_int_ty, .{ .bin = .{ .a = v_iv, .b = c_step } });
-    const v_cont = try func.appendInst(gpa, loop_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v_iv_next, .b = vec_end } });
+    const v_k_next = try func.appendInst(gpa, loop_bb, .add, ptr_int_ty, .{ .bin = .{ .a = v_k, .b = c_step } });
+    const v_cont = try func.appendInst(gpa, loop_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v_k_next, .b = vec_trips } });
 
     var back_args: std.ArrayListUnmanaged(InstId) = .empty;
     defer back_args.deinit(gpa);
-    try back_args.append(gpa, v_iv_next);
+    try back_args.append(gpa, v_k_next);
     for (v_acc_nexts[0..total_vaccs]) |va| {
         try back_args.append(gpa, va);
     }
     _ = try func.addBrIf(gpa, loop_bb, v_cont, loop_bb, back_args.items, exit_bb, &.{});
 
-    // Inside `exit_bb`: combine unrolled vector accumulators, horizontally reduce, combine with `in_hdr_args`, jump to `next_target`.
-    var exit_hdr_args: [1 + MAX_REDUCTIONS]InstId = undefined;
+    // Inside `exit_bb`: advance primary IV, advance/retreat every pointer IV and auxiliary
+    // integer IV by `vec_trips`, horizontally reduce any vector accumulators, and jump to `next_target`.
+    var exit_hdr_args: [MAX_HDR_PARAMS]InstId = undefined;
     const num_hdr_params = in_hdr_args.len;
     @memcpy(exit_hdr_args[0..num_hdr_params], in_hdr_args);
-    exit_hdr_args[m.iv_param_idx] = v_iv_next;
+
+    const trips_iv_ty: InstId = if (m.iv_ty == ptr_int_ty)
+        vec_trips
+    else
+        try func.appendInst(gpa, exit_bb, .trunc, m.iv_ty, .{ .un = .{ .a = vec_trips } });
+    exit_hdr_args[m.iv_param_idx] = if (m.iv_kind == .countdown_ne_zero)
+        try func.appendInst(gpa, exit_bb, .sub, m.iv_ty, .{ .bin = .{ .a = in_hdr_args[m.iv_param_idx], .b = trips_iv_ty } })
+    else
+        try func.appendInst(gpa, exit_bb, .add, m.iv_ty, .{ .bin = .{ .a = in_hdr_args[m.iv_param_idx], .b = trips_iv_ty } });
+
+    for (m.ptr_ivs[0..m.num_ptr_ivs]) |piv| {
+        const abs_stride: u32 = @intCast(@abs(piv.stride_bytes));
+        const sh = strideShift(abs_stride);
+        const pos_adv: InstId = if (sh == 0) vec_trips else blk: {
+            const c_sh = try func.addIconst(gpa, exit_bb, ptr_int_ty, sh);
+            break :blk try func.appendInst(gpa, exit_bb, .shl, ptr_int_ty, .{ .bin = .{ .a = vec_trips, .b = c_sh } });
+        };
+        const byte_adv: InstId = if (piv.stride_bytes >= 0) pos_adv else blk: {
+            const c0 = try func.addIconst(gpa, exit_bb, ptr_int_ty, 0);
+            break :blk try func.appendInst(gpa, exit_bb, .sub, ptr_int_ty, .{ .bin = .{ .a = c0, .b = pos_adv } });
+        };
+        exit_hdr_args[piv.param_idx] = try func.appendInst(gpa, exit_bb, .ptr_add, .ptr, .{
+            .bin = .{ .a = in_hdr_args[piv.param_idx], .b = byte_adv },
+        });
+    }
+
+    for (m.aux_int_ivs[0..m.num_aux_int_ivs]) |aux| {
+        const trips_aux: InstId = if (aux.ty == ptr_int_ty)
+            vec_trips
+        else
+            try func.appendInst(gpa, exit_bb, .trunc, aux.ty, .{ .un = .{ .a = vec_trips } });
+        exit_hdr_args[aux.param_idx] = if (aux.step >= 0)
+            try func.appendInst(gpa, exit_bb, .add, aux.ty, .{ .bin = .{ .a = in_hdr_args[aux.param_idx], .b = trips_aux } })
+        else
+            try func.appendInst(gpa, exit_bb, .sub, aux.ty, .{ .bin = .{ .a = in_hdr_args[aux.param_idx], .b = trips_aux } });
+    }
 
     if (m.kind == .reduction) {
         for (m.reductions[0..m.num_reductions], 0..) |red, ri| {
@@ -1988,7 +4604,6 @@ fn emitVecLoopStage(
         }
     }
 
-    _ = limit_val;
     _ = try func.addJmp(gpa, exit_bb, next_target, exit_hdr_args[0..num_hdr_params]);
 }
 
@@ -2010,8 +4625,8 @@ fn vectorizeSlpLoop(
     remaining_fast_cands: []FastArmLoop,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
-    const vec_bytes: u32 = vec_cfg.vec_bytes;
-    const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
+    const vec_bytes: u32 = if (vec_cfg.vec_bytes == 64 and m.slp_count >= 64 / m.elem_bytes) 64 else @min(vec_cfg.vec_bytes, 32);
+    const vec_ty: ScalarType = if (vec_bytes == 64) .v512 else if (vec_bytes == 32) .v256 else .v128;
     const lanes: u32 = vec_bytes / m.elem_bytes;
     const num_vecs: u32 = @as(u32, m.slp_count) / lanes;
     assert(num_vecs >= 1 and num_vecs <= 4);
@@ -2086,7 +4701,11 @@ fn vectorizeSlpLoop(
 
         var splat_cache: SplatCache = .empty;
         defer splat_cache.deinit(gpa);
-        try collectSplats(gpa, func, pack_bb, &splat_cache, m, m.slp_lanes[0].rhs_expr, vec_ty, vec_cfg);
+        var shift_cnt_cache: SplatCache = .empty;
+        defer shift_cnt_cache.deinit(gpa);
+        var const_splats: ConstSplatCache = .empty;
+        defer const_splats.deinit(gpa);
+        try collectSplats(gpa, func, pack_bb, &splat_cache, &shift_cnt_cache, &const_splats, m, m.slp_lanes[0].rhs_expr, vec_ty, vec_cfg);
 
         var v_inits: [4]InstId = undefined;
         for (0..num_vecs) |g| {
@@ -2109,10 +4728,13 @@ fn vectorizeSlpLoop(
 
         var addr_cache: LoopAddrCache = .{ .v_iv = v_iv, .ptr_int_ty = ptr_int_ty };
         defer addr_cache.deinit(gpa);
+        var expr_cache: SplatCache = .empty;
+        defer expr_cache.deinit(gpa);
 
         var v_acc_nexts: [4]InstId = undefined;
         for (0..num_vecs) |g| {
-            const vrhs = try emitVecExpr(gpa, func, pack_bb, vec_body, m, m.slp_lanes[0].rhs_expr, vec_ty, lanes, vec_cfg, &splat_cache, &addr_cache, @intCast(g));
+            expr_cache.clearRetainingCapacity();
+            const vrhs = try emitVecExpr(gpa, func, pack_bb, vec_body, m, m.slp_lanes[0].rhs_expr, vec_ty, lanes, vec_cfg, &splat_cache, &shift_cnt_cache, &const_splats, &addr_cache, &expr_cache, @intCast(g));
             v_acc_nexts[g] = try func.appendInst(gpa, vec_body, .vbin, vec_ty, .{
                 .vbin = .{ .op = m.slp_vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[g], .b = vrhs },
             });
@@ -2164,7 +4786,11 @@ fn vectorizeSlpLoop(
 
     var splat_cache: SplatCache = .empty;
     defer splat_cache.deinit(gpa);
-    try collectSplats(gpa, func, pack_bb, &splat_cache, m, m.slp_lanes[0].rhs_expr, vec_ty, vec_cfg);
+    var shift_cnt_cache: SplatCache = .empty;
+    defer shift_cnt_cache.deinit(gpa);
+    var const_splats: ConstSplatCache = .empty;
+    defer const_splats.deinit(gpa);
+    try collectSplats(gpa, func, pack_bb, &splat_cache, &shift_cnt_cache, &const_splats, m, m.slp_lanes[0].rhs_expr, vec_ty, vec_cfg);
 
     var v_inits: [4]InstId = undefined;
     for (0..num_vecs) |g| {
@@ -2205,10 +4831,13 @@ fn vectorizeSlpLoop(
     // 3. `vec_body`: execute lane-parallel vector updates for each vector group `0..num_vecs-1`.
     var addr_cache: LoopAddrCache = .{ .v_iv = v_iv, .ptr_int_ty = ptr_int_ty };
     defer addr_cache.deinit(gpa);
+    var expr_cache: SplatCache = .empty;
+    defer expr_cache.deinit(gpa);
 
     var v_acc_nexts: [4]InstId = undefined;
     for (0..num_vecs) |g| {
-        const vrhs = try emitVecExpr(gpa, func, pack_bb, vec_body, m, m.slp_lanes[0].rhs_expr, vec_ty, lanes, vec_cfg, &splat_cache, &addr_cache, @intCast(g));
+        expr_cache.clearRetainingCapacity();
+        const vrhs = try emitVecExpr(gpa, func, pack_bb, vec_body, m, m.slp_lanes[0].rhs_expr, vec_ty, lanes, vec_cfg, &splat_cache, &shift_cnt_cache, &const_splats, &addr_cache, &expr_cache, @intCast(g));
         v_acc_nexts[g] = try func.appendInst(gpa, vec_body, .vbin, vec_ty, .{
             .vbin = .{ .op = m.slp_vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[g], .b = vrhs },
         });
@@ -2275,10 +4904,45 @@ fn vectorizeSlpLoop(
         }
         for (remaining_cands) |*rc| {
             rc.limit_id = remapInstId(replace_map, rc.limit_id);
-            rc.store_val = remapInstId(replace_map, rc.store_val);
-            rc.store_addr.base = remapInstId(replace_map, rc.store_addr.base);
+            for (rc.hoisted_ptr_loads[0..rc.num_hoisted_ptr_loads]) |*hpl| {
+                hpl.table_ptr = remapInstId(replace_map, hpl.table_ptr);
+            }
+            for (rc.rev_sub_guards[0..rc.num_rev_sub_guards]) |*rg| {
+                rg.inv_id = remapInstId(replace_map, rg.inv_id);
+            }
+            for (rc.stores[0..rc.num_stores]) |*st| {
+                st.val_id = remapInstId(replace_map, st.val_id);
+                if (st.odd_val_id != .none) {
+                    st.odd_val_id = remapInstId(replace_map, st.odd_val_id);
+                }
+                if (st.sat_narrow) |*sn| {
+                    sn.a.id = remapInstId(replace_map, sn.a.id);
+                    sn.b.id = remapInstId(replace_map, sn.b.id);
+                    if (sn.a.ext_id != .none) sn.a.ext_id = remapInstId(replace_map, sn.a.ext_id);
+                    if (sn.b.ext_id != .none) sn.b.ext_id = remapInstId(replace_map, sn.b.ext_id);
+                }
+                if (st.addr.kind != .ptr_iv and st.addr.hoisted_ptr_idx == null) {
+                    st.addr.base = remapInstId(replace_map, st.addr.base);
+                }
+                if (st.addr.rev_base != .none) {
+                    st.addr.rev_base = remapInstId(replace_map, st.addr.rev_base);
+                }
+            }
             for (rc.load_bases[0..rc.num_load_bases]) |*lb| {
-                lb.base = remapInstId(replace_map, lb.base);
+                if (lb.kind != .ptr_iv and lb.hoisted_ptr_idx == null) {
+                    lb.base = remapInstId(replace_map, lb.base);
+                }
+                if (lb.rev_base != .none) {
+                    lb.rev_base = remapInstId(replace_map, lb.rev_base);
+                }
+            }
+            for (rc.visited_load_addrs[0..rc.num_visited_loads]) |*vla| {
+                if (vla.kind != .ptr_iv and vla.hoisted_ptr_idx == null) {
+                    vla.base = remapInstId(replace_map, vla.base);
+                }
+                if (vla.rev_base != .none) {
+                    vla.rev_base = remapInstId(replace_map, vla.rev_base);
+                }
             }
             for (rc.reductions[0..rc.num_reductions]) |*red| {
                 red.rhs_expr = remapInstId(replace_map, red.rhs_expr);
@@ -2315,6 +4979,85 @@ fn isStoreLoadPairDisjoint(aa: *const licm.AliasCtx, store_base: InstId, load_ba
     return !aa.mayAlias(store_base, 0, 1, load_base, 0, 1);
 }
 
+/// Returns true iff two mutable store bases derive from statically disjoint underlying
+/// memory objects across all loop offsets and trip counts.
+fn isStorePairDisjoint(aa: *const licm.AliasCtx, a_base: InstId, b_base: InstId) bool {
+    if (a_base.index() >= aa.origins.len or b_base.index() >= aa.origins.len) return false;
+    const oa = aa.origins[a_base.index()];
+    const ob = aa.origins[b_base.index()];
+    if (oa.base.eql(ob.base)) return false;
+    return !aa.mayAlias(a_base, 0, 1, b_base, 0, 1);
+}
+
+/// Emits the lowest byte address touched by `addr` across `rem` iterations (`t = 0..rem-1`)
+/// as an unsigned `ptr_int_ty` integer (for wrap-free runtime alias checking):
+///   - Forward (`stride_dir == 1`): `lo = p_start + const_off`, spanning `[lo, lo + rem * eb)`.
+///   - Reverse (`stride_dir == -1`): `lo = (p_start + const_off) - (rem - 1) * eb`, spanning
+///     `[lo, p_start + const_off + eb)` (exact length `rem * eb`).
+fn emitAddrRangeLoInt(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    m: *const MatchedLoop,
+    addr: UnitStrideAddr,
+    iv_in_wide: InstId,
+    rem_m1: InstId,
+    entry_params: []const InstId,
+    hoisted_ptrs: []const InstId,
+    ptr_int_ty: ScalarType,
+) Allocator.Error!InstId {
+    const start_ptr = try emitAddrStartPtr(gpa, func, bb, m, addr, iv_in_wide, entry_params, hoisted_ptrs, ptr_int_ty);
+    var lo_int = try func.appendInst(gpa, bb, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = start_ptr } });
+    if (addr.const_off != 0) {
+        const off_u: u64 = @bitCast(@as(i64, addr.const_off));
+        const mask: u64 = if (ptr_int_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const c_off = try func.addIconst(gpa, bb, ptr_int_ty, off_u & mask);
+        lo_int = try func.appendInst(gpa, bb, .add, ptr_int_ty, .{ .bin = .{ .a = lo_int, .b = c_off } });
+    }
+    if (addr.stride_dir < 0) {
+        const sh = elemShift(addr.elem_bytes);
+        const back_span: InstId = if (sh == 0) rem_m1 else blk: {
+            const c_sh = try func.addIconst(gpa, bb, ptr_int_ty, sh);
+            break :blk try func.appendInst(gpa, bb, .shl, ptr_int_ty, .{ .bin = .{ .a = rem_m1, .b = c_sh } });
+        };
+        lo_int = try func.appendInst(gpa, bb, .sub, ptr_int_ty, .{ .bin = .{ .a = lo_int, .b = back_span } });
+    }
+    return lo_int;
+}
+
+/// Returns true iff `addr` has a statically known, loop-invariant base object eligible for
+/// alias-analysis elision (excludes pointer IVs and loop-body hoisted pointer-table loads).
+fn isStaticAliasBase(addr: UnitStrideAddr) bool {
+    return addr.kind != .ptr_iv and addr.hoisted_ptr_idx == null;
+}
+
+/// Emits wrap-free range disjointness check between `[a_start, a_start + a_len)` and
+/// `[b_start, b_start + b_len)`:
+///   `(b_start -% a_start >= a_len) && (a_start -% b_start >= b_len)`,
+/// optionally allowing exact in-place equality `a_start == b_start` when `allow_same` is true.
+fn emitWrapFreeNoOverlap(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    ptr_int_ty: ScalarType,
+    a_start: InstId,
+    a_len: InstId,
+    b_start: InstId,
+    b_len: InstId,
+    allow_same: bool,
+) Allocator.Error!InstId {
+    const d1 = try func.appendInst(gpa, bb, .sub, ptr_int_ty, .{ .bin = .{ .a = b_start, .b = a_start } });
+    const d2 = try func.appendInst(gpa, bb, .sub, ptr_int_ty, .{ .bin = .{ .a = a_start, .b = b_start } });
+    const ok1 = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d1, .b = a_len } });
+    const ok2 = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d2, .b = b_len } });
+    const disj = try func.appendInst(gpa, bb, .bit_and, .i1, .{ .bin = .{ .a = ok1, .b = ok2 } });
+    if (allow_same) {
+        const same = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a_start, .b = b_start } });
+        return try func.appendInst(gpa, bb, .bit_or, .i1, .{ .bin = .{ .a = same, .b = disj } });
+    }
+    return disj;
+}
+
 fn vectorizeLoop(
     gpa: Allocator,
     func: *Func,
@@ -2324,21 +5067,56 @@ fn vectorizeLoop(
     stats: *Stats,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
-    const vec_bytes: u32 = vec_cfg.vec_bytes;
-    const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
-    const lanes: u32 = vec_bytes / m.elem_bytes;
+    // For constant small-bound loops whose bound fits cleanly in a 128-bit vector
+    // (e.g. `4x4` video blocks with `limit == 4` on `i32`), step down from `v256` to `v128`
+    // so they vectorize into a single 128-bit SIMD pass instead of missing the 8-lane threshold.
+    const maddwd_dot = matchMaddwdDot(func, m, vec_cfg);
+    const step_elem_bytes: u32 = if (maddwd_dot) |md| md.elem.byteSize() else m.elem_bytes;
+    const known_limit_const: ?u64 = m.limit_in_header_const orelse getConstInt(func, m.limit_id);
+    // Cap `.v512` to `.v256` when the loop uses reverse-stride (`.vrev`) or stride-2
+    // interleaved stores (`.vinterleave`), which stay 128/256-bit.
+    var needs_max_256 = false;
+    if (vec_cfg.vec_bytes == 64) {
+        for (m.stores[0..m.num_stores]) |st| {
+            if (st.addr.stride_dir < 0 or st.addr.stride_mult > 1) needs_max_256 = true;
+        }
+        for (m.load_bases[0..m.num_load_bases]) |lb| {
+            if (lb.stride_dir < 0 or lb.stride_mult > 1) needs_max_256 = true;
+        }
+    }
+    const max_vec_bytes: u32 = if (needs_max_256) 32 else vec_cfg.vec_bytes;
+    const vec_bytes: u32 = blk_vb: {
+        if (max_vec_bytes >= 32 and m.iv_kind != .countdown_ne_zero) {
+            if (known_limit_const) |lc| {
+                const lanes_128 = 16 / step_elem_bytes;
+                const lanes_256 = 32 / step_elem_bytes;
+                const lanes_512 = 64 / step_elem_bytes;
+                if (max_vec_bytes == 64 and lc < lanes_512) {
+                    if (lanes_256 >= 2 and lc >= lanes_256) break :blk_vb 32;
+                    if (lanes_128 >= 2 and lc >= lanes_128) break :blk_vb 16;
+                } else if (max_vec_bytes == 32 and lanes_128 >= 2 and lc >= lanes_128 and lc < lanes_256) {
+                    break :blk_vb 16;
+                }
+            }
+        }
+        break :blk_vb max_vec_bytes;
+    };
+    const vec_ty: ScalarType = if (vec_bytes == 64) .v512 else if (vec_bytes == 32) .v256 else .v128;
+    const dotprod_match = matchDotProdReduction(func, m, vec_cfg, vec_bytes);
+    const lanes: u32 = if (dotprod_match != null) 16 else vec_bytes / step_elem_bytes;
     assert(lanes >= 2 and std.math.isPowerOfTwo(lanes));
 
     // Snapshot original header param types before adding blocks (realloc-safe!).
-    var hdr_param_tys: [1 + MAX_REDUCTIONS]ScalarType = undefined;
+    var hdr_param_tys: [MAX_HDR_PARAMS]ScalarType = undefined;
     const num_hdr_params = func.blockConst(m.header).params.items.len;
+    assert(num_hdr_params <= MAX_HDR_PARAMS);
     for (func.blockConst(m.header).params.items, 0..) |pid, pi| {
         hdr_param_tys[pi] = func.instConst(pid).ty;
     }
 
     // 1. Create `vec_entry` with the exact same params as `header` and redirect outside preds.
     const vec_entry = try func.addBlock(gpa);
-    var entry_params: [1 + MAX_REDUCTIONS]InstId = undefined;
+    var entry_params: [MAX_HDR_PARAMS]InstId = undefined;
     for (0..num_hdr_params) |pi| {
         entry_params[pi] = try func.addBlockParam(gpa, vec_entry, hdr_param_tys[pi]);
     }
@@ -2346,124 +5124,349 @@ fn vectorizeLoop(
 
     const iv_in = entry_params[m.iv_param_idx];
     const limit_val: InstId = if (m.limit_in_header_const) |imm|
-        try func.addIconst(gpa, vec_entry, ptr_int_ty, imm)
+        try func.addIconst(gpa, vec_entry, m.iv_ty, imm)
     else
         m.limit_id;
 
-    // 2. `vec_entry`: guard `iv_in < limit_val` so `rem = limit_val - iv_in` never underflows.
+    // 2. `vec_entry`: guard positive trip count (plus non-negative IV when signed `i32` uses `zext`,
+    //    `iv_in != INT32_MIN` when signed `i32` uses `sext(-iv)`, or `cnt >s 0` for `i32` countdowns).
     const vec_check = try func.addBlock(gpa);
-    const has_trips = try func.appendInst(gpa, vec_entry, .icmp, .i1, .{
-        .icmp = .{ .cond = .ult, .a = iv_in, .b = limit_val },
-    });
+    var has_trips: InstId = switch (m.iv_kind) {
+        .unsigned_lt => try func.appendInst(gpa, vec_entry, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = iv_in, .b = limit_val },
+        }),
+        .signed_lt => try func.appendInst(gpa, vec_entry, .icmp, .i1, .{
+            .icmp = .{ .cond = .slt, .a = iv_in, .b = limit_val },
+        }),
+        .countdown_ne_zero => blk: {
+            const c0 = try func.addIconst(gpa, vec_entry, m.iv_ty, 0);
+            const cond_op: ICmpCond = if (m.iv_ty != ptr_int_ty) .sgt else .ne;
+            break :blk try func.appendInst(gpa, vec_entry, .icmp, .i1, .{
+                .icmp = .{ .cond = cond_op, .a = iv_in, .b = c0 },
+            });
+        },
+    };
+    if (m.needs_nonneg_iv) {
+        assert(m.iv_kind == .signed_lt);
+        const c0 = try func.addIconst(gpa, vec_entry, m.iv_ty, 0);
+        const nonneg = try func.appendInst(gpa, vec_entry, .icmp, .i1, .{
+            .icmp = .{ .cond = .sge, .a = iv_in, .b = c0 },
+        });
+        has_trips = try func.appendInst(gpa, vec_entry, .bit_and, .i1, .{
+            .bin = .{ .a = has_trips, .b = nonneg },
+        });
+    }
+    if (m.needs_not_i32_min) {
+        assert(m.iv_kind == .signed_lt and m.iv_ty == .i32);
+        const c_i32_min = try func.addIconst(gpa, vec_entry, .i32, 0x8000_0000);
+        const not_min = try func.appendInst(gpa, vec_entry, .icmp, .i1, .{
+            .icmp = .{ .cond = .ne, .a = iv_in, .b = c_i32_min },
+        });
+        has_trips = try func.appendInst(gpa, vec_entry, .bit_and, .i1, .{
+            .bin = .{ .a = has_trips, .b = not_min },
+        });
+    }
     _ = try func.addBrIf(gpa, vec_entry, has_trips, vec_check, &.{}, m.header, entry_params[0..num_hdr_params]);
 
-    // 3. `vec_check`: check `rem >= lanes` (plus wrap-free alias check for store loops).
+    // 3. `vec_check`: compute exact unsigned trip count `rem` in `ptr_int_ty`, verify `rem >= lanes`
+    //    and any `i32` aux-IV / reverse-sub non-wrap guards, then hoist pointer-table loads (if any)
+    //    and run deduplicated wrap-free runtime alias guards for all store/load/table pairs.
     const vec_pre = try func.addBlock(gpa);
-    const rem = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = limit_val, .b = iv_in } });
+    var iv_wide: InstId = .none;
+    var limit_wide: InstId = .none;
+    const rem: InstId = switch (m.iv_kind) {
+        .unsigned_lt => blk: {
+            iv_wide = if (m.iv_ty == ptr_int_ty) iv_in else try func.appendInst(gpa, vec_check, .zext, ptr_int_ty, .{ .un = .{ .a = iv_in } });
+            limit_wide = if (m.iv_ty == ptr_int_ty) limit_val else try func.appendInst(gpa, vec_check, .zext, ptr_int_ty, .{ .un = .{ .a = limit_val } });
+            break :blk try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = limit_wide, .b = iv_wide } });
+        },
+        .signed_lt => blk: {
+            // In two's-complement arithmetic, for ANY signed `iv_s < limit_s`, modular subtraction
+            // `limit_s -% iv_s` yields the exact unsigned trip count in `[1, 2^W - 1]` with zero overflow.
+            iv_wide = if (m.iv_ty == ptr_int_ty) iv_in else try func.appendInst(gpa, vec_check, .sext, ptr_int_ty, .{ .un = .{ .a = iv_in } });
+            limit_wide = if (m.iv_ty == ptr_int_ty) limit_val else try func.appendInst(gpa, vec_check, .sext, ptr_int_ty, .{ .un = .{ .a = limit_val } });
+            break :blk try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = limit_wide, .b = iv_wide } });
+        },
+        .countdown_ne_zero => blk: {
+            // `iv_in >s 0` (for `i32`) or `iv_in != 0` (for `ptr_int_ty`) was proven in `vec_entry`.
+            iv_wide = try func.addIconst(gpa, vec_check, ptr_int_ty, 0);
+            break :blk if (m.iv_ty == ptr_int_ty) iv_in else try func.appendInst(gpa, vec_check, .zext, ptr_int_ty, .{ .un = .{ .a = iv_in } });
+        },
+    };
     const c_lanes = try func.addIconst(gpa, vec_check, ptr_int_ty, lanes);
     var go_vec = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = rem, .b = c_lanes } });
 
-    if (m.kind == .store_map and m.num_load_bases > 0) {
-        // Check if any source differs statically from `(dst_base, dst_const_off, dst_elem_bytes)`
-        // and is NOT statically proven base-disjoint by alias analysis.
-        var need_alias_check = false;
-        for (m.load_bases[0..m.num_load_bases]) |lb| {
-            if (lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off and lb.elem_bytes == m.elem_bytes) continue;
-            if (aa_opt) |aa| {
-                if (isStoreLoadPairDisjoint(aa, m.store_addr.base, lb.base)) {
-                    stats.alias_checks_elided += 1;
-                    continue;
-                }
-            }
-            need_alias_check = true;
+    // Compute `rem_m1 = rem - 1` (guaranteed `rem >= 1` because `vec_entry` checked `has_trips`).
+    const c_one = try func.addIconst(gpa, vec_check, ptr_int_ty, 1);
+    const rem_m1 = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = rem, .b = c_one } });
+
+    // Guard `i32` auxiliary integer IVs against 32-bit signed/unsigned wrap across `0..rem-1`.
+    for (m.aux_int_ivs[0..m.num_aux_int_ivs]) |aux| {
+        if (aux.ty == ptr_int_ty) continue;
+        const aux_in = entry_params[aux.param_idx];
+        if (aux.used_sext) {
+            const aux_s = try func.appendInst(gpa, vec_check, .sext, ptr_int_ty, .{ .un = .{ .a = aux_in } });
+            const headroom: InstId = if (aux.step < 0) blk: {
+                // Distance above `INT32_MIN`: `sext(aux_in) - (-2^31) == sext(aux_in) + 0x8000_0000`.
+                const c_bias = try func.addIconst(gpa, vec_check, ptr_int_ty, 0x8000_0000);
+                break :blk try func.appendInst(gpa, vec_check, .add, ptr_int_ty, .{ .bin = .{ .a = aux_s, .b = c_bias } });
+            } else blk: {
+                // Distance below `INT32_MAX`: `0x7fff_ffff - sext(aux_in)`.
+                const c_max32 = try func.addIconst(gpa, vec_check, ptr_int_ty, 0x7fff_ffff);
+                break :blk try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = c_max32, .b = aux_s } });
+            };
+            const ok = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = headroom, .b = rem_m1 } });
+            go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = ok } });
         }
+        if (aux.used_zext) {
+            const aux_u = try func.appendInst(gpa, vec_check, .zext, ptr_int_ty, .{ .un = .{ .a = aux_in } });
+            const headroom: InstId = if (aux.step < 0) aux_u else blk: {
+                const c_u32_max = try func.addIconst(gpa, vec_check, ptr_int_ty, 0xffff_ffff);
+                break :blk try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = c_u32_max, .b = aux_u } });
+            };
+            const ok = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = headroom, .b = rem_m1 } });
+            go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = ok } });
+        }
+    }
+
+    // Guard `i32` reverse subtractions `sub(inv, iv)` widened via `sext`/`zext` against 32-bit wrap.
+    for (m.rev_sub_guards[0..m.num_rev_sub_guards]) |rg| {
+        if (rg.is_zext) {
+            // `zext(inv -% (iv_in + k)) == zext(inv -% iv_in) - k` for all `k in 0..rem-1`
+            // iff `zext(inv -% iv_in) >=u (rem - 1)`.
+            const diff32 = try func.appendInst(gpa, vec_check, .sub, .i32, .{ .bin = .{ .a = rg.inv_id, .b = iv_in } });
+            const d0 = try func.appendInst(gpa, vec_check, .zext, ptr_int_ty, .{ .un = .{ .a = diff32 } });
+            const ok = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d0, .b = rem_m1 } });
+            go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = ok } });
+        } else {
+            // `sext(inv -% (iv_in + k)) == sext(inv) - sext(iv_in) - k` for all `k in 0..rem-1`
+            // iff both endpoints `hi_val = sext(inv) - sext(iv_in)` and `lo_val = hi_val - (rem - 1)`
+            // lie inside `[INT32_MIN, INT32_MAX]`.
+            const inv_s = try func.appendInst(gpa, vec_check, .sext, ptr_int_ty, .{ .un = .{ .a = rg.inv_id } });
+            const hi_val = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = inv_s, .b = iv_wide } });
+            const lo_val = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = hi_val, .b = rem_m1 } });
+            const c_bias = try func.addIconst(gpa, vec_check, ptr_int_ty, 0x8000_0000);
+            const c_u32_max = try func.addIconst(gpa, vec_check, ptr_int_ty, 0xffff_ffff);
+            const hi_sh = try func.appendInst(gpa, vec_check, .add, ptr_int_ty, .{ .bin = .{ .a = hi_val, .b = c_bias } });
+            const lo_sh = try func.appendInst(gpa, vec_check, .add, ptr_int_ty, .{ .bin = .{ .a = lo_val, .b = c_bias } });
+            const hi_ok = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = hi_sh, .b = c_u32_max } });
+            const lo_ok = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = lo_sh, .b = c_u32_max } });
+            const both_ok = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = hi_ok, .b = lo_ok } });
+            go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = both_ok } });
+        }
+    }
+
+    // When loop-invariant pointer-table loads must be hoisted, split out `vec_alias` after the
+    // `rem >= lanes` check so short loops (`rem < lanes`) skip pointer-table loads completely.
+    var alias_bb = vec_check;
+    var alias_cond = go_vec;
+    var hoisted_ptrs: [MAX_HOISTED_PTR_LOADS]InstId = @splat(.none);
+    if (m.num_hoisted_ptr_loads > 0) {
+        const vec_alias = try func.addBlock(gpa);
+        _ = try func.addBrIf(gpa, vec_check, go_vec, vec_alias, &.{}, m.header, entry_params[0..num_hdr_params]);
+        alias_bb = vec_alias;
+        alias_cond = try func.addIconst(gpa, vec_alias, .i1, 1);
+        for (m.hoisted_ptr_loads[0..m.num_hoisted_ptr_loads], 0..) |hpl, hi| {
+            hoisted_ptrs[hi] = try func.appendInst(gpa, vec_alias, .load, .ptr, .{
+                .load = .{ .ptr = hpl.table_ptr, .off = hpl.table_off, .flags = hpl.flags },
+            });
+        }
+    }
+
+    if (m.kind == .store_map) {
+        // Determine whether any (store_i, store_k), (store_i, load_j), or (store_i, hoisted_table_k)
+        // pair requires a runtime overlap guard.
+        var need_alias_check = m.num_hoisted_ptr_loads > 0;
+        for (0..m.num_stores) |si| {
+            const sa = m.stores[si].addr;
+            for (si + 1..m.num_stores) |sk| {
+                const sb = m.stores[sk].addr;
+                if (isStaticAliasBase(sa) and isStaticAliasBase(sb)) {
+                    if (aa_opt) |aa| {
+                        if (isStorePairDisjoint(aa, sa.base, sb.base)) {
+                            stats.alias_checks_elided += 1;
+                            continue;
+                        }
+                    }
+                }
+                need_alias_check = true;
+            }
+            for (m.load_bases[0..m.num_load_bases]) |lb| {
+                if (UnitStrideAddr.identical(sa, lb)) continue;
+                var covered_by_store_pair = false;
+                for (0..m.num_stores) |sk| {
+                    if (sk != si and UnitStrideAddr.identical(m.stores[sk].addr, lb)) {
+                        covered_by_store_pair = true;
+                        break;
+                    }
+                }
+                if (covered_by_store_pair) continue;
+                if (isStaticAliasBase(sa) and isStaticAliasBase(lb)) {
+                    if (aa_opt) |aa| {
+                        if (isStoreLoadPairDisjoint(aa, sa.base, lb.base)) {
+                            stats.alias_checks_elided += 1;
+                            continue;
+                        }
+                    }
+                }
+                need_alias_check = true;
+            }
+        }
+
         if (need_alias_check) {
-            // Bound `rem <= max_safe_trips` so `byte_len = rem * elem_bytes` cannot overflow or exceed 2^60.
-            const max_trips: u64 = if (ptr_int_ty == .i64) (@as(u64, 1) << 56) else (@as(u64, 1) << 28);
-            const c_max = try func.addIconst(gpa, vec_check, ptr_int_ty, max_trips);
-            const safe_len = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = rem, .b = c_max } });
-            go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = safe_len } });
+            // Bound `rem <= max_safe_trips` so `byte_len = rem * stride_bytes` (up to `rem * 16`)
+            // cannot overflow `ptr_int_ty` or exceed half the address space.
+            const max_trips: u64 = if (ptr_int_ty == .i64) (@as(u64, 1) << 56) else (@as(u64, 1) << 27);
+            const c_max = try func.addIconst(gpa, alias_bb, ptr_int_ty, max_trips);
+            const safe_len = try func.appendInst(gpa, alias_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = rem, .b = c_max } });
+            alias_cond = try func.appendInst(gpa, alias_bb, .bit_and, .i1, .{ .bin = .{ .a = alias_cond, .b = safe_len } });
 
-            const c_sh: InstId = if (m.elem_shift > 0)
-                try func.addIconst(gpa, vec_check, ptr_int_ty, m.elem_shift)
-            else
-                .none;
-            const dst_byte_len: InstId = if (m.elem_shift > 0)
-                try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = rem, .b = c_sh } })
-            else
-                rem;
-            const dst_iv_bytes: InstId = if (m.elem_shift > 0)
-                try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = iv_in, .b = c_sh } })
-            else
-                iv_in;
+            // Cache `rem << shift` for each per-iteration byte stride (`1, 2, 4, 8, 16`).
+            var rem_lens: [5]InstId = .{ rem, .none, .none, .none, .none };
+            const getRemLen = struct {
+                fn get(g: Allocator, f: *Func, b: BlockId, r: InstId, pty: ScalarType, cache: *[5]InstId, stride_b: u32) Allocator.Error!InstId {
+                    const sh = strideShift(stride_b);
+                    if (cache[sh] != .none) return cache[sh];
+                    const c_sh = try f.addIconst(g, b, pty, sh);
+                    cache[sh] = try f.appendInst(g, b, .shl, pty, .{ .bin = .{ .a = r, .b = c_sh } });
+                    return cache[sh];
+                }
+            }.get;
 
-            const dst_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = m.store_addr.base, .b = dst_iv_bytes } });
-            var dst_start = try func.appendInst(gpa, vec_check, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = dst_ptr_start } });
-            if (m.store_addr.const_off != 0) {
-                const off_u: u64 = @bitCast(@as(i64, m.store_addr.const_off));
-                const mask: u64 = if (ptr_int_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
-                const c_off = try func.addIconst(gpa, vec_check, ptr_int_ty, off_u & mask);
-                dst_start = try func.appendInst(gpa, vec_check, .add, ptr_int_ty, .{ .bin = .{ .a = dst_start, .b = c_off } });
+            // Materialize lowest touched byte address & span (`rem * elem_bytes * stride_mult`) for each store once.
+            var store_los: [MAX_STORES]InstId = undefined;
+            var store_lens: [MAX_STORES]InstId = undefined;
+            for (0..m.num_stores) |si| {
+                const sa = m.stores[si].addr;
+                store_los[si] = try emitAddrRangeLoInt(gpa, func, alias_bb, m, sa, iv_wide, rem_m1, entry_params[0..num_hdr_params], hoisted_ptrs[0..m.num_hoisted_ptr_loads], ptr_int_ty);
+                store_lens[si] = try getRemLen(gpa, func, alias_bb, rem, ptr_int_ty, &rem_lens, sa.strideBytes());
             }
 
-            for (m.load_bases[0..m.num_load_bases]) |lb| {
-                const same_width = lb.elem_bytes == m.elem_bytes;
-                if (same_width and lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off) continue;
-                if (aa_opt) |aa| {
-                    if (isStoreLoadPairDisjoint(aa, m.store_addr.base, lb.base)) continue;
+            // 3a. Strict disjointness for every (store_i, store_k) pair (`i < k`).
+            for (0..m.num_stores) |si| {
+                const sa = m.stores[si].addr;
+                for (si + 1..m.num_stores) |sk| {
+                    const sb = m.stores[sk].addr;
+                    if (isStaticAliasBase(sa) and isStaticAliasBase(sb)) {
+                        if (aa_opt) |aa| {
+                            if (isStorePairDisjoint(aa, sa.base, sb.base)) continue;
+                        }
+                    }
+                    const pair_ok = try emitWrapFreeNoOverlap(gpa, func, alias_bb, ptr_int_ty, store_los[si], store_lens[si], store_los[sk], store_lens[sk], false);
+                    alias_cond = try func.appendInst(gpa, alias_bb, .bit_and, .i1, .{ .bin = .{ .a = alias_cond, .b = pair_ok } });
                 }
-                const lb_shift = elemShift(lb.elem_bytes);
-                const src_iv_bytes: InstId = if (same_width)
-                    dst_iv_bytes
-                else if (lb_shift > 0) blk: {
-                    const c_lsh = try func.addIconst(gpa, vec_check, ptr_int_ty, lb_shift);
-                    break :blk try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = iv_in, .b = c_lsh } });
-                } else iv_in;
-                const src_byte_len: InstId = if (same_width)
-                    dst_byte_len
-                else if (lb_shift > 0) blk: {
-                    const c_lsh = try func.addIconst(gpa, vec_check, ptr_int_ty, lb_shift);
-                    break :blk try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = rem, .b = c_lsh } });
-                } else rem;
+            }
 
-                const src_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = lb.base, .b = src_iv_bytes } });
-                var src_start = try func.appendInst(gpa, vec_check, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = src_ptr_start } });
-                if (lb.const_off != 0) {
-                    const off_u: u64 = @bitCast(@as(i64, lb.const_off));
-                    const mask: u64 = if (ptr_int_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
-                    const c_off = try func.addIconst(gpa, vec_check, ptr_int_ty, off_u & mask);
-                    src_start = try func.appendInst(gpa, vec_check, .add, ptr_int_ty, .{ .bin = .{ .a = src_start, .b = c_off } });
+            // 3b. No-overlap (or exact same-width & same-direction in-place) for every uncovered (store_i, load_j) pair.
+            // CRITICAL: mixed forward/reverse directions (`sa.stride_dir != lb.stride_dir`) MUST NOT set `allow_same`
+            // because in-place reversal `dst[i] = dst[len - 1 - i]` has loop-carried dependencies past the midpoint!
+            var load_los: [MAX_LOAD_BASES]InstId = @splat(.none);
+            var load_lens: [MAX_LOAD_BASES]InstId = @splat(.none);
+            for (0..m.num_stores) |si| {
+                const sa = m.stores[si].addr;
+                for (m.load_bases[0..m.num_load_bases], 0..) |lb, li| {
+                    if (UnitStrideAddr.identical(sa, lb)) continue;
+                    var covered_by_store_pair = false;
+                    for (0..m.num_stores) |sk| {
+                        if (sk != si and UnitStrideAddr.identical(m.stores[sk].addr, lb)) {
+                            covered_by_store_pair = true;
+                            break;
+                        }
+                    }
+                    if (covered_by_store_pair) continue;
+                    if (isStaticAliasBase(sa) and isStaticAliasBase(lb)) {
+                        if (aa_opt) |aa| {
+                            if (isStoreLoadPairDisjoint(aa, sa.base, lb.base)) continue;
+                        }
+                    }
+                    // Stride-2 interleaved stores MUST set `allow_same = false` (writing 2 elements
+                    // per iteration while reading 1 element would clobber future read positions!).
+                    const allow_same = sa.stride_mult == 1 and lb.elem_bytes == sa.elem_bytes and lb.stride_dir == sa.stride_dir;
+                    if (load_los[li] == .none) {
+                        load_los[li] = try emitAddrRangeLoInt(gpa, func, alias_bb, m, lb, iv_wide, rem_m1, entry_params[0..num_hdr_params], hoisted_ptrs[0..m.num_hoisted_ptr_loads], ptr_int_ty);
+                        load_lens[li] = try getRemLen(gpa, func, alias_bb, rem, ptr_int_ty, &rem_lens, lb.elem_bytes);
+                    }
+                    const pair_ok = try emitWrapFreeNoOverlap(gpa, func, alias_bb, ptr_int_ty, store_los[si], store_lens[si], load_los[li], load_lens[li], allow_same);
+                    alias_cond = try func.appendInst(gpa, alias_bb, .bit_and, .i1, .{ .bin = .{ .a = alias_cond, .b = pair_ok } });
                 }
-                // Wrap-free disjointness between `[dst_start, dst_start + dst_byte_len)` and
-                // `[src_start, src_start + src_byte_len)`:
-                //   `(src_start -% dst_start >= dst_byte_len) && (dst_start -% src_start >= src_byte_len)`.
-                // In-place `dst_start == src_start` is also safe ONLY when `lb.elem_bytes == m.elem_bytes`.
-                const d1 = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = src_start, .b = dst_start } });
-                const d2 = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = dst_start, .b = src_start } });
-                const ok1 = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d1, .b = dst_byte_len } });
-                const ok2 = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d2, .b = src_byte_len } });
-                const disj = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = ok1, .b = ok2 } });
-                const pair_ok: InstId = if (same_width) blk: {
-                    const same = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = dst_start, .b = src_start } });
-                    break :blk try func.appendInst(gpa, vec_check, .bit_or, .i1, .{ .bin = .{ .a = same, .b = disj } });
-                } else disj;
-                go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = pair_ok } });
+            }
+
+            // 3c. Strict disjointness between EVERY store range and EVERY hoisted pointer-table slot
+            // `[table_ptr + table_off, table_ptr + table_off + ptr_bytes)` so no store can clobber
+            // any hoisted base pointer (`in[0]`, `out[0]`, ...) during the vectorized iterations.
+            if (m.num_hoisted_ptr_loads > 0) {
+                const ptr_bytes: u64 = func.target.ptr_bits / 8;
+                const c_ptr_bytes = try func.addIconst(gpa, alias_bb, ptr_int_ty, ptr_bytes);
+                const ptr_mask: u64 = if (ptr_int_ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+                for (m.hoisted_ptr_loads[0..m.num_hoisted_ptr_loads]) |hpl| {
+                    var slot_int = try func.appendInst(gpa, alias_bb, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = hpl.table_ptr } });
+                    if (hpl.table_off != 0) {
+                        const off_u: u64 = @bitCast(@as(i64, hpl.table_off));
+                        const c_off = try func.addIconst(gpa, alias_bb, ptr_int_ty, off_u & ptr_mask);
+                        slot_int = try func.appendInst(gpa, alias_bb, .add, ptr_int_ty, .{ .bin = .{ .a = slot_int, .b = c_off } });
+                    }
+                    for (0..m.num_stores) |si| {
+                        const pair_ok = try emitWrapFreeNoOverlap(gpa, func, alias_bb, ptr_int_ty, store_los[si], store_lens[si], slot_int, c_ptr_bytes, false);
+                        alias_cond = try func.appendInst(gpa, alias_bb, .bit_and, .i1, .{ .bin = .{ .a = alias_cond, .b = pair_ok } });
+                    }
+                }
             }
         }
     }
-    _ = try func.addBrIf(gpa, vec_check, go_vec, vec_pre, &.{}, m.header, entry_params[0..num_hdr_params]);
+    _ = try func.addBrIf(gpa, alias_bb, alias_cond, vec_pre, &.{}, m.header, entry_params[0..num_hdr_params]);
 
-    // 4. `vec_pre`: hoist all scalar broadcasts (`vsplat`) once for both unrolled & cleanup vector loops.
+    // 4. `vec_pre`: hoist all scalar broadcasts (`vsplat`) and uniform shift-count regs once
+    //    for both unrolled & cleanup vector loops.
     var splat_cache: SplatCache = .empty;
     defer splat_cache.deinit(gpa);
+    var shift_cnt_cache: SplatCache = .empty;
+    defer shift_cnt_cache.deinit(gpa);
+    var const_splats: ConstSplatCache = .empty;
+    defer const_splats.deinit(gpa);
     switch (m.kind) {
         .reduction => {
-            for (m.reductions[0..m.num_reductions]) |red| {
-                try collectSplats(gpa, func, vec_pre, &splat_cache, m, red.rhs_expr, vec_ty, vec_cfg);
+            if (dotprod_match == null) {
+                for (m.reductions[0..m.num_reductions]) |red| {
+                    try collectSplats(gpa, func, vec_pre, &splat_cache, &shift_cnt_cache, &const_splats, m, red.rhs_expr, vec_ty, vec_cfg);
+                }
             }
         },
         .store_map => {
-            try collectSplats(gpa, func, vec_pre, &splat_cache, m, m.store_val, vec_ty, vec_cfg);
+            for (m.stores[0..m.num_stores]) |st| {
+                if (st.sat_narrow) |sn| {
+                    try collectSatI16OperandSplats(gpa, func, vec_pre, &splat_cache, &shift_cnt_cache, &const_splats, m, sn.a, vec_ty, vec_cfg);
+                    try collectSatI16OperandSplats(gpa, func, vec_pre, &splat_cache, &shift_cnt_cache, &const_splats, m, sn.b, vec_ty, vec_cfg);
+                    for ([_]i16{ sn.lo, sn.hi }) |bound| {
+                        const b_u16: u16 = @bitCast(bound);
+                        const b_key: u32 = 0x10000 | @as(u32, b_u16);
+                        if (!const_splats.contains(b_key)) {
+                            const sp: InstId = if (bound == 0)
+                                try func.appendInst(gpa, vec_pre, .vzero, vec_ty, .{ .none = {} })
+                            else blk_sp: {
+                                const c = try func.addIconst(gpa, vec_pre, .i16, b_u16);
+                                break :blk_sp try func.appendInst(gpa, vec_pre, .vsplat, vec_ty, .{
+                                    .vsplat = .{ .elem = .i16, .a = c },
+                                });
+                            };
+                            try const_splats.put(gpa, b_key, sp);
+                        }
+                    }
+                    continue;
+                }
+                const trunc_bits = storeImplicitTruncBits(m, st);
+                const val_ids = [2]InstId{ st.val_id, st.odd_val_id };
+                for (val_ids) |vid| {
+                    if (vid == .none) continue;
+                    if (trunc_bits != 0) {
+                        if (matchBitmaskClamp(func, vid, trunc_bits, vec_cfg)) |cm| {
+                            try collectSplats(gpa, func, vec_pre, &splat_cache, &shift_cnt_cache, &const_splats, m, cm.x, vec_ty, vec_cfg);
+                            try hoistClampBoundSplats(gpa, func, vec_pre, &const_splats, cm.max_val, vec_ty);
+                            continue;
+                        }
+                    }
+                    try collectSplats(gpa, func, vec_pre, &splat_cache, &shift_cnt_cache, &const_splats, m, vid, vec_ty, vec_cfg);
+                }
+            }
         },
         .slp_accum => unreachable,
     }
@@ -2476,8 +5479,8 @@ fn vectorizeLoop(
         2 => 2,
         else => 1,
     };
-    const splat_count: u32 = @intCast(splat_cache.count());
-    const avail_vec_regs: u32 = if (splat_count < 12) 12 - splat_count else 1;
+    const hoisted_vec_regs: u32 = @intCast(splat_cache.count() + shift_cnt_cache.count() + const_splats.count());
+    const avail_vec_regs: u32 = if (hoisted_vec_regs < 12) 12 - hoisted_vec_regs else 1;
     const uf: u32 = switch (m.kind) {
         .reduction => blk: {
             const base_uf: u32 = if (m.num_reductions == 1)
@@ -2491,14 +5494,35 @@ fn vectorizeLoop(
             if (base_uf >= 2 and max_by_regs >= 2) break :blk 2;
             break :blk 1;
         },
-        .store_map => if (m.num_load_bases <= 2 and splat_count <= 4) @min(cfg_uf, 2) else 1,
+        .store_map => blk: {
+            const max_map_uf: u32 = @min(cfg_uf, @as(u32, vec_cfg.store_map_max_unroll));
+            // Avoid dead unrolled stages when a constant bound is already smaller than `uf * lanes`.
+            if (m.num_stores == 1 and m.num_load_bases <= 2 and hoisted_vec_regs <= 4) {
+                var target_uf: u32 = max_map_uf;
+                if (known_limit_const) |lc| {
+                    if (lc > 0) {
+                        if (lc < @as(u64, lanes) * 2) break :blk 1;
+                        if (target_uf >= 4 and lc < @as(u64, lanes) * 4) target_uf = 2;
+                    }
+                }
+                break :blk target_uf;
+            }
+            if (m.num_stores == 2 and m.num_load_bases <= 2 and hoisted_vec_regs <= 2) {
+                if (known_limit_const) |lc| {
+                    if (lc > 0 and lc < @as(u64, lanes) * 2) break :blk 1;
+                }
+                break :blk @min(cfg_uf, 2);
+            }
+            break :blk 1;
+        },
         .slp_accum => unreachable,
     };
 
+    const hoisted_slice = hoisted_ptrs[0..m.num_hoisted_ptr_loads];
     if (uf > 1) {
         const vec_u_init = try func.addBlock(gpa);
         const vec1_disp = try func.addBlock(gpa);
-        var disp_params: [1 + MAX_REDUCTIONS]InstId = undefined;
+        var disp_params: [MAX_HDR_PARAMS]InstId = undefined;
         for (0..num_hdr_params) |pi| {
             disp_params[pi] = try func.addBlockParam(gpa, vec1_disp, hdr_param_tys[pi]);
         }
@@ -2515,19 +5539,36 @@ fn vectorizeLoop(
             lanes,
             uf,
             vec_cfg,
+            dotprod_match,
             &splat_cache,
+            &shift_cnt_cache,
+            &const_splats,
             vec_u_init,
             vec1_disp,
-            iv_in,
-            limit_val,
+            iv_wide,
             rem,
             entry_params[0..num_hdr_params],
+            hoisted_slice,
         );
 
         // 1x vector cleanup dispatch -> 1x vector loop -> original scalar `header`!
         const vec1_init = try func.addBlock(gpa);
         const iv_mid = disp_params[m.iv_param_idx];
-        const rem1 = try func.appendInst(gpa, vec1_disp, .sub, ptr_int_ty, .{ .bin = .{ .a = limit_val, .b = iv_mid } });
+        var iv_mid_wide: InstId = .none;
+        const rem1: InstId = switch (m.iv_kind) {
+            .unsigned_lt => blk: {
+                iv_mid_wide = if (m.iv_ty == ptr_int_ty) iv_mid else try func.appendInst(gpa, vec1_disp, .zext, ptr_int_ty, .{ .un = .{ .a = iv_mid } });
+                break :blk try func.appendInst(gpa, vec1_disp, .sub, ptr_int_ty, .{ .bin = .{ .a = limit_wide, .b = iv_mid_wide } });
+            },
+            .signed_lt => blk: {
+                iv_mid_wide = if (m.iv_ty == ptr_int_ty) iv_mid else try func.appendInst(gpa, vec1_disp, .sext, ptr_int_ty, .{ .un = .{ .a = iv_mid } });
+                break :blk try func.appendInst(gpa, vec1_disp, .sub, ptr_int_ty, .{ .bin = .{ .a = limit_wide, .b = iv_mid_wide } });
+            },
+            .countdown_ne_zero => blk: {
+                iv_mid_wide = try func.addIconst(gpa, vec1_disp, ptr_int_ty, 0);
+                break :blk if (m.iv_ty == ptr_int_ty) iv_mid else try func.appendInst(gpa, vec1_disp, .zext, ptr_int_ty, .{ .un = .{ .a = iv_mid } });
+            },
+        };
         const c_lanes1 = try func.addIconst(gpa, vec1_disp, ptr_int_ty, lanes);
         const enough_1 = try func.appendInst(gpa, vec1_disp, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = rem1, .b = c_lanes1 } });
         _ = try func.addBrIf(gpa, vec1_disp, enough_1, vec1_init, &.{}, m.header, disp_params[0..num_hdr_params]);
@@ -2540,13 +5581,16 @@ fn vectorizeLoop(
             lanes,
             1,
             vec_cfg,
+            dotprod_match,
             &splat_cache,
+            &shift_cnt_cache,
+            &const_splats,
             vec1_init,
             m.header,
-            iv_mid,
-            limit_val,
+            iv_mid_wide,
             rem1,
             disp_params[0..num_hdr_params],
+            hoisted_slice,
         );
     } else {
         try emitVecLoopStage(
@@ -2557,13 +5601,16 @@ fn vectorizeLoop(
             lanes,
             1,
             vec_cfg,
+            dotprod_match,
             &splat_cache,
+            &shift_cnt_cache,
+            &const_splats,
             vec_pre,
             m.header,
-            iv_in,
-            limit_val,
+            iv_wide,
             rem,
             entry_params[0..num_hdr_params],
+            hoisted_slice,
         );
     }
 }
@@ -2663,14 +5710,6 @@ const FastArmLoop = struct {
     num_exit_args: u8 = 0,
     exit_args: [MAX_FAST_ARM_EXIT_ARGS]ExitArgKind = undefined,
 };
-
-/// Masks `val` to the low bit width of integer type `ty` so emitted `iconst` values
-/// always satisfy `verify.zig`'s immediate range invariant.
-fn maskIntToType(val: u64, ty: ScalarType, target: ir.TargetConfig) u64 {
-    const bits = ty.bitSize(target);
-    if (bits >= 64) return val;
-    return val & ((@as(u64, 1) << @intCast(bits)) - 1);
-}
 
 /// Extracts a normalized unsigned predicate term testing `byte_val` against an `i8` constant
 /// (any unsigned ordering or `ne`) or a dominating loop-invariant `i8` register (`ne` only),
@@ -2837,7 +5876,7 @@ fn matchFastParamStep(
     else
         return null;
     const step_raw = getConstInt(func, c_id) orelse return null;
-    return maskIntToType(step_raw, p_ty, func.target);
+    return eval.maskBits(step_raw, p_ty.bitSize(func.target));
 }
 
 /// Returns true iff `[base_ptr, base_ptr + limit_id)` is proven dereferenceable from a
@@ -3534,7 +6573,7 @@ fn vectorizeFastArmLoop(
     vec_cfg: VecConfig,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
-    const vec_bytes: u32 = vec_cfg.vec_bytes;
+    const vec_bytes: u32 = @min(vec_cfg.vec_bytes, 32);
     const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
     const num_params: usize = m.num_params;
 
@@ -3773,7 +6812,7 @@ fn vectorizeFastArmLoop(
     for (0..num_updated) |ui| {
         const pidx = upd_param_idx[ui];
         const ty = hdr_param_tys[pidx];
-        const delta = maskIntToType(vec_bytes *% m.params[pidx].step, ty, func.target);
+        const delta = eval.maskBits(vec_bytes *% m.params[pidx].step, ty.bitSize(func.target));
         step_deltas[ui] = if (ty == ptr_int_ty and delta == vec_bytes)
             c_w
         else
@@ -3879,7 +6918,7 @@ fn vectorizeFastArmLoop(
                 else => unreachable,
             };
             const step = m.params[pi].step;
-            const neg1 = maskIntToType(@bitCast(@as(i64, -1)), ty, func.target);
+            const neg1 = eval.maskBits(@bitCast(@as(i64, -1)), ty.bitSize(func.target));
             partial_resume_args[pi] = if (step == 1)
                 try func.appendInst(gpa, vec_mismatch, .add, ty, .{ .bin = .{ .a = vec_params[ui], .b = skip_ty } })
             else if (step == neg1)
@@ -4038,7 +7077,7 @@ fn areCopyRunsProvablyDisjoint(
 /// BLAKE3/SHA/serialization prologues) into wide unaligned `v256`/`v128` `load` + `store`
 /// pairs. Leaves any `< 16`-byte tail and any potentially aliasing run untouched.
 pub fn coalesceContiguousCopies(gpa: Allocator, func: *Func, vec_bytes: u8) Allocator.Error!u32 {
-    if (vec_bytes != 16 and vec_bytes != 32) return 0;
+    if (vec_bytes != 16 and vec_bytes != 32 and vec_bytes != 64) return 0;
     const n_insts = func.insts.items.len;
     if (n_insts < 4) return 0;
 
@@ -4263,8 +7302,8 @@ pub fn coalesceContiguousCopies(gpa: Allocator, func: *Func, vec_bytes: u8) Allo
                 var off: u32 = 0;
                 while (off < rep.aligned_bytes) {
                     const rem = rep.aligned_bytes - off;
-                    const chunk: u32 = if (rem >= 32 and vec_bytes == 32) 32 else 16;
-                    const vty: ScalarType = if (chunk == 32) .v256 else .v128;
+                    const chunk: u32 = if (rem >= 64 and vec_bytes == 64) 64 else if (rem >= 32 and vec_bytes >= 32) 32 else 16;
+                    const vty: ScalarType = if (chunk == 64) .v512 else if (chunk == 32) .v256 else .v128;
                     const vld = try func.appendInst(gpa, bid, .load, vty, .{
                         .load = .{
                             .ptr = rep.src_base,

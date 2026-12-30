@@ -10,6 +10,7 @@ const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 
+const air_rewrite = @import("air_rewrite.zig");
 const air_walk = @import("air_walk.zig");
 const fold = @import("fold.zig");
 const inline_pass = @import("inline.zig");
@@ -541,12 +542,73 @@ const UnrollCtx = struct {
                     };
                     if (!ok_ty) return false;
                     data_stores += 1;
-                    if (data_stores > 1) return false;
+                    // Allow 1 or 2 stores so stride-2 AoS interleave stores (`dst[2*i]=a[i]; dst[2*i+1]=b[i]`)
+                    // defer to `zest_ssa/vec_loop.zig` (`vinterleave_lo`/`hi` -> NEON `ZIP1`/`ZIP2`, x86 `PUNPCK`).
+                    if (data_stores > 2) return false;
                 },
                 else => {},
             }
         }
-        return data_stores == 1;
+        return data_stores >= 1;
+    }
+
+    /// Returns true when `iter_body` is a branchless, call-free, single-reduction-store loop
+    /// (e.g. `i8`/`u8`/`i16`/`i32` dot products or fused arithmetic reductions) that should
+    /// defer to `zest_ssa/vec_loop.zig` (4x-unrolled `SDOT`/`UDOT`/NEON/AVX2) rather than
+    /// getting 4x-scalar-unrolled at AIR level first.
+    fn isSimpleVectorizableReductionLoop(
+        uctx: *const UnrollCtx,
+        inc_store: Air.Inst.Index,
+        red: ReductionInfo,
+        iter_body: []const Air.Inst.Index,
+    ) bool {
+        const zcu = uctx.zcu;
+        const tags = uctx.air.instructions.items(.tag);
+        const elem_ty = red.elem_ty;
+        const ok_elem = switch (elem_ty.zigTypeTag(zcu)) {
+            .int => blk: {
+                const b = elem_ty.intInfo(zcu).bits;
+                break :blk b == 8 or b == 16 or b == 32 or b == 64;
+            },
+            .float => blk: {
+                const b = elem_ty.floatBits(zcu.getTarget());
+                break :blk b == 32 or b == 64;
+            },
+            else => false,
+        };
+        if (!ok_elem) return false;
+
+        for (iter_body) |inst| {
+            if (inst == inc_store or inst == red.acc_store) continue;
+            switch (tags[@backingInt(inst)]) {
+                .cond_br,
+                .switch_br,
+                .loop_switch_br,
+                .block,
+                .dbg_inline_block,
+                .call,
+                .call_always_tail,
+                .call_never_tail,
+                .call_never_inline,
+                .store,
+                .store_safe,
+                .div_float,
+                .div_float_optimized,
+                .div_trunc,
+                .div_trunc_optimized,
+                .div_floor,
+                .div_floor_optimized,
+                .div_exact,
+                .div_exact_optimized,
+                .rem,
+                .rem_optimized,
+                .mod,
+                .mod_optimized,
+                => return false,
+                else => {},
+            }
+        }
+        return true;
     }
 
     fn bodyHasNoStoresOrCalls(uctx: *const UnrollCtx, body: []const Air.Inst.Index) bool {
@@ -972,10 +1034,6 @@ const UnrollCtx = struct {
         }
     }
 
-    fn isDbgNoop(tag: Air.Inst.Tag) bool {
-        return tag == .dbg_stmt or tag == .dbg_empty_stmt;
-    }
-
     fn isPureHeaderOp(tag: Air.Inst.Tag) bool {
         return switch (tag) {
             .slice_len, .agg_field_val, .int_cast, .trunc, .bit_cast, .ptr_cast => true,
@@ -1022,7 +1080,7 @@ const UnrollCtx = struct {
                 vctx.ok = false;
                 return;
             }
-            if (!isDbgNoop(tag) and tag != .dbg_var_val and tag != .dbg_var_ptr and tag != .dbg_arg_inline) {
+            if (!air_rewrite.isDbgNoop(tag)) {
                 vctx.inst_count += 1;
                 if (vctx.inst_count > MAX_UNROLL_BODY_INSTS) {
                     vctx.ok = false;
@@ -1163,7 +1221,7 @@ const UnrollCtx = struct {
         var lp_opt: ?Air.Inst.Index = null;
         for (outer_body) |inst| {
             const t = tags[@backingInt(inst)];
-            if (isDbgNoop(t)) continue;
+            if (air_rewrite.isDbgOnly(t)) continue;
             if (lp_opt != null or t != .loop) return false;
             lp_opt = inst;
         }
@@ -1186,7 +1244,7 @@ const UnrollCtx = struct {
             var idx_scan = lp_body.len;
             while (idx_scan > 0) {
                 idx_scan -= 1;
-                if (!isDbgNoop(tags[@backingInt(lp_body[idx_scan])])) {
+                if (!air_rewrite.isDbgOnly(tags[@backingInt(lp_body[idx_scan])])) {
                     last_non_dbg_pos = idx_scan;
                     break;
                 }
@@ -1248,7 +1306,7 @@ const UnrollCtx = struct {
             var found_exit = false;
             for (cb.else_body) |inst| {
                 const t = tags[@backingInt(inst)];
-                if (isDbgNoop(t)) continue;
+                if (air_rewrite.isDbgOnly(t)) continue;
                 if (found_exit or t != .br) return false;
                 const br = datas[@backingInt(inst)].br;
                 if (br.block_inst != outer_blk or br.operand != .void_value) return false;
@@ -1312,7 +1370,7 @@ const UnrollCtx = struct {
 
         for (header_insts) |h| {
             const ht = tags[@backingInt(h)];
-            if (isDbgNoop(ht)) continue;
+            if (air_rewrite.isDbgOnly(ht)) continue;
             if (h == cond_idx) {
                 try header_forbidden.append(uctx.gpa, h);
                 continue;
@@ -1387,7 +1445,7 @@ const UnrollCtx = struct {
         while (ri > 0) {
             ri -= 1;
             const inst = iter_body[ri];
-            if (isDbgNoop(tags[@backingInt(inst)])) continue;
+            if (air_rewrite.isDbgOnly(tags[@backingInt(inst)])) continue;
             inc_store_opt = inst;
             break;
         }
@@ -1449,7 +1507,7 @@ const UnrollCtx = struct {
             defer new_outer_body.deinit(uctx.gpa);
 
             for (bound_setup.items) |h| {
-                const new_h = try uctx.appendInst(uctx.air_instructions.items(.tag)[@backingInt(h)], undefined);
+                const new_h = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, uctx.air_instructions.items(.tag)[@backingInt(h)], undefined);
                 base_map[@backingInt(h)] = new_h.toRef();
                 const new_data = try uctx.cloneInstData(h, base_map, &.{}, null, undefined, null);
                 uctx.air_instructions.items(.data)[@backingInt(new_h)] = new_data;
@@ -1472,10 +1530,10 @@ const UnrollCtx = struct {
                 try uctx.cloneBody(iter_body_copy, copy_map, &new_outer_body);
             }
 
-            const exit_br = try uctx.appendInst(.br, .{ .br = .{ .block_inst = outer_blk, .operand = .void_value } });
+            const exit_br = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .br, .{ .br = .{ .block_inst = outer_blk, .operand = .void_value } });
             try new_outer_body.append(uctx.gpa, exit_br);
 
-            const new_outer_payload = try uctx.appendBlockExtra(new_outer_body.items);
+            const new_outer_payload = try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, new_outer_body.items);
             uctx.air_instructions.items(.data)[@backingInt(outer_blk)].ty_pl.payload = new_outer_payload;
             uctx.air.instructions = uctx.air_instructions.slice();
             return true;
@@ -1505,6 +1563,9 @@ const UnrollCtx = struct {
             target.cpu.has(.aarch64, .neon);
         if (ssa_enabled and (target.cpu.arch == .x86_64 or is_aarch64_neon)) {
             if (vec_red_opt != null) return false;
+            if (num_reds == 1 and uctx.isSimpleVectorizableReductionLoop(inc_store, reds[0], iter_body_copy)) {
+                return false;
+            }
             if (num_reds == 0 and uctx.isSimpleElementwiseStoreLoop(i_alloc, inc_store, iter_body_copy)) {
                 return false;
             }
@@ -1523,7 +1584,7 @@ const UnrollCtx = struct {
 
         // 1. Clone any pure loop-invariant `bound_setup` instructions before `guard_blk`.
         for (bound_setup.items) |h| {
-            const new_h = try uctx.appendInst(uctx.air_instructions.items(.tag)[@backingInt(h)], undefined);
+            const new_h = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, uctx.air_instructions.items(.tag)[@backingInt(h)], undefined);
             base_map[@backingInt(h)] = new_h.toRef();
             const new_data = try uctx.cloneInstData(h, base_map, &.{}, null, undefined, null);
             uctx.air_instructions.items(.data)[@backingInt(new_h)] = new_data;
@@ -1535,28 +1596,28 @@ const UnrollCtx = struct {
         const const_4 = try uctx.pt.intRef(bound_ty, @as(u64, UNROLL_FACTOR));
         const const_3 = try uctx.pt.intRef(bound_ty, @as(u64, UNROLL_FACTOR - 1));
 
-        const has_4_idx = try uctx.appendInst(.cmp_gte, .{ .bin_op = .{ .lhs = pre_bound_ref, .rhs = const_4 } });
+        const has_4_idx = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .cmp_gte, .{ .bin_op = .{ .lhs = pre_bound_ref, .rhs = const_4 } });
         try new_outer_body.append(uctx.gpa, has_4_idx);
 
         // 3. Allocate structural instructions for the guard block & unrolled loop.
-        const guard_blk = try uctx.appendInst(.block, .{ .ty_pl = .{ .ty = .void, .payload = undefined } });
-        const guard_cb = try uctx.appendInst(.cond_br, undefined);
-        const guard_else_br = try uctx.appendInst(.br, .{ .br = .{ .block_inst = guard_blk, .operand = .void_value } });
+        const guard_blk = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .block, .{ .ty_pl = .{ .ty = .void, .payload = undefined } });
+        const guard_cb = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .cond_br, undefined);
+        const guard_else_br = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .br, .{ .br = .{ .block_inst = guard_blk, .operand = .void_value } });
 
-        const limit_idx = try uctx.appendInst(.sub, .{ .bin_op = .{ .lhs = pre_bound_ref, .rhs = const_3 } });
-        const unroll_lp = try uctx.appendInst(.loop, .{ .ty_pl = .{ .ty = .noreturn, .payload = undefined } });
-        const unroll_cond_blk = try uctx.appendInst(.block, .{ .ty_pl = .{ .ty = .void, .payload = undefined } });
-        const ui_idx = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = counter_ty, .operand = i_alloc.toRef() } });
+        const limit_idx = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .sub, .{ .bin_op = .{ .lhs = pre_bound_ref, .rhs = const_3 } });
+        const unroll_lp = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .loop, .{ .ty_pl = .{ .ty = .noreturn, .payload = undefined } });
+        const unroll_cond_blk = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .block, .{ .ty_pl = .{ .ty = .void, .payload = undefined } });
+        const ui_idx = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = counter_ty, .operand = i_alloc.toRef() } });
         const ui_cast_opt: ?Air.Inst.Index = if (counter_ty.toIntern() != bound_ty.toIntern())
-            try uctx.appendInst(.bit_cast, .{ .ty_op = .{ .ty = bound_ty, .operand = ui_idx.toRef() } })
+            try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .bit_cast, .{ .ty_op = .{ .ty = bound_ty, .operand = ui_idx.toRef() } })
         else
             null;
         const ui_cmp_ref = if (ui_cast_opt) |c| c.toRef() else ui_idx.toRef();
-        const ucond_idx = try uctx.appendInst(.cmp_lt, .{ .bin_op = .{ .lhs = ui_cmp_ref, .rhs = limit_idx.toRef() } });
-        const unroll_cb = try uctx.appendInst(.cond_br, undefined);
-        const unroll_cont_br = try uctx.appendInst(.br, .{ .br = .{ .block_inst = unroll_cond_blk, .operand = .void_value } });
-        const unroll_exit_br = try uctx.appendInst(.br, .{ .br = .{ .block_inst = guard_blk, .operand = .void_value } });
-        const unroll_rep = try uctx.appendInst(.repeat, .{ .repeat = .{ .loop_inst = unroll_lp } });
+        const ucond_idx = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .cmp_lt, .{ .bin_op = .{ .lhs = ui_cmp_ref, .rhs = limit_idx.toRef() } });
+        const unroll_cb = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .cond_br, undefined);
+        const unroll_cont_br = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .br, .{ .br = .{ .block_inst = unroll_cond_blk, .operand = .void_value } });
+        const unroll_exit_br = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .br, .{ .br = .{ .block_inst = guard_blk, .operand = .void_value } });
+        const unroll_rep = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .repeat, .{ .repeat = .{ .loop_inst = unroll_lp } });
 
         // 4. Either emit a SIMD `@Vector(4, T)` reduction main loop, or clone `iter_body_copy` 4 times.
         var unroll_then_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
@@ -1597,11 +1658,11 @@ const UnrollCtx = struct {
                 else => unreachable,
             };
 
-            const vec_acc_alloc = try uctx.appendInst(.alloc, .{ .ty = vec_alloc_ptr_ty });
+            const vec_acc_alloc = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .alloc, .{ .ty = vec_alloc_ptr_ty });
             try new_outer_body.append(uctx.gpa, vec_acc_alloc);
 
-            const splat_init = try uctx.appendInst(.splat, .{ .ty_op = .{ .ty = vec_ty, .operand = identity_ref } });
-            const init_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = vec_acc_alloc.toRef(), .rhs = splat_init.toRef() } });
+            const splat_init = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .splat, .{ .ty_op = .{ .ty = vec_ty, .operand = identity_ref } });
+            const init_st = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .store, .{ .bin_op = .{ .lhs = vec_acc_alloc.toRef(), .rhs = splat_init.toRef() } });
             try guard_then_body.appendSlice(uctx.gpa, &.{ splat_init, init_st, limit_idx });
 
             // Compute loop-invariant base many-pointer once before `unroll_lp`!
@@ -1609,7 +1670,7 @@ const UnrollCtx = struct {
             var base_many_ty: Type = undefined;
             if (vred.base_ty.ptrSize(zcu) == .slice) {
                 const slice_val_ref: Air.Inst.Ref = if (vred.base_alloc) |sa| blk: {
-                    const s_ld = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vred.base_ty, .operand = sa.toRef() } });
+                    const s_ld = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = vred.base_ty, .operand = sa.toRef() } });
                     try guard_then_body.append(uctx.gpa, s_ld);
                     break :blk s_ld.toRef();
                 } else remapRefKeepOuter(base_map, vred.base_ref);
@@ -1623,13 +1684,13 @@ const UnrollCtx = struct {
                         .alignment = pinfo.flags.alignment,
                     },
                 });
-                const sp_inst = try uctx.appendInst(.slice_ptr, .{ .ty_op = .{ .ty = base_many_ty, .operand = slice_val_ref } });
+                const sp_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .slice_ptr, .{ .ty_op = .{ .ty = base_many_ty, .operand = slice_val_ref } });
                 try guard_then_body.append(uctx.gpa, sp_inst);
                 base_many_ref = sp_inst.toRef();
             } else {
                 base_many_ty = vred.base_ty;
                 base_many_ref = if (vred.base_alloc) |sa| blk: {
-                    const p_ld = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vred.base_ty, .operand = sa.toRef() } });
+                    const p_ld = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = vred.base_ty, .operand = sa.toRef() } });
                     try guard_then_body.append(uctx.gpa, p_ld);
                     break :blk p_ld.toRef();
                 } else remapRefKeepOuter(base_map, vred.base_ref);
@@ -1638,32 +1699,32 @@ const UnrollCtx = struct {
 
             // Vectorized loop body: load 4 contiguous elements, fold into `vec_acc_alloc`, advance `i += 4`.
             const idx_usize_ref: Air.Inst.Ref = if (counter_ty.toIntern() != .usize_type) blk: {
-                const ic = try uctx.appendInst(.int_cast, .{ .ty_op = .{ .ty = Type.usize, .operand = ui_idx.toRef() } });
+                const ic = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .int_cast, .{ .ty_op = .{ .ty = Type.usize, .operand = ui_idx.toRef() } });
                 try unroll_then_body.append(uctx.gpa, ic);
                 break :blk ic.toRef();
             } else ui_idx.toRef();
 
             const ep_payload: u32 = @intCast(uctx.air.extra.items.len);
             try uctx.air.extra.appendSlice(uctx.gpa, &.{ @backingInt(base_many_ref), @backingInt(idx_usize_ref) });
-            const ep_inst = try uctx.appendInst(.ptr_add, .{ .ty_pl = .{ .ty = base_many_ty, .payload = ep_payload } });
-            const vp_inst = try uctx.appendInst(.ptr_cast, .{ .ty_op = .{ .ty = vec_load_ptr_ty, .operand = ep_inst.toRef() } });
-            const vval_inst = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vec_ty, .operand = vp_inst.toRef() } });
-            const vacc_inst = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vec_ty, .operand = vec_acc_alloc.toRef() } });
-            const vnext_inst = try uctx.appendInst(vred.red.op_tag, .{ .bin_op = .{ .lhs = vacc_inst.toRef(), .rhs = vval_inst.toRef() } });
-            const vst_inst = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = vec_acc_alloc.toRef(), .rhs = vnext_inst.toRef() } });
+            const ep_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .ptr_add, .{ .ty_pl = .{ .ty = base_many_ty, .payload = ep_payload } });
+            const vp_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .ptr_cast, .{ .ty_op = .{ .ty = vec_load_ptr_ty, .operand = ep_inst.toRef() } });
+            const vval_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = vec_ty, .operand = vp_inst.toRef() } });
+            const vacc_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = vec_ty, .operand = vec_acc_alloc.toRef() } });
+            const vnext_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, vred.red.op_tag, .{ .bin_op = .{ .lhs = vacc_inst.toRef(), .rhs = vval_inst.toRef() } });
+            const vst_inst = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .store, .{ .bin_op = .{ .lhs = vec_acc_alloc.toRef(), .rhs = vnext_inst.toRef() } });
             const const_4_ctr = try uctx.pt.intRef(counter_ty, @as(u64, UNROLL_FACTOR));
-            const i_next = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
-            const i_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
+            const i_next = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
+            const i_st = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
             try unroll_then_body.appendSlice(uctx.gpa, &.{
                 ep_inst, vp_inst, vval_inst, vacc_inst, vnext_inst, vst_inst, i_next, i_st, unroll_cont_br,
             });
 
             // Loop exit: horizontal reduce `vec_acc_alloc` into `vred.red.alloc`!
-            const vfinal = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vec_ty, .operand = vec_acc_alloc.toRef() } });
-            const hred = try uctx.appendInst(.reduce, .{ .reduce = .{ .operand = vfinal.toRef(), .operation = reduce_op } });
-            const cur_acc = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = elem_ty, .operand = vred.red.alloc.toRef() } });
-            const new_acc = try uctx.appendInst(vred.red.op_tag, .{ .bin_op = .{ .lhs = cur_acc.toRef(), .rhs = hred.toRef() } });
-            const acc_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = vred.red.alloc.toRef(), .rhs = new_acc.toRef() } });
+            const vfinal = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = vec_ty, .operand = vec_acc_alloc.toRef() } });
+            const hred = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .reduce, .{ .reduce = .{ .operand = vfinal.toRef(), .operation = reduce_op } });
+            const cur_acc = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = elem_ty, .operand = vred.red.alloc.toRef() } });
+            const new_acc = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, vred.red.op_tag, .{ .bin_op = .{ .lhs = cur_acc.toRef(), .rhs = hred.toRef() } });
+            const acc_st = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .store, .{ .bin_op = .{ .lhs = vred.red.alloc.toRef(), .rhs = new_acc.toRef() } });
             try unroll_exit_body.appendSlice(uctx.gpa, &.{ vfinal, hred, cur_acc, new_acc, acc_st, unroll_exit_br });
         } else {
             const copy_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);
@@ -1678,7 +1739,7 @@ const UnrollCtx = struct {
                     ui_idx.toRef()
                 else blk: {
                     const k_ref = try uctx.pt.intRef(counter_ty, @as(u64, lane));
-                    const ik = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = k_ref } });
+                    const ik = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = k_ref } });
                     try unroll_then_body.append(uctx.gpa, ik);
                     break :blk ik.toRef();
                 };
@@ -1691,17 +1752,17 @@ const UnrollCtx = struct {
             }
 
             const const_4_ctr = try uctx.pt.intRef(counter_ty, @as(u64, UNROLL_FACTOR));
-            const i_next = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
-            const i_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
+            const i_next = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
+            const i_st = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
             try unroll_then_body.appendSlice(uctx.gpa, &.{ i_next, i_st });
 
             for (active_reds, 0..) |red, r_i| {
-                const t01 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][0], .rhs = lane_rhs[r_i][1] } });
-                const t23 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][2], .rhs = lane_rhs[r_i][3] } });
-                const t0123 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = t01.toRef(), .rhs = t23.toRef() } });
-                const cur = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = red.elem_ty, .operand = red.alloc.toRef() } });
-                const next = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = cur.toRef(), .rhs = t0123.toRef() } });
-                const st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = red.alloc.toRef(), .rhs = next.toRef() } });
+                const t01 = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][0], .rhs = lane_rhs[r_i][1] } });
+                const t23 = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][2], .rhs = lane_rhs[r_i][3] } });
+                const t0123 = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, red.op_tag, .{ .bin_op = .{ .lhs = t01.toRef(), .rhs = t23.toRef() } });
+                const cur = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .load, .{ .ty_op = .{ .ty = red.elem_ty, .operand = red.alloc.toRef() } });
+                const next = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, red.op_tag, .{ .bin_op = .{ .lhs = cur.toRef(), .rhs = t0123.toRef() } });
+                const st = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, .store, .{ .bin_op = .{ .lhs = red.alloc.toRef(), .rhs = next.toRef() } });
                 try unroll_then_body.appendSlice(uctx.gpa, &.{ t01, t23, t0123, cur, next, st });
             }
             try unroll_then_body.append(uctx.gpa, unroll_cont_br);
@@ -1716,12 +1777,12 @@ const UnrollCtx = struct {
         };
 
         const unroll_cond_payload = if (ui_cast_opt) |c|
-            try uctx.appendBlockExtra(&.{ ui_idx, c, ucond_idx, unroll_cb })
+            try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, &.{ ui_idx, c, ucond_idx, unroll_cb })
         else
-            try uctx.appendBlockExtra(&.{ ui_idx, ucond_idx, unroll_cb });
+            try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, &.{ ui_idx, ucond_idx, unroll_cb });
         uctx.air_instructions.items(.data)[@backingInt(unroll_cond_blk)].ty_pl.payload = unroll_cond_payload;
 
-        const unroll_lp_payload = try uctx.appendBlockExtra(&.{ unroll_cond_blk, unroll_rep });
+        const unroll_lp_payload = try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, &.{ unroll_cond_blk, unroll_rep });
         uctx.air_instructions.items(.data)[@backingInt(unroll_lp)].ty_pl.payload = unroll_lp_payload;
 
         const guard_cb_payload = try uctx.appendCondBrExtra(guard_then_body.items, &.{guard_else_br});
@@ -1729,31 +1790,16 @@ const UnrollCtx = struct {
             .pl_op = .{ .operand = has_4_idx.toRef(), .payload = guard_cb_payload },
         };
 
-        const guard_blk_payload = try uctx.appendBlockExtra(&.{guard_cb});
+        const guard_blk_payload = try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, &.{guard_cb});
         uctx.air_instructions.items(.data)[@backingInt(guard_blk)].ty_pl.payload = guard_blk_payload;
 
         try new_outer_body.append(uctx.gpa, guard_blk);
         try new_outer_body.append(uctx.gpa, lp); // Original scalar tail loop!
 
-        const new_outer_payload = try uctx.appendBlockExtra(new_outer_body.items);
+        const new_outer_payload = try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, new_outer_body.items);
         uctx.air_instructions.items(.data)[@backingInt(outer_blk)].ty_pl.payload = new_outer_payload;
         uctx.air.instructions = uctx.air_instructions.slice();
         return true;
-    }
-
-    fn appendInst(uctx: *UnrollCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
-        const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(uctx.air_instructions.len)));
-        try uctx.air_instructions.append(uctx.gpa, .{ .tag = tag, .data = data });
-        uctx.air.instructions = uctx.air_instructions.slice();
-        return idx;
-    }
-
-    fn appendBlockExtra(uctx: *UnrollCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-        const start: u32 = @intCast(uctx.air.extra.items.len);
-        try uctx.air.extra.ensureUnusedCapacity(uctx.gpa, 1 + body.len);
-        uctx.air.extra.appendAssumeCapacity(@intCast(body.len));
-        uctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-        return start;
     }
 
     fn appendCondBrExtra(
@@ -1832,7 +1878,7 @@ const UnrollCtx = struct {
                 else => {},
             }
             const new_tag: Air.Inst.Tag = if (ctag == .dbg_inline_block and !uctx.full_unroll_only) .block else ctag;
-            const new_idx = try uctx.appendInst(new_tag, undefined);
+            const new_idx = try air_rewrite.appendInst(uctx.gpa, uctx.air, &uctx.air_instructions, new_tag, undefined);
             inst_map[ci] = new_idx.toRef();
             uctx.air.instructions = uctx.air_instructions.slice();
             switch (ctag) {
@@ -1925,7 +1971,7 @@ const UnrollCtx = struct {
                 var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer nb.deinit(uctx.gpa);
                 try uctx.cloneBodySkipping(uctx.air.unwrapBlock(cinst).body, inst_map, &nb, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
-                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try uctx.appendBlockExtra(nb.items) } };
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, nb.items) } };
             },
             .dbg_inline_block => {
                 const orig_func = uctx.air.extraData(Air.DbgInlineBlock, cdata.ty_pl.payload).data.func;
@@ -1940,7 +1986,7 @@ const UnrollCtx = struct {
                     uctx.air.extra.appendSliceAssumeCapacity(@ptrCast(nb.items));
                     return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
                 }
-                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try uctx.appendBlockExtra(nb.items) } };
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try air_rewrite.appendBlockExtra(uctx.gpa, uctx.air, nb.items) } };
             },
             .call => {
                 const pl_op = cdata.pl_op;

@@ -1,13 +1,13 @@
-# Zest vs Upstream Zig 0.17.1 — 4-Pillar Benchmark & Demo Showcase
+# Zest vs Upstream Zig 0.17.1 — 3-Pillar Benchmark & Demo Showcase
 
-A reproducible, scientifically fair showcase comparing **Zest** (`ZestSSA` `-fno-llvm` backend + Core Zest static safety + `SimIo` DST + `zig translate-cpp`) against **Upstream Zig 0.17.1** (`LLVM` and `-fno-llvm` self-hosted).
+A reproducible, scientifically fair showcase comparing **Zest** (`ZestSSA` `-fno-llvm` backend + Core Zest static safety + `SimIo` DST) against **Upstream Zig 0.17.1** (`LLVM` and `-fno-llvm` self-hosted).
 
 ## Methodology & Fairness
 
 - **Identical source code, target CPU & optimization modes:** Pillar 1 compiles the exact same `benchmarks/kernels.zig` + `benchmarks/kernels_core.zig` with `-mcpu=native` and `-fstrip` under Upstream Zig (`LLVM` and `-fno-llvm`), Zest (`ZestSSA`), and Zest Core (`-fzest` applied to `kernels_core`), in both `ReleaseSafe` and `ReleaseFast`.
 - **Pure-compute timing:** All `mmap` allocations, page-faulting buffer initializations, and `munmap` teardowns happen strictly outside the timed region so every reported timing measures pure compute.
 - **Anti-DCE, anti-hoisting & bit-exact parity:** Every kernel mutates live input data per iteration (verified via `objdump` so LLVM cannot hoist repeated kernel calls out of loops) and folds its computation into a deterministic 64-bit checksum. `benchmarks/run_all.zig` hard-fails if any compiler or optimization mode disagrees on any of the 10 checksums.
-- **Clean project compile times (warm toolchain cache):** Global toolchain caches (`libcompiler_rt.a` for Zig/Zest, `libc++`/`libc++abi`/`libunwind` for `zig c++`, and the translator binary for `zig translate-cpp`) are pre-warmed once inside an isolated cache directory (never touching `~/.cache/zig`); each measured build runs against a freshly wiped local `--cache-dir` (median of 3 builds in full mode, 1 in `--quick`). Runtime measurements run 1 warmup followed by 5 timed runs (2 in `--quick`), reporting the median per kernel.
+- **Clean project compile times (warm toolchain cache):** Global toolchain caches (`libcompiler_rt.a` for Zig/Zest) are pre-warmed once inside an isolated cache directory (never touching `~/.cache/zig`); each measured build runs against a freshly wiped local `--cache-dir` (median of 3 builds in full mode, 1 in `--quick`). Runtime measurements run 1 warmup followed by 5 timed runs (2 in `--quick`), reporting the median per kernel.
 - **Loop vectorization disclosure:** Upstream Zig 0.17.1 ships with LLVM `LoopVectorization = false` (`llvm/llvm-project#186922`), whereas ZestSSA enables AVX2 loop vectorization out of the box. Accordingly, `ZestSSA` vs `LLVM` reflects out-of-the-box Zig 0.17.1 codegen (including loop vectorization on `saxpy_f32`/`matmul_f64`), while `Zest -fzest` vs `ZestSSA` isolates the incremental impact of static Core Zest `noalias`/immutability proofs.
 - **Honest reporting:** All 10 kernels, `-fstrip` and `.text` sizes, and areas where LLVM currently beats ZestSSA (`crc32_stream`, `sha256_bench`, `ReleaseFast` `dot_f64`, and ELF binary / `.text` code size) are reported verbatim without cherry-picking.
 
@@ -31,18 +31,17 @@ From the repository root (zero hardcoded paths; auto-discovers `./zest-out/bin/z
   --md-out results.md \
   --json-out results.json
 
-# Run selected pillar(s) (`kernels`, `safety`, `async`, or `cpp`)
+# Run selected pillar(s) (`kernels`, `safety`, or `async`)
 # Note: `--only async` does not require upstream Zig to be installed.
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig -- --only async
 ```
 
 ## Layout
 
-- [`run_all.zig`](run_all.zig) — Pure Zig/Zest 0.17.1 portable harness running all 4 pillars with strict parity, diagnostic, ELF `.text` sizing, and invariant assertions.
+- [`run_all.zig`](run_all.zig) — Pure Zig/Zest 0.17.1 portable harness running all 3 pillars with strict parity, diagnostic, ELF `.text` sizing, and invariant assertions.
 - [`kernels.zig`](kernels.zig) + [`kernels_core.zig`](kernels_core.zig) — Pillar 1: 10-kernel numerical & systems benchmark suite (100% Core-Zest-clean and stock Zig 0.17.1 compatible, pure-compute timed).
 - [`safety_showcase/`](safety_showcase/) — Pillar 2: 7 Zig memory/aliasing/uninit/data-race bugs that compile silently under upstream Zig 0.17.1 but fail statically under Zest `-fzest` (each asserted against its exact `zest.*` diagnostic), plus `08_async_leaked_future.zest` and runnable safe counterpart `09_safe_zest_counterpart.zest`.
 - [`async_simio_demo.zest`](async_simio_demo.zest) — Pillar 3: 100% Core `.zest` structured async + `SimIo` deterministic simulation (50 chaos seeds × 24+ virtual hours, verifying exact commutative cluster checksum on every schedule) with `PROT_NONE` guard pages, `0xA5` stack watermark telemetry, and `ZEST_STACK_BUDGET=summary` static call-graph stack budgets.
-- [`translate_cpp_demo/`](translate_cpp_demo/) — Pillar 4: C++20 geometry engine (`geometry_engine.cpp`) translated via `zig translate-cpp`, syntax-checked via `zig ast-check`, compiled via ZestSSA `ReleaseFast`, and verified for bit-exact output parity against `zig c++ -O2`.
 
 ---
 
@@ -159,15 +158,3 @@ Compile-time transitive call-graph stack budgets (`ZEST_STACK_BUDGET=summary`):
 | `async_simio_demo.computeRpcDigest` | 8B | 8B | 1 | 8192B |
 | `async_simio_demo.readStateLocked` | 8B | 8B | 1 | 8192B |
 | `async_simio_demo.verifyQuorumEntry` | 304B | 312B | 2 | 8192B |
-
-### Pillar 4: C++20 -> Idiomatic Zig Translation (`zig translate-cpp`)
-
-| Check | Result |
-|---|---|
-| Input C++20 source | `benchmarks/translate_cpp_demo/geometry_engine.cpp` (175 LOC: templates, operators, VTable, RAII, STL `vector`/`map`/`string`/`sort`+lambda) |
-| Upstream `zig translate-c` on C++20 | **Rejected** (C-only) |
-| Zest `zig translate-cpp` time & output | **2389.7 ms**, 1255 Zig LOC, **0 TODOs** |
-| `zig ast-check` on emitted Zig | **PASS** |
-| C++20 reference (`zig c++ -O2`) checksum | `0x6a3373026d45c975` (clean project compile, warm toolchain cache: 1298.2 ms) |
-| Translated Zig (`ZestSSA ReleaseFast`) checksum | `0x6a3373026d45c975` (clean project compile, warm toolchain cache: 806.4 ms) |
-| Bit-exact runtime parity | **PASS** |

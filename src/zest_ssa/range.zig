@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
+const eval = @import("eval.zig");
 
 const Func = ir.Func;
 const Inst = ir.Inst;
@@ -26,12 +27,14 @@ pub const Stats = struct {
     icmps_folded: u32 = 0,
     overflows_eliminated: u32 = 0,
     u2f_narrowed: u32 = 0,
+    sexts_narrowed: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
         return self.branches_folded > 0 or
             self.icmps_folded > 0 or
             self.overflows_eliminated > 0 or
-            self.u2f_narrowed > 0;
+            self.u2f_narrowed > 0 or
+            self.sexts_narrowed > 0;
     }
 };
 
@@ -53,14 +56,6 @@ fn fullSignedMax(bits: u16) i64 {
     return (@as(i64, 1) << @intCast(bits - 1)) - 1;
 }
 
-fn signExtend(raw: u64, bits: u16) i64 {
-    if (bits >= 64) return @bitCast(raw);
-    if (bits == 0) return 0;
-    const sh: u6 = @intCast(64 - bits);
-    const s: i64 = @bitCast(raw << sh);
-    return s >> sh;
-}
-
 const IntRange = struct {
     bits: u16 = 0,
     u_lo: u64 = 0,
@@ -80,7 +75,7 @@ const IntRange = struct {
 
     fn singleton(bits: u16, raw: u64) IntRange {
         const u = raw & fullUnsignedMax(bits);
-        const s = signExtend(u, bits);
+        const s = eval.sextBits(u, bits);
         return .{
             .bits = bits,
             .u_lo = u,
@@ -253,6 +248,7 @@ const Ctx = struct {
     bool_undo: std.ArrayListUnmanaged(BoolUndo) = .empty,
     rel_undo: std.ArrayListUnmanaged(RelUndo) = .empty,
     zbit_undo: std.ArrayListUnmanaged(ZeroBitUndo) = .empty,
+    hoisted_consts: std.ArrayListUnmanaged(InstId) = .empty,
     stats: *Stats,
 
     fn deinit(self: *Ctx) void {
@@ -261,6 +257,7 @@ const Ctx = struct {
         self.bool_undo.deinit(self.gpa);
         self.rel_undo.deinit(self.gpa);
         self.zbit_undo.deinit(self.gpa);
+        self.hoisted_consts.deinit(self.gpa);
     }
 
     fn mark(self: *const Ctx) ScopeMark {
@@ -1099,6 +1096,17 @@ const Ctx = struct {
                 }
                 return r;
             },
+            .shr_s => {
+                const ra = self.getRange(inst.data.bin.a);
+                const rb = self.func.instConst(inst.data.bin.b);
+                if (ra.isValid() and ra.s_lo >= 0 and rb.op == .iconst and rb.data.imm64 < bits) {
+                    const sh: u6 = @intCast(rb.data.imm64);
+                    var r = IntRange.full(bits);
+                    r = r.tightenUnsigned(ra.u_lo >> sh, ra.u_hi >> sh);
+                    return r;
+                }
+                return IntRange.full(bits);
+            },
             .shr_u => {
                 const ra = self.getRange(inst.data.bin.a);
                 const rb = self.func.instConst(inst.data.bin.b);
@@ -1130,10 +1138,20 @@ const Ctx = struct {
                 return IntRange.full(bits);
             },
             .clz => {
+                // `clz(x)` is monotonically decreasing on `[1, 2^bits - 1]`:
+                // - When `u_lo > 0`, `clz(u_hi) <= clz(x) <= clz(u_lo)` (exact tight bounds!).
+                // - When `u_lo == 0`, `clz(0) == bits` so upper bound stays `bits`.
                 const ra = self.getRange(inst.data.un.a);
                 var r = IntRange.full(bits);
-                const hi: u64 = if (ra.isValid() and ra.u_lo > 0) bits - 1 else bits;
-                r = r.tightenUnsigned(0, hi);
+                if (ra.isValid() and ra.u_lo > 0) {
+                    const pad: u64 = 64 - bits;
+                    const hi: u64 = @as(u64, @clz(ra.u_lo)) - pad;
+                    const lo: u64 = if (ra.u_hi > 0) @as(u64, @clz(ra.u_hi)) - pad else 0;
+                    r = r.tightenUnsigned(lo, hi);
+                } else {
+                    const lo: u64 = if (ra.isValid() and ra.u_hi > 0) @as(u64, @clz(ra.u_hi)) - (64 - bits) else 0;
+                    r = r.tightenUnsigned(lo, bits);
+                }
                 return r;
             },
             .mul => {
@@ -1234,6 +1252,29 @@ const Ctx = struct {
                         self.stats.branches_folded += 1;
                     }
                 },
+                .br_table => {
+                    // Fold `br_table(val)` when `val` has a proven singleton range (e.g.
+                    // dominated by `br_if(icmp(.eq, val, K))` in `consumeCrlf`).
+                    const vr = self.getRange(inst.data.br_table.val);
+                    if (vr.isValid() and vr.u_lo == vr.u_hi) {
+                        const v = vr.u_lo;
+                        const view = self.func.getBrTable(inst.data.br_table.payload);
+                        var dst_bb = view.default_bb;
+                        var dst_args = view.default_args;
+                        for (0..view.case_count) |ci| {
+                            const c = view.caseAt(self.func, @intCast(ci));
+                            if (v >= c.lo and v <= c.hi) {
+                                dst_bb = c.target;
+                                dst_args = c.args;
+                                break;
+                            }
+                        }
+                        const p = self.func.instPtr(iid);
+                        p.op = .jmp;
+                        p.data = .{ .jmp = .{ .target = dst_bb, .args = dst_args } };
+                        self.stats.branches_folded += 1;
+                    }
+                },
                 .int_to_float_u => {
                     const src_id = inst.data.un.a;
                     const src_r = self.getRange(src_id);
@@ -1244,6 +1285,75 @@ const Ctx = struct {
                         self.func.instPtr(iid).op = .int_to_float_s;
                         self.stats.u2f_narrowed += 1;
                     }
+                },
+                .sext => {
+                    // When range analysis proves the source value is non-negative (`s_lo >= 0`,
+                    // i.e. its sign bit is strictly 0), `sext` is bit-identical to `zext` —
+                    // eliminating `movslq %eax, %rax` and allowing x86_64 32->64 zero-ext coalescing!
+                    const src_id = inst.data.un.a;
+                    const src_r = self.getRange(src_id);
+                    if (src_r.isValid() and src_r.s_lo >= 0) {
+                        self.func.instPtr(iid).op = .zext;
+                        self.stats.sexts_narrowed += 1;
+                    }
+                    const r = self.computeInstRange(self.func.instConst(iid));
+                    if (r.isValid()) try self.setRange(iid, r);
+                    const zb = self.computeInstZeroBits(self.func.instConst(iid));
+                    if (zb != 0) try self.addZeroBits(iid, zb);
+                },
+                .div_s => {
+                    // When `range` proves the dividend is non-negative (`s_lo >= 0`), signed
+                    // division by `2^k` (`1 <= k < bits`) is exact unsigned right-shift `x >>u k`.
+                    const a_id = inst.data.bin.a;
+                    const b_i = self.func.instConst(inst.data.bin.b);
+                    const bits = intOrPtrBits(inst.ty, self.func.target);
+                    if (bits > 1 and bits <= 64 and b_i.op == .iconst) {
+                        const sb = eval.sextBits(b_i.data.imm64, bits);
+                        const ra = self.getRange(a_id);
+                        if (ra.isValid() and ra.s_lo >= 0 and sb > 1 and std.math.isPowerOfTwo(@as(u64, @intCast(sb)))) {
+                            const k: u64 = @ctz(@as(u64, @intCast(sb)));
+                            if (k >= 1 and k < bits) {
+                                const k_id = InstId.fromIndex(@intCast(self.func.insts.items.len));
+                                try self.func.insts.append(self.gpa, .{
+                                    .op = .iconst,
+                                    .ty = inst.ty,
+                                    .block = BlockId.fromIndex(0),
+                                    .data = .{ .imm64 = k },
+                                });
+                                try self.hoisted_consts.append(self.gpa, k_id);
+                                const p = self.func.instPtr(iid);
+                                p.op = .shr_u;
+                                p.data = .{ .bin = .{ .a = a_id, .b = k_id } };
+                                var r = IntRange.full(bits);
+                                r = r.tightenUnsigned(ra.u_lo >> @intCast(k), ra.u_hi >> @intCast(k));
+                                try self.setRange(iid, r);
+                                self.stats.icmps_folded += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    const r = self.computeInstRange(inst);
+                    if (r.isValid()) try self.setRange(iid, r);
+                },
+                .shr_s, .shr_u => {
+                    // When `x >= 0` (`s_lo >= 0`), both `shr_s(x, W-1)` and `shr_u(x, W-1)`
+                    // (the sign-bias terms emitted by GVN for `div_s(x, 2^k)`) are identically 0.
+                    const a_id = inst.data.bin.a;
+                    const b_i = self.func.instConst(inst.data.bin.b);
+                    const bits = intOrPtrBits(inst.ty, self.func.target);
+                    if (bits > 1 and bits <= 64 and b_i.op == .iconst and b_i.data.imm64 == bits - 1) {
+                        const ra = self.getRange(a_id);
+                        if (ra.isValid() and ra.s_lo >= 0) {
+                            const p = self.func.instPtr(iid);
+                            p.op = .iconst;
+                            p.data = .{ .imm64 = 0 };
+                            try self.setRange(iid, IntRange.singleton(bits, 0));
+                            self.stats.icmps_folded += 1;
+                            continue;
+                        }
+                    }
+                    const r = self.computeInstRange(inst);
+                    if (r.isValid()) try self.setRange(iid, r);
                 },
                 else => {
                     const r = self.computeInstRange(inst);
@@ -1367,6 +1477,10 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
             const done = stack.pop().?;
             ctx.rollback(done.mark);
         }
+    }
+
+    if (ctx.hoisted_consts.items.len > 0) {
+        try func.blockPtr(root).insts.insertSlice(gpa, 0, ctx.hoisted_consts.items);
     }
 
     return stats;

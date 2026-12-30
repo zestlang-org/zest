@@ -1,0 +1,718 @@
+//! Pure Core Zest (`.zest`) data-oriented documentation model for `zest_doc`.
+//!
+//! Why: Packing every package, symbol, and example string into one contiguous
+//! `pool: std.ArrayList(u8)` indexed by 8-byte `Span` offsets eliminates per-symbol
+//! heap allocations, keeps metadata cache-compact for instant CLI lookups and search
+//! indexing, and satisfies Core Zest's `Owner`/`View` separation (zero borrowed
+//! slices stored inside `Owner` structs or `ArrayList` elements).
+//!
+//! How:
+//! - `DocStore` owns four flat arrays (`pool`, `packages`, `symbols`, `examples`).
+//! - `extract.zig` populates packages sequentially via `addPackage`, `addSymbol`,
+//!   and `addExample`, then calls `resolveCrossRefs` once so `pub const X = @import(...).X`
+//!   re-exports and `test "example: Target ..."` blocks link directly to canonical symbols.
+//! - Invalid or absent index references use `no_index` (`std.math.maxInt(u32)`).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Sentinel indicating the absence of a package, symbol, or parent index.
+pub const no_index: u32 = std.math.maxInt(u32);
+
+/// Compact byte range `[start, end)` indexing into `DocStore.pool`.
+///
+/// Using `u32` offsets halves record size compared to `[]const u8` (8 bytes vs 16)
+/// and remains valid across `pool` reallocations.
+pub const Span = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+
+    pub const empty: Span = .{ .start = 0, .end = 0 };
+
+    /// Returns `true` when this span covers zero bytes.
+    pub fn isEmpty(self: Span) bool {
+        return self.start >= self.end;
+    }
+
+    /// Borrows the byte slice denoted by this span from `pool`.
+    pub fn slice(self: Span, pool: []const u8) []const u8 {
+        if (self.start >= self.end or self.end > pool.len) return "";
+        return pool[self.start..self.end];
+    }
+};
+
+/// Classification of an extracted declaration in `DocStore.symbols`.
+pub const SymbolKind = enum(u8) {
+    submodule,
+    reexport,
+    constant,
+    variable,
+    function,
+    type_decl,
+    interface_decl,
+    method,
+    field,
+
+    /// Returns a concise Go-style keyword label for headers and signatures.
+    pub fn label(self: SymbolKind) []const u8 {
+        return switch (self) {
+            .submodule => "submodule",
+            .reexport => "alias",
+            .constant => "const",
+            .variable => "var",
+            .function => "func",
+            .type_decl => "type",
+            .interface_decl => "interface",
+            .method => "func",
+            .field => "field",
+        };
+    }
+
+    /// Returns the uppercase section heading used by `go doc`-style terminal output.
+    pub fn termSectionHeading(self: SymbolKind) []const u8 {
+        return switch (self) {
+            .submodule => "SUBMODULES",
+            .reexport => "ALIASES",
+            .constant => "CONSTANTS",
+            .variable => "VARIABLES",
+            .function => "FUNCTIONS",
+            .type_decl, .interface_decl => "TYPES",
+            .method => "METHODS",
+            .field => "FIELDS",
+        };
+    }
+
+    /// Returns `true` for declarations that can own nested methods, constants, or fields.
+    pub fn isTypeLike(self: SymbolKind) bool {
+        return self == .type_decl or self == .interface_decl;
+    }
+};
+
+/// One extracted declaration (module-level or nested under a type/interface).
+pub const DocSymbol = struct {
+    /// Owning package index inside `DocStore.packages`.
+    pkg_idx: u32,
+    /// Owning type/interface symbol index inside `DocStore.symbols`, or `no_index` for top-level decls.
+    parent_idx: u32 = no_index,
+    /// Declaration classification used for section grouping and formatting.
+    kind: SymbolKind,
+    /// Whether the declaration is marked `pub` (or is a required interface method).
+    is_pub: bool = true,
+    /// Unqualified symbol identifier (e.g. `"SlotMap"`, `"insert"`).
+    name: Span = Span.empty,
+    /// Body-stripped declaration signature ready for terminal, Markdown, or HTML display.
+    signature: Span = Span.empty,
+    /// Full trimmed `///` documentation text (comment markers stripped).
+    doc: Span = Span.empty,
+    /// First-paragraph summary extracted from `doc`.
+    synopsis: Span = Span.empty,
+    /// Repo-relative (or caller-supplied) source path.
+    src_path: Span = Span.empty,
+    /// 1-based starting line of the declaration (excluding doc comments).
+    line: u32 = 1,
+    /// 1-based ending line of the full declaration (including body for `-src`).
+    end_line: u32 = 1,
+    /// For `submodule` / `reexport`: resolved target package index, or `no_index`.
+    target_pkg_idx: u32 = no_index,
+    /// For `submodule` / `reexport`: target source path string before cross-reference resolution.
+    target_import: Span = Span.empty,
+    /// For `reexport`: dot-separated member path inside the target package (e.g. `"SlotMap"`).
+    target_name: Span = Span.empty,
+    /// For `reexport`: resolved canonical symbol index inside `DocStore.symbols`, or `no_index`.
+    resolved_sym_idx: u32 = no_index,
+};
+
+/// Runnable `test "example: <Target> ..."` snippet attached to a package or symbol.
+pub const DocExample = struct {
+    /// Owning package index inside `DocStore.packages`.
+    pkg_idx: u32,
+    /// Linked target symbol index inside `DocStore.symbols`, or `no_index` for package examples.
+    target_sym_idx: u32 = no_index,
+    /// Optional target expression parsed after `example:` (e.g. `"SlotMap.insert"`).
+    target_name: Span = Span.empty,
+    /// Human-readable title suffix (or `"Example"` when omitted).
+    title: Span = Span.empty,
+    /// Dedented source code of the example block body.
+    code: Span = Span.empty,
+    /// Repo-relative source path containing the `test` block.
+    src_path: Span = Span.empty,
+    /// 1-based starting line of the `test` declaration.
+    line: u32 = 1,
+    /// 1-based ending line of the `test` declaration.
+    end_line: u32 = 1,
+};
+
+/// One source file / importable package documented by `zest_doc`.
+pub const DocPackage = struct {
+    /// Canonical dot-separated import path (e.g. `"std.zest"`, `"std.zest.gpu.trace"`).
+    import_path: Span = Span.empty,
+    /// Filesystem-safe slug used for `<slug>.md` and `<slug>.html` filenames.
+    slug: Span = Span.empty,
+    /// Repo-relative (or caller-supplied) path to the source file.
+    src_path: Span = Span.empty,
+    /// Full trimmed `//!` package overview comment.
+    overview: Span = Span.empty,
+    /// First-paragraph summary extracted from `overview`.
+    synopsis: Span = Span.empty,
+    /// Contiguous symbol slice `[sym_start, sym_end)` in `DocStore.symbols` when populated sequentially.
+    sym_start: u32 = 0,
+    sym_end: u32 = 0,
+    /// Contiguous example slice `[ex_start, ex_end)` in `DocStore.examples` when populated sequentially.
+    ex_start: u32 = 0,
+    ex_end: u32 = 0,
+};
+
+/// Flat, single-arena store of all extracted packages, symbols, and examples.
+pub const DocStore = struct {
+    pool: std.ArrayList(u8),
+    packages: std.ArrayList(DocPackage),
+    symbols: std.ArrayList(DocSymbol),
+    examples: std.ArrayList(DocExample),
+
+    /// Creates an empty `DocStore` with zero heap allocations.
+    pub fn init() DocStore {
+        return .{
+            .pool = .empty,
+            .packages = .empty,
+            .symbols = .empty,
+            .examples = .empty,
+        };
+    }
+
+    /// Frees all backing storage owned by this store.
+    pub fn deinit(self: DocStore, gpa: Allocator) void {
+        var s = self;
+        s.pool.deinit(gpa);
+        s.packages.deinit(gpa);
+        s.symbols.deinit(gpa);
+        s.examples.deinit(gpa);
+    }
+
+    /// Copies `text` into the string pool and returns its stable `Span`.
+    /// Returns `Span.empty` without touching `pool` when `text` is empty.
+    pub fn intern(self: *DocStore, gpa: Allocator, text: []const u8) !Span {
+        if (text.len == 0) return Span.empty;
+        const start_usize = self.pool.items.len;
+        if (start_usize > std.math.maxInt(u32)) return error.OutOfMemory;
+        if (text.len > std.math.maxInt(u32) - start_usize) return error.OutOfMemory;
+        try self.pool.appendSlice(gpa, text);
+        const start: u32 = @intCast(start_usize);
+        const end: u32 = @intCast(start_usize + text.len);
+        return .{ .start = start, .end = end };
+    }
+
+    /// Trims surrounding ASCII whitespace before interning `text`.
+    pub fn internTrimmed(self: *DocStore, gpa: Allocator, text: []const u8) !Span {
+        return self.intern(gpa, trimAscii(text));
+    }
+
+    /// Borrows the pooled string slice identified by `span`.
+    pub fn str(self: *const DocStore, span: Span) []const u8 {
+        return span.slice(self.pool.items);
+    }
+
+    /// Appends a new package record, automatically computing its slug and synopsis.
+    pub fn addPackage(
+        self: *DocStore,
+        gpa: Allocator,
+        import_path: []const u8,
+        src_path: []const u8,
+        overview_raw: []const u8,
+    ) !u32 {
+        if (self.packages.items.len >= no_index) return error.OutOfMemory;
+        const overview_trimmed = trimAscii(overview_raw);
+        const synopsis_slice = firstParagraph(overview_trimmed);
+
+        var slug_buf: std.ArrayList(u8) = .empty;
+        defer slug_buf.deinit(gpa);
+        try slugFromImportPath(gpa, import_path, &slug_buf);
+
+        const ip_span = try self.intern(gpa, import_path);
+        const slug_span = try self.intern(gpa, slug_buf.items);
+        const src_span = try self.intern(gpa, src_path);
+        const ov_span = try self.intern(gpa, overview_trimmed);
+        const syn_span = try self.intern(gpa, synopsis_slice);
+
+        const idx: u32 = @intCast(self.packages.items.len);
+        const cur_sym: u32 = @intCast(self.symbols.items.len);
+        const cur_ex: u32 = @intCast(self.examples.items.len);
+        try self.packages.append(gpa, .{
+            .import_path = ip_span,
+            .slug = slug_span,
+            .src_path = src_span,
+            .overview = ov_span,
+            .synopsis = syn_span,
+            .sym_start = cur_sym,
+            .sym_end = cur_sym,
+            .ex_start = cur_ex,
+            .ex_end = cur_ex,
+        });
+        return idx;
+    }
+
+    /// Updates a package's contiguous symbol/example end markers after extraction finishes.
+    pub fn finishPackage(self: *DocStore, pkg_idx: u32) void {
+        if (pkg_idx >= self.packages.items.len) return;
+        self.packages.items[pkg_idx].sym_end = @intCast(self.symbols.items.len);
+        self.packages.items[pkg_idx].ex_end = @intCast(self.examples.items.len);
+    }
+
+    /// Input bundle for `addSymbol` using caller-borrowed slices interned atomically into `pool`.
+    pub const SymbolInput = struct {
+        pkg_idx: u32,
+        parent_idx: u32 = no_index,
+        kind: SymbolKind,
+        is_pub: bool = true,
+        name: []const u8,
+        signature: []const u8,
+        doc: []const u8 = "",
+        src_path: []const u8,
+        line: u32 = 1,
+        end_line: u32 = 1,
+        target_import: []const u8 = "",
+        target_name: []const u8 = "",
+    };
+
+    /// Appends a symbol to `DocStore.symbols`, interning all text fields into `pool`.
+    pub fn addSymbol(self: *DocStore, gpa: Allocator, input: SymbolInput) !u32 {
+        if (self.symbols.items.len >= no_index) return error.OutOfMemory;
+        const doc_trimmed = trimAscii(input.doc);
+        const syn_slice = firstParagraph(doc_trimmed);
+
+        const name_span = try self.internTrimmed(gpa, input.name);
+        const sig_span = try self.internTrimmed(gpa, input.signature);
+        const doc_span = try self.intern(gpa, doc_trimmed);
+        const syn_span = try self.intern(gpa, syn_slice);
+        const src_span = try self.intern(gpa, input.src_path);
+        const target_imp_span = try self.internTrimmed(gpa, input.target_import);
+        const target_name_span = try self.internTrimmed(gpa, input.target_name);
+
+        const idx: u32 = @intCast(self.symbols.items.len);
+        try self.symbols.append(gpa, .{
+            .pkg_idx = input.pkg_idx,
+            .parent_idx = input.parent_idx,
+            .kind = input.kind,
+            .is_pub = input.is_pub,
+            .name = name_span,
+            .signature = sig_span,
+            .doc = doc_span,
+            .synopsis = syn_span,
+            .src_path = src_span,
+            .line = input.line,
+            .end_line = input.end_line,
+            .target_import = target_imp_span,
+            .target_name = target_name_span,
+        });
+        return idx;
+    }
+
+    /// Input bundle for `addExample`.
+    pub const ExampleInput = struct {
+        pkg_idx: u32,
+        target_name: []const u8 = "",
+        title: []const u8 = "Example",
+        code: []const u8,
+        src_path: []const u8,
+        line: u32 = 1,
+        end_line: u32 = 1,
+    };
+
+    /// Appends a verified example block to `DocStore.examples`.
+    pub fn addExample(self: *DocStore, gpa: Allocator, input: ExampleInput) !u32 {
+        if (self.examples.items.len >= no_index) return error.OutOfMemory;
+        const tname_span = try self.internTrimmed(gpa, input.target_name);
+        const title_span = try self.internTrimmed(gpa, if (trimAscii(input.title).len == 0) "Example" else input.title);
+        const code_span = try self.internTrimmed(gpa, input.code);
+        const src_span = try self.intern(gpa, input.src_path);
+
+        const idx: u32 = @intCast(self.examples.items.len);
+        try self.examples.append(gpa, .{
+            .pkg_idx = input.pkg_idx,
+            .target_name = tname_span,
+            .title = title_span,
+            .code = code_span,
+            .src_path = src_span,
+            .line = input.line,
+            .end_line = input.end_line,
+        });
+        return idx;
+    }
+
+    /// Links submodule/re-export symbols to their target packages and canonical symbol
+    /// records, then attaches `test "example: <Target> ..."` snippets to matching symbols.
+    ///
+    /// Runs in two deterministic passes over flat arrays (first matching `target_import`
+    /// -> `target_pkg_idx`, then resolving chained re-exports up to `max_reexport_hops`),
+    /// guaranteeing termination even on cyclic re-export graphs.
+    pub fn resolveCrossRefs(self: *DocStore) void {
+        // Pass 1: link every submodule/re-export `target_import` path to its DocPackage index.
+        const pool_slice = self.pool.items;
+        var si: usize = 0;
+        while (si < self.symbols.items.len) : (si += 1) {
+            const sym_kind = self.symbols.items[si].kind;
+            if (sym_kind != .submodule and sym_kind != .reexport) continue;
+            const target_path = self.symbols.items[si].target_import.slice(pool_slice);
+            if (target_path.len == 0) continue;
+            const pkg_match = self.findPackageBySrcPath(target_path);
+            self.symbols.items[si].target_pkg_idx = pkg_match;
+        }
+
+        // Pass 2: resolve re-exports to their canonical symbol index inside target packages.
+        var i: usize = 0;
+        while (i < self.symbols.items.len) : (i += 1) {
+            if (self.symbols.items[i].kind != .reexport) continue;
+            const target_pkg = self.symbols.items[i].target_pkg_idx;
+            if (target_pkg == no_index) continue;
+            const target_name = self.symbols.items[i].target_name.slice(self.pool.items);
+            if (target_name.len == 0) continue;
+            const resolved = self.resolveMemberPath(target_pkg, target_name, 0);
+            self.symbols.items[i].resolved_sym_idx = resolved;
+        }
+
+        // Pass 2b: collapse forward-ordered re-export chains (A -> B -> C) to canonical C
+        // so examples and member lookups never stop at an intermediate alias node.
+        var ci: usize = 0;
+        while (ci < self.symbols.items.len) : (ci += 1) {
+            if (self.symbols.items[ci].kind != .reexport) continue;
+            if (self.symbols.items[ci].resolved_sym_idx == no_index) continue;
+            const canon = self.canonicalSymbol(@intCast(ci));
+            self.symbols.items[ci].resolved_sym_idx = canon;
+        }
+
+        // Pass 3: attach examples whose `target_name` matches a symbol in the same package
+        // (or a re-exported canonical symbol).
+        var ei: usize = 0;
+        while (ei < self.examples.items.len) : (ei += 1) {
+            const tname = self.examples.items[ei].target_name.slice(self.pool.items);
+            if (tname.len == 0) continue;
+            const ex_pkg = self.examples.items[ei].pkg_idx;
+            const found = self.resolveMemberPath(ex_pkg, tname, 0);
+            if (found != no_index) {
+                self.examples.items[ei].target_sym_idx = found;
+            }
+        }
+    }
+
+    /// Finds a package index by exact repo-relative source path.
+    pub fn findPackageBySrcPath(self: *const DocStore, src_path: []const u8) u32 {
+        const pool_slice = self.pool.items;
+        for (self.packages.items, 0..) |pkg, i| {
+            if (std.mem.eql(u8, pkg.src_path.slice(pool_slice), src_path)) {
+                return @intCast(i);
+            }
+        }
+        return no_index;
+    }
+
+    /// Finds a package index by exact canonical import path.
+    pub fn findPackageByImportPath(self: *const DocStore, import_path: []const u8) u32 {
+        const pool_slice = self.pool.items;
+        for (self.packages.items, 0..) |pkg, i| {
+            if (std.mem.eql(u8, pkg.import_path.slice(pool_slice), import_path)) {
+                return @intCast(i);
+            }
+        }
+        return no_index;
+    }
+
+    /// Resolves a dot-separated symbol path (e.g. `"SlotMap"` or `"SlotMap.insert"`)
+    /// relative to `pkg_idx`, following re-exports up to a bounded hop count.
+    pub fn resolveMemberPath(self: *const DocStore, pkg_idx: u32, member_path: []const u8, depth: u8) u32 {
+        if (depth >= 8 or pkg_idx == no_index or member_path.len == 0) return no_index;
+
+        var cur_pkg = pkg_idx;
+        var parent_idx: u32 = no_index;
+        var rest = member_path;
+        var steps: u8 = 0;
+
+        while (rest.len > 0 and steps < 16) : (steps += 1) {
+            const dot = std.mem.indexOfScalar(u8, rest, '.');
+            const seg = if (dot) |d| rest[0..d] else rest;
+            rest = if (dot) |d| rest[d + 1 ..] else "";
+            if (seg.len == 0) return no_index;
+
+            const match = self.findChildSymbol(cur_pkg, parent_idx, seg, true);
+            if (match == no_index) return no_index;
+
+            const sym = self.symbols.items[match];
+            if (rest.len == 0) {
+                if (sym.kind == .reexport and sym.resolved_sym_idx != no_index) {
+                    return self.canonicalSymbol(match);
+                }
+                return match;
+            }
+
+            if (sym.kind == .submodule and sym.target_pkg_idx != no_index) {
+                cur_pkg = sym.target_pkg_idx;
+                parent_idx = no_index;
+            } else if (sym.kind == .reexport and sym.target_pkg_idx != no_index) {
+                const target_name = sym.target_name.slice(self.pool.items);
+                const canon_raw = self.resolveMemberPath(sym.target_pkg_idx, target_name, depth + 1);
+                if (canon_raw == no_index) return no_index;
+                const canon = self.canonicalSymbol(canon_raw);
+                cur_pkg = self.symbols.items[canon].pkg_idx;
+                parent_idx = canon;
+            } else {
+                parent_idx = match;
+            }
+        }
+        return no_index;
+    }
+
+    /// Finds a direct child symbol matching `name` under `(pkg_idx, parent_idx)`.
+    /// When `exact_case` is `false`, performs ASCII case-insensitive comparison.
+    pub fn findChildSymbol(
+        self: *const DocStore,
+        pkg_idx: u32,
+        parent_idx: u32,
+        name: []const u8,
+        exact_case: bool,
+    ) u32 {
+        const pool_slice = self.pool.items;
+        for (self.symbols.items, 0..) |sym, i| {
+            if (parent_idx == no_index) {
+                if (sym.pkg_idx != pkg_idx or sym.parent_idx != no_index) continue;
+            } else {
+                if (sym.parent_idx != parent_idx) continue;
+            }
+            const sym_name = sym.name.slice(pool_slice);
+            const matched = if (exact_case)
+                std.mem.eql(u8, sym_name, name)
+            else
+                eqlAsciiIgnoreCase(sym_name, name);
+            if (matched) return @intCast(i);
+        }
+        return no_index;
+    }
+
+    /// Follows any chain of resolved `reexport` aliases to the canonical symbol index.
+    pub fn canonicalSymbol(self: *const DocStore, sym_idx: u32) u32 {
+        var cur = sym_idx;
+        var hops: u8 = 0;
+        while (hops < 8 and cur < self.symbols.items.len) : (hops += 1) {
+            const sym = self.symbols.items[cur];
+            if (sym.kind == .reexport and sym.resolved_sym_idx != no_index) {
+                cur = sym.resolved_sym_idx;
+            } else {
+                return cur;
+            }
+        }
+        return cur;
+    }
+};
+
+/// Trims leading and trailing ASCII whitespace bytes from `s`.
+pub fn trimAscii(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len and isAsciiSpace(s[start])) : (start += 1) {}
+    var end: usize = s.len;
+    while (end > start and isAsciiSpace(s[end - 1])) : (end -= 1) {}
+    return s[start..end];
+}
+
+/// Returns `true` if `b` is standard ASCII whitespace.
+pub fn isAsciiSpace(b: u8) bool {
+    return b == ' ' or b == '\t' or b == '\r' or b == '\n';
+}
+
+/// Compares two byte slices for ASCII case-insensitive equality.
+pub fn eqlAsciiIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (toLowerAscii(ca) != toLowerAscii(cb)) return false;
+    }
+    return true;
+}
+
+/// Converts an ASCII uppercase byte to lowercase, leaving all other bytes unchanged.
+pub fn toLowerAscii(b: u8) u8 {
+    if (b >= 'A' and b <= 'Z') return b + ('a' - 'A');
+    return b;
+}
+
+/// Returns the first paragraph of `text` (stopping at the first blank line).
+pub fn firstParagraph(text: []const u8) []const u8 {
+    const trimmed = trimAscii(text);
+    if (trimmed.len == 0) return "";
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '\n') {
+            var j = i + 1;
+            while (j < trimmed.len and (trimmed[j] == ' ' or trimmed[j] == '\t' or trimmed[j] == '\r')) : (j += 1) {}
+            if (j < trimmed.len and trimmed[j] == '\n') {
+                return trimAscii(trimmed[0..i]);
+            }
+        }
+    }
+    return trimmed;
+}
+
+/// Returns a compact single-sentence summary suitable for `-short` output and index tables.
+pub fn firstSentence(text: []const u8) []const u8 {
+    const para = firstParagraph(text);
+    if (para.len == 0) return "";
+    var i: usize = 0;
+    while (i < para.len) : (i += 1) {
+        if (para[i] == '.' and (i + 1 == para.len or isAsciiSpace(para[i + 1]))) {
+            return trimAscii(para[0 .. i + 1]);
+        }
+    }
+    return para;
+}
+
+/// Converts an import path such as `"std.zest.gpu.trace"` into a filename-safe slug
+/// (`"std-zest-slot-map"`).
+pub fn slugFromImportPath(gpa: Allocator, import_path: []const u8, out: *std.ArrayList(u8)) !void {
+    const trimmed = trimAscii(import_path);
+    var prev_dash = true;
+    for (trimmed) |ch| {
+        if (ch >= 'A' and ch <= 'Z') {
+            try out.append(gpa, ch + ('a' - 'A'));
+            prev_dash = false;
+        } else if ((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_') {
+            try out.append(gpa, ch);
+            prev_dash = false;
+        } else if (ch == '.' or ch == '/' or ch == '\\' or ch == '-' or ch == ' ') {
+            if (!prev_dash) {
+                try out.append(gpa, '-');
+                prev_dash = true;
+            }
+        }
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '-') {
+        _ = out.pop();
+    }
+    if (out.items.len == 0) {
+        try out.appendSlice(gpa, "package");
+    }
+}
+
+test "doc_model: pool interning, synopsis, slug, and cross-ref resolution" {
+    const gpa = std.testing.allocator;
+    var store = DocStore.init();
+    defer store.deinit(gpa);
+
+    const root_pkg = try store.addPackage(gpa, "std.zest", "lib/std/zest.zig", "Safe primitives.\n\nMore details here.");
+    try std.testing.expectEqualStrings("std-zest", store.str(store.packages.items[root_pkg].slug));
+    try std.testing.expectEqualStrings("Safe primitives.", store.str(store.packages.items[root_pkg].synopsis));
+
+    const alias_idx = try store.addSymbol(gpa, .{
+        .pkg_idx = root_pkg,
+        .kind = .reexport,
+        .name = "SlotMap",
+        .signature = "pub const SlotMap = @import(\"zest/slot_map_arena.zig\").SlotMap;",
+        .src_path = "lib/std/zest.zig",
+        .line = 10,
+        .end_line = 10,
+        .target_import = "lib/std/zest/slot_map_arena.zig",
+        .target_name = "SlotMap",
+    });
+    store.finishPackage(root_pkg);
+
+    const target_pkg = try store.addPackage(gpa, "std.zest.slot_map_arena", "lib/std/zest/slot_map_arena.zig", "Arena impl.");
+    const ty_idx = try store.addSymbol(gpa, .{
+        .pkg_idx = target_pkg,
+        .kind = .type_decl,
+        .name = "SlotMap",
+        .signature = "pub fn SlotMap(comptime T: type) type",
+        .doc = "Growable generational arena. Handles are ABA-safe.\n\nLonger notes.",
+        .src_path = "lib/std/zest/slot_map_arena.zig",
+        .line = 20,
+        .end_line = 120,
+    });
+    const method_idx = try store.addSymbol(gpa, .{
+        .pkg_idx = target_pkg,
+        .parent_idx = ty_idx,
+        .kind = .method,
+        .name = "insert",
+        .signature = "pub fn insert(self: *Self, value: T) !Handle(T)",
+        .doc = "Inserts a value and returns its handle.",
+        .src_path = "lib/std/zest/slot_map_arena.zig",
+        .line = 42,
+        .end_line = 55,
+    });
+    const ex_idx = try store.addExample(gpa, .{
+        .pkg_idx = target_pkg,
+        .target_name = "SlotMap.insert",
+        .title = "Basic insert",
+        .code = "const h = try m.insert(42);",
+        .src_path = "lib/std/zest/slot_map_arena.zig",
+        .line = 200,
+        .end_line = 205,
+    });
+    store.finishPackage(target_pkg);
+
+    store.resolveCrossRefs();
+
+    try std.testing.expectEqual(target_pkg, store.symbols.items[alias_idx].target_pkg_idx);
+    try std.testing.expectEqual(ty_idx, store.symbols.items[alias_idx].resolved_sym_idx);
+    try std.testing.expectEqual(ty_idx, store.canonicalSymbol(alias_idx));
+    try std.testing.expectEqual(method_idx, store.examples.items[ex_idx].target_sym_idx);
+    try std.testing.expectEqualStrings(
+        "Growable generational arena.",
+        firstSentence(store.str(store.symbols.items[ty_idx].doc)),
+    );
+}
+
+test "doc_model: forward-ordered chained re-exports resolve to canonical symbol" {
+    const gpa = std.testing.allocator;
+    var store = DocStore.init();
+    defer store.deinit(gpa);
+
+    // A (pkg 0) -> B (pkg 1) -> C (pkg 2) in strictly forward order.
+    const p_a = try store.addPackage(gpa, "pkg.a", "a.zig", "A.");
+    const sym_a = try store.addSymbol(gpa, .{
+        .pkg_idx = p_a,
+        .kind = .reexport,
+        .name = "Thing",
+        .signature = "pub const Thing = @import(\"b.zig\").Thing;",
+        .src_path = "a.zig",
+        .target_import = "b.zig",
+        .target_name = "Thing",
+    });
+    const ex_a = try store.addExample(gpa, .{
+        .pkg_idx = p_a,
+        .target_name = "Thing",
+        .title = "Via A",
+        .code = "const t = Thing{};",
+        .src_path = "a.zig",
+    });
+    store.finishPackage(p_a);
+
+    const p_b = try store.addPackage(gpa, "pkg.b", "b.zig", "B.");
+    const sym_b = try store.addSymbol(gpa, .{
+        .pkg_idx = p_b,
+        .kind = .reexport,
+        .name = "Thing",
+        .signature = "pub const Thing = @import(\"c.zig\").Thing;",
+        .src_path = "b.zig",
+        .target_import = "c.zig",
+        .target_name = "Thing",
+    });
+    store.finishPackage(p_b);
+
+    const p_c = try store.addPackage(gpa, "pkg.c", "c.zig", "C.");
+    const sym_c = try store.addSymbol(gpa, .{
+        .pkg_idx = p_c,
+        .kind = .type_decl,
+        .name = "Thing",
+        .signature = "pub const Thing = struct",
+        .src_path = "c.zig",
+    });
+    const sym_m = try store.addSymbol(gpa, .{
+        .pkg_idx = p_c,
+        .parent_idx = sym_c,
+        .kind = .method,
+        .name = "run",
+        .signature = "pub fn run() void",
+        .src_path = "c.zig",
+    });
+    store.finishPackage(p_c);
+
+    store.resolveCrossRefs();
+
+    try std.testing.expectEqual(sym_c, store.symbols.items[sym_a].resolved_sym_idx);
+    try std.testing.expectEqual(sym_c, store.symbols.items[sym_b].resolved_sym_idx);
+    try std.testing.expectEqual(sym_c, store.examples.items[ex_a].target_sym_idx);
+    try std.testing.expectEqual(sym_m, store.resolveMemberPath(p_a, "Thing.run", 0));
+}

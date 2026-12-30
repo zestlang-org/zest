@@ -44,11 +44,11 @@ pub fn isPlainPtr(zcu: *const Zcu, ptr_ty: Type) bool {
         info.flags.vector_index == .none;
 }
 
-pub fn isConcreteIntKey(ip: *const InternPool, idx: InternPool.Index) bool {
+fn isConcreteIntKey(ip: *const InternPool, idx: InternPool.Index) bool {
     return ip.indexToKey(idx) == .int;
 }
 
-pub fn isConcreteComparableIntOrEnum(ip: *const InternPool, idx: InternPool.Index) bool {
+fn isConcreteComparableIntOrEnum(ip: *const InternPool, idx: InternPool.Index) bool {
     if (idx == .undef or idx == .unreachable_value or ip.isUndef(idx)) return false;
     return switch (ip.indexToKey(idx)) {
         .int => true,
@@ -105,7 +105,7 @@ pub fn tryMatchConstSwitch(opt: *const DataflowCtx, sw: Air.UnwrappedSwitch) All
     return null;
 }
 
-pub fn getConstU128(zcu: *const Zcu, ref: Air.Inst.Ref) ?u128 {
+fn getConstU128(zcu: *const Zcu, ref: Air.Inst.Ref) ?u128 {
     const ip = &zcu.intern_pool;
     const ip_idx = ref.toInterned() orelse return null;
     if (!isConcreteIntKey(ip, ip_idx)) return null;
@@ -126,20 +126,20 @@ pub fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
     };
 }
 
-pub fn isConstInt(opt: *const DataflowCtx, ref: Air.Inst.Ref, expected: u64) bool {
+fn isConstInt(opt: *const DataflowCtx, ref: Air.Inst.Ref, expected: u64) bool {
     const v = getConstU64(opt.pt.zcu, ref) orelse return false;
     return v == expected;
 }
 
-pub fn isZeroInt(opt: *const DataflowCtx, ref: Air.Inst.Ref) bool {
+fn isZeroInt(opt: *const DataflowCtx, ref: Air.Inst.Ref) bool {
     return isConstInt(opt, ref, 0);
 }
 
-pub fn isOneInt(opt: *const DataflowCtx, ref: Air.Inst.Ref) bool {
+fn isOneInt(opt: *const DataflowCtx, ref: Air.Inst.Ref) bool {
     return isConstInt(opt, ref, 1);
 }
 
-pub fn foldIntBitOp(pt: Zcu.PerThread, gpa: Allocator, tag: Air.Inst.Tag, val: Value, ty: Type) Allocator.Error!Value {
+fn foldIntBitOp(pt: Zcu.PerThread, gpa: Allocator, tag: Air.Inst.Tag, val: Value, ty: Type) Allocator.Error!Value {
     const zcu = pt.zcu;
     const info = ty.intInfo(zcu);
     var val_space: Value.BigIntSpace = undefined;
@@ -1228,7 +1228,7 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
     return null;
 }
 
-pub fn tryFoldInternedAggregateElem(
+fn tryFoldInternedAggregateElem(
     opt: *const DataflowCtx,
     val_ip: InternPool.Index,
     elem_idx: u64,
@@ -1280,7 +1280,7 @@ pub fn tryFoldInternedAggregateElem(
     return null;
 }
 
-pub fn tryFoldConstArrayElem(
+fn tryFoldConstArrayElem(
     opt: *const DataflowCtx,
     arr_ref: Air.Inst.Ref,
     elem_idx: u64,
@@ -1305,7 +1305,7 @@ pub fn tryFoldConstArrayElem(
     return null;
 }
 
-pub fn resolveConstPtrAggregate(zcu: *const Zcu, air: *const Air, ptr_ref: Air.Inst.Ref) ?InternPool.Index {
+fn resolveConstPtrAggregate(zcu: *const Zcu, air: *const Air, ptr_ref: Air.Inst.Ref) ?InternPool.Index {
     const ip = &zcu.intern_pool;
     var cur = ptr_ref;
     var depth: u32 = 0;
@@ -1337,7 +1337,7 @@ pub fn resolveConstPtrAggregate(zcu: *const Zcu, air: *const Air, ptr_ref: Air.I
     return null;
 }
 
-pub fn resolveConstPtrIp(ip: *const InternPool, ptr_ip: InternPool.Index, depth: u32) ?InternPool.Index {
+fn resolveConstPtrIp(ip: *const InternPool, ptr_ip: InternPool.Index, depth: u32) ?InternPool.Index {
     if (depth >= 8) return null;
     if (ptr_ip == .undef or ptr_ip == .unreachable_value or ip.isUndef(ptr_ip)) return null;
     switch (ip.indexToKey(ptr_ip)) {

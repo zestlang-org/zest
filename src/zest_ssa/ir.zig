@@ -92,6 +92,7 @@ pub const ScalarType = enum(u8) {
     ptr,
     v128,
     v256,
+    v512,
 
     pub fn isInt(self: ScalarType) bool {
         return switch (self) {
@@ -105,7 +106,7 @@ pub const ScalarType = enum(u8) {
     }
 
     pub fn isVector(self: ScalarType) bool {
-        return self == .v128 or self == .v256;
+        return self == .v128 or self == .v256 or self == .v512;
     }
 
     pub fn bitSize(self: ScalarType, target: TargetConfig) u16 {
@@ -118,6 +119,7 @@ pub const ScalarType = enum(u8) {
             .i64, .f64 => 64,
             .i128, .v128 => 128,
             .v256 => 256,
+            .v512 => 512,
             .ptr => target.ptr_bits,
         };
     }
@@ -131,6 +133,7 @@ pub const ScalarType = enum(u8) {
             .i64, .f64 => 8,
             .i128, .v128 => 16,
             .v256 => 32,
+            .v512 => 64,
             .ptr => target.ptrBytes(),
         };
     }
@@ -286,15 +289,15 @@ pub const GpuSubgroupOp = enum(u8) {
     smax,
     umax,
     broadcast_first,
-    /// 4-lane quad butterfly FP32 sum (forwarded via `ZACC` v1 to `zest-accel`).
+    /// 4-lane quad butterfly FP32 sum (`shfl.sync.bfly.b32` deltas `{2, 1}`, PTX only).
     quad_add,
-    /// 4-lane quad butterfly FP32 max (forwarded via `ZACC` v1 to `zest-accel`).
+    /// 4-lane quad butterfly FP32 max (`shfl.sync.bfly.b32` deltas `{2, 1}`, PTX only).
     quad_max,
 };
 
 /// Read-modify-write atomic operation for `gpu_atomic`.
 ///
-/// Integer `.min`/`.max` represent unsigned atomic min/max semantics.
+/// Integer `.min`/`.max` lower to unsigned `OpAtomicUMin`/`OpAtomicUMax`.
 pub const GpuAtomicOp = enum(u8) {
     add,
     min,
@@ -304,33 +307,33 @@ pub const GpuAtomicOp = enum(u8) {
 
 /// Hardware warp/subgroup matrix-multiply-accumulate shape and precision for `gpu_mma`.
 pub const GpuMmaKind = enum(u8) {
-    /// 16x8x16 FP16->FP32 matrix multiply-accumulate (`6 i32 + 4 f32 -> 4 f32`).
+    /// NVIDIA `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`6 i32 + 4 f32 -> 4 f32`).
     m16n8k16_f16_f32,
 };
 
-/// Hardware global->shared async DMA copy mode for `gpu_cp_async`.
+/// Hardware global->shared async DMA copy mode for `gpu_cp_async` (`sm_80+`).
 pub const GpuCpAsyncMode = enum(u8) {
-    /// 16-byte async global-to-shared copy with 128B L2 prefetch hint.
+    /// NVIDIA `cp.async.cg.shared.global.L2::128B [sh], [gl], 16;` (16-byte bypass L1, 128B L2 prefetch).
     cg_16_l2_128b,
 };
 
-/// Hardware async copy group synchronization operation for `gpu_cp_async_ctl`.
+/// Hardware async copy group synchronization operation for `gpu_cp_async_ctl` (`sm_80+`).
 pub const GpuCpAsyncCtl = enum(u8) {
-    /// Seals prior uncommitted async copy operations into a single completion group.
+    /// `cp.async.commit_group;` — seals prior uncommitted `cp.async` ops into one group.
     commit_group,
-    /// Waits until at most `count` committed async copy groups remain in flight.
+    /// `cp.async.wait_group N;` — waits until at most `N` committed groups remain in flight.
     wait_group,
 };
 
-/// Hardware warp-collective shared->register matrix load layout for `gpu_ldmatrix`.
+/// Hardware warp-collective shared->register matrix load layout for `gpu_ldmatrix` (`sm_75+`).
 pub const GpuLdMatrixKind = enum(u8) {
-    /// 4 x 8x8 16-bit matrix load (4 x 32-bit output registers per lane).
+    /// `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (4 x `.b32` output registers per lane).
     m8n8_x4,
-    /// 4 x 8x8 16-bit transposed matrix load (4 x 32-bit output registers per lane).
+    /// `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16` (4 x `.b32` transposed output registers).
     m8n8_x4_trans,
-    /// 2 x 8x8 16-bit matrix load (2 x 32-bit output registers per lane).
+    /// `ldmatrix.sync.aligned.m8n8.x2.shared.b16` (2 x `.b32` output registers per lane).
     m8n8_x2,
-    /// 2 x 8x8 16-bit transposed matrix load (2 x 32-bit output registers per lane).
+    /// `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16` (2 x `.b32` transposed output registers).
     m8n8_x2_trans,
 
     /// Number of `.b32` output registers produced per warp lane (`4` for x4, `2` for x2).
@@ -360,6 +363,20 @@ pub const AtomicRmwOp = enum(u8) {
     min_u,
 };
 
+/// Memory ordering for atomic memory operations (`load`, `store`, `atomic_rmw`, `atomic_cmpxchg`).
+///
+/// Stored directly inside `MemFlags` (3 bits) so `store` distinguishes sequentially-consistent
+/// stores (lowering to `xchg` on x86_64) from release/monotonic/unordered stores (plain `mov`
+/// on x86_64 TSO) without adding a duplicate IR opcode or growing `ir.Inst` past 32 bytes.
+pub const AtomicOrdering = enum(u3) {
+    unordered = 0,
+    monotonic = 1,
+    acquire = 2,
+    release = 3,
+    acq_rel = 4,
+    seq_cst = 5,
+};
+
 pub const MemFlags = packed struct(u16) {
     is_volatile: bool = false,
     is_atomic: bool = false,
@@ -367,7 +384,12 @@ pub const MemFlags = packed struct(u16) {
     align_log2: u4 = 0,
     /// Address space for memory accesses (`.generic` for CPU, `.global`/`.shared` for GPU).
     addr_space: AddrSpace = .generic,
-    _pad: u7 = 0,
+    /// Atomic memory ordering when `is_atomic == true`; MUST be `.unordered` when `is_atomic == false`.
+    ordering: AtomicOrdering = .unordered,
+    /// When set on `.gpu_atomic`, lane 0 performs the global atomic and broadcasts the old
+    /// value through a compiler-reserved 4B LDS slot so the result is `.group_uniform`.
+    is_wg_uniform: bool = false,
+    _pad: u3 = 0,
 
     pub fn alignment(self: MemFlags) u32 {
         return @as(u32, 1) << self.align_log2;
@@ -387,6 +409,39 @@ pub const SymKind = enum(u8) {
     uav,
     extern_sym,
     lazy_sym,
+};
+
+/// Compact per-call metadata flags packed into 1 byte so `InstData.call` remains 20 bytes
+/// and `ir.Inst` stays within its 32-byte budget (even with Debug union safety tags).
+pub const CallFlags = packed struct(u8) {
+    is_std_eql_bytes: bool = false,
+    is_a64_sret: bool = false,
+    /// True when this direct `.call` targets the enclosing function itself with no
+    /// stack-passed arguments, no `sret`, no varargs, not `@call(.never_tail)`, and
+    /// no ELF interposition hazard — enabling SSA self-tail-recursion elimination (TRE).
+    is_self_call: bool = false,
+    _pad: u5 = 0,
+};
+
+/// System V AMD64 C variadic call SSE register-argument count (`%al` ABI contract).
+///
+/// Why: Under the x86_64 SysV ABI (§3.5.7), callers of C variadic functions must pass the
+/// exact number of SSE vector registers (`xmm0..xmm7`, i.e. `0..8`) used for arguments in
+/// `%al` (excluding stack-spilled floats). A dedicated `enum(u8)` with sentinel `.none = 0xff`
+/// avoids boolean soup, keeps `ir.Inst` within 32 bytes, and lets `verify.zig` reject counts > 8.
+pub const SysVVarArgsFpCount = enum(u8) {
+    none = 0xff,
+    _,
+
+    pub inline fn fromCount(n: u8) SysVVarArgsFpCount {
+        assert(n <= 8);
+        return @fromBackingInt(n);
+    }
+
+    pub inline fn count(self: SysVVarArgsFpCount) ?u8 {
+        if (self == .none) return null;
+        return @backingInt(self);
+    }
 };
 
 pub const VecElem = enum(u8) {
@@ -440,6 +495,7 @@ pub const VecBinOp = enum(u8) {
     add,
     sub,
     mul,
+    div,
     bit_and,
     bit_or,
     bit_xor,
@@ -447,6 +503,62 @@ pub const VecBinOp = enum(u8) {
     smax,
     umin,
     umax,
+    /// Unsigned rounded byte/word average `(zext(a) + zext(b) + 1) >> 1` (`[v]pavgb`/`[v]pavgw`).
+    uavg,
+    /// Signed widening `i16 * i16 -> adjacent i32 sum` (`[v]pmaddwd`):
+    /// `out_i32[k] = sext(a_i16[2k]) * sext(b_i16[2k]) + sext(a_i16[2k+1]) * sext(b_i16[2k+1])`.
+    maddwd,
+    /// Signed saturating integer lane addition (`SQADD` on AArch64, `PADDSB`/`PADDSW` on x86).
+    sadd_sat,
+    /// Signed saturating integer lane subtraction (`SQSUB` on AArch64, `PSUBSB`/`PSUBSW` on x86).
+    ssub_sat,
+};
+
+/// Element-wise unary SIMD vector operation for `.vun`.
+pub const VecUnOp = enum(u8) {
+    /// Signed integer lane absolute value (`i8`/`i16`/`i32` -> `[v]pabsb`/`[v]pabsw`/`[v]pabsd`).
+    abs,
+    /// Packed floating-point square root (`f32`/`f64` -> `[v]sqrtps`/`[v]sqrtpd`).
+    fsqrt,
+    /// Packed floating-point floor (`f32`/`f64` -> `[v]roundps`/`[v]roundpd imm=0x9`).
+    ffloor,
+    /// Packed floating-point ceil (`f32`/`f64` -> `[v]roundps`/`[v]roundpd imm=0xA`).
+    fceil,
+    /// Packed floating-point truncate toward zero (`f32`/`f64` -> `[v]roundps`/`[v]roundpd imm=0xB`).
+    ftrunc,
+    /// Packed floating-point round-to-nearest-even (`f32`/`f64` -> `[v]roundps`/`[v]roundpd imm=0x8`).
+    fround_even,
+    /// Packed signed `i32` -> `f32` conversion (`[v]cvtdq2ps`; `elem == .i32`).
+    i32_to_f32,
+    /// Packed `f32` -> signed `i32` truncating conversion (`[v]cvttps2dq`; `elem == .f32`).
+    f32_to_i32,
+    /// Packed lane population count (`vpopcnt{b,w,d,q}`: AVX-512VPOPCNTDQ for `i32`/`i64`, BITALG for `i8`/`i16`).
+    popcnt,
+    /// Packed signed `i64` -> `f64` conversion (`vcvtqq2pd`, AVX-512DQ + VL; `elem == .i64`).
+    i64_to_f64,
+    /// Packed unsigned `u64` -> `f64` conversion (`vcvtuqq2pd`, AVX-512DQ + VL; `elem == .i64`).
+    u64_to_f64,
+    /// Packed `f64` -> signed `i64` truncating conversion (`vcvttpd2qq`, AVX-512DQ + VL; `elem == .f64`).
+    f64_to_i64,
+    /// Packed `f64` -> unsigned `u64` truncating conversion (`vcvttpd2uqq`, AVX-512DQ + VL; `elem == .f64`).
+    f64_to_u64,
+};
+
+/// x86_64 AES-NI / VAES operation selector for `.x86_aes`.
+pub const X86AesOp = enum(u8) {
+    enc,
+    enclast,
+    dec,
+    declast,
+    imc,
+    keygenassist,
+};
+
+/// x86_64 SHA-NI SHA-256 operation selector for `.x86_sha256`.
+pub const X86Sha256Op = enum(u8) {
+    msg1,
+    msg2,
+    rnds2,
 };
 
 pub const VecRedOp = enum(u8) {
@@ -458,10 +570,40 @@ pub const VecRedOp = enum(u8) {
     smax,
     umin,
     umax,
+    /// IEEE-754-2008 NaN-ignoring minNum reduction across `.f32`/`.f64` lanes (`FMINNMV`/`FMINNMP`).
+    fmin,
+    /// IEEE-754-2008 NaN-ignoring maxNum reduction across `.f32`/`.f64` lanes (`FMAXNMV`/`FMAXNMP`).
+    fmax,
 };
 
 /// Integer division/remainder rounding mode shared between AIR lowering and IR tests.
 pub const DivModKind = enum { trunc, floor, ceil, rem, mod };
+
+/// Coarse memory-effect classification for an IR opcode or concrete instruction.
+///
+/// Used together with `OpTraits` as the single source of truth across GVN, LICM,
+/// sinking, loop transforms, scheduling, and ISel barrier queries so adding any
+/// future IR opcode forces compile-time classification rather than silent drift.
+pub const MemEffect = enum {
+    /// Touches no memory and imposes no ordering constraint.
+    none,
+    /// Reads memory without mutating it (non-volatile, non-atomic loads).
+    read,
+    /// Writes memory without global synchronization (non-volatile, non-atomic stores/bulk ops).
+    write,
+    /// Full memory/ordering/call barrier (calls, atomics, fences, volatile accesses, TLS thunks).
+    barrier,
+};
+
+/// Static behavioral traits for an `Opcode`, returned by the strictly exhaustive
+/// `Opcode.traits()` switch (zero `else =>` wildcards).
+pub const OpTraits = struct {
+    mem_effect: MemEffect,
+    may_trap: bool = false,
+    is_terminator: bool = false,
+    is_commutative: bool = false,
+    cheap_speculatable: bool = false,
+};
 
 pub const Opcode = enum(u8) {
     // Pseudo / SSA block parameter (only valid in `Block.params`)
@@ -484,6 +626,11 @@ pub const Opcode = enum(u8) {
     /// Compiler value/memory barrier (`void`, `data.un.a` = live scalar/ptr input).
     /// Lowers from `mem.doNotOptimizeAway`'s empty volatile `asm ("")`.
     asm_barrier,
+    /// Portable zero-cost bidirectional compiler memory barrier (`void`, `data.none`).
+    /// Lowers from `asm volatile ("" ::: .{ .memory = true })` on x86_64 and AArch64:
+    /// prevents all IR load/store forwarding, DSE, LICM, scheduling, and ISel memory
+    /// fusion across the barrier while emitting zero machine instructions.
+    compiler_barrier,
     /// AArch64 instruction synchronization barrier (`void`, `ISB SY` = `0xd5033fdf`).
     /// Lowers from `std.atomic.spinLoopHint()` (`asm volatile ("isb")`).
     a64_isb,
@@ -589,11 +736,20 @@ pub const Opcode = enum(u8) {
     vinsert, // insert scalar `val` at lane `lane` of v128/v256
     vload_ext, // contiguous widening load (i8/i16/i32 -> i32/i64 lanes)
     vfma, // packed FMA `(a * b) + c` (f32/f64, single rounding)
+    /// Packed integer dot-product accumulate (`c + dot(a, b)` into `i32` lanes; `data.vfma`):
+    /// - `elem == .i8`:  unsigned-byte * signed-byte 4-way dot into `i32` (`vpdpbusd`, AVX-512VNNI)
+    /// - `elem == .i16`: signed-word * signed-word 2-way dot into `i32` (`vpdpwssd`, AVX-512VNNI)
+    vdp,
     vcmp, // lane-wise compare -> all-1s / all-0s mask vector
     vselect, // lane-wise blend `mask ? t : f` (each mask lane MUST be all-1s or all-0s, e.g. from `vcmp`, so bitwise SSE2 fallback `(t & mask) | (~mask & f)` is sound)
     vmovemask, // extract MSB of each byte lane of v128/v256 into low 16/32 bits of i32 (`[v]pmovmskb`)
     vshufb, // in-lane 16-byte lookup/zero shuffle of v128/v256 (`[v]pshufb`)
     vshift_imm, // uniform immediate lane-wise shift of v128/v256 (`[v]psll/psrl/psra`)
+    vshift, // uniform lane-wise shift of v128/v256 by low 64-bit unsigned count in v128 (`[v]psll/psrl/psra`)
+    vstore_trunc, // contiguous narrowing vector store (`i32->{i8,i16}`, `i16->i8`, `i64->i32`)
+    vrev, // full-width lane reversal of v128/v256 (`out[k] = in[lanes - 1 - k]`)
+    vinterleave_lo, // full-width lower half of lane-interleaving (`[a[0], b[0], ..., a[L/2-1], b[L/2-1]]`)
+    vinterleave_hi, // full-width upper half of lane-interleaving (`[a[L/2], b[L/2], ..., a[L-1], b[L-1]]`)
 
     // Comparisons & select
     icmp,
@@ -611,11 +767,11 @@ pub const Opcode = enum(u8) {
     float_to_int_u,
     float_cast,
     f16_to_f32, // converts IEEE-754 binary16 in low 16 bits of i16/i32 to f32
-    gpu_pack_f16x2, // packs (lo: f32, hi: f32) -> packed IEEE-754 f16x2 i32 (accelerator IR)
+    gpu_pack_f16x2, // packs (lo: f32, hi: f32) -> packed IEEE-754 f16x2 i32 (`cvt.rn.f16x2.f32`, PTX sm_80+)
     ptr_to_int,
     int_to_ptr,
 
-    // Accelerator compute primitives (forwarded via `ZACC` v1 to `zest-accel`; rejected by CPU ISel)
+    // GPU compute primitives (lowered to SPIR-V 1.6; rejected by CPU ISel)
     gpu_builtin, // reads compute invocation/grid/subgroup coordinate (`i32`)
     gpu_push_const, // loads typed scalar or `.ptr` at `byte_off` from push-constant root block
     gpu_shared_ptr, // returns `.ptr` to workgroup-shared array slot `slot` + byte offset `off`
@@ -623,12 +779,12 @@ pub const Opcode = enum(u8) {
     gpu_subgroup, // subgroup reduction / broadcast_first collective
     gpu_mma, // warp-collective matrix multiply-accumulate returning opaque `.i64` token
     gpu_mma_extract, // pure extract of scalar `.f32` lane `0..3` from a `.gpu_mma` result
-    gpu_cp_async, // async global->shared DMA copy (side-effecting `.void`)
-    gpu_cp_async_ctl, // async copy group commit/wait barrier (side-effecting `.void`)
-    gpu_ldmatrix, // warp-collective shared->register matrix load returning opaque `.i64` token
+    gpu_cp_async, // async global->shared DMA copy (`sm_80+`, side-effecting `.void`)
+    gpu_cp_async_ctl, // async copy group commit/wait barrier (`sm_80+`, side-effecting `.void`)
+    gpu_ldmatrix, // warp-collective shared->register matrix load returning opaque `.i64` token (`sm_75+`)
     gpu_ldmatrix_extract, // pure extract of scalar `.i32` lane `0..1`/`0..3` from a `.gpu_ldmatrix` token
     gpu_atomic, // global or workgroup-shared atomic RMW returning previous value
-    atomic_rmw, // CPU atomic RMW returning previous value (lowered via LL/SC on AArch64)
+    atomic_rmw, // CPU atomic RMW returning previous value (x86_64 xchg/lock xadd/CAS loop, AArch64 LL/SC)
     atomic_cmpxchg, // CPU atomic compare-and-exchange returning observed value (strong LL/SC on AArch64)
 
     // Calls
@@ -643,29 +799,202 @@ pub const Opcode = enum(u8) {
     ret,
     trap,
     unreach,
+    /// Packed 2×FP16 fused multiply-add (`a_lo*b_lo + c_lo`, `a_hi*b_hi + c_hi`) returning
+    /// packed `i32` (`gfx90c` `v_pk_fma_f16`). Appended after `unreach` to preserve all
+    /// existing opcode ordinals for `func_cache` keys.
+    gpu_pk_fma_f16,
+    /// Converts scalar `.f32` to IEEE-754 binary16 bit pattern in `.i16` (round-to-nearest-even;
+    /// x86_64 F16C `vcvtps2ph imm=0`).
+    f32_to_f16,
+    /// Non-faulting hardware cache prefetch hint (`void`, `data.prefetch = { ptr, rw, locality, cache }`).
+    prefetch,
+    /// Element-wise unary SIMD vector op (`v128`/`v256`, `data.vun = { op, elem, a }`).
+    vun,
+    /// In-lane 16-byte concatenate-and-shift-right (`(a : b) >> (imm * 8)`, `[v]palignr`).
+    valignr,
+    /// Hardware CRC32C step (`i32`/`i64`, `data.bin = { a: crc_acc, b: i8/i16/i32/i64 }`).
+    x86_crc32,
+    /// Hardware 64x64->128 carry-less multiply (`v128`/`v256`, `data.valignr = { imm, a, b }`, `[v]pclmulqdq`).
+    x86_pclmulqdq,
+    /// Hardware AES-NI / VAES round, InvMixColumns, or KeyGenAssist (`v128`/`v256`, `data.x86_aes`).
+    x86_aes,
+    /// Hardware SHA-NI SHA-256 message schedule / compression rounds (`v128`, `data.x86_sha256`).
+    x86_sha256,
+    /// Converts `.f32` or `.f64` directly to IEEE-754 binary16 bit pattern in `.i16`
+    /// with single round-to-nearest-even (`FCVT Hd, Sn/Dn` on AArch64).
+    float_to_f16,
+    /// AArch64 `FEAT_CRC32` hardware CRC32/CRC32C step (`i32 = crc32{c}{b,h,w,x}(crc: i32, data: i8|i16|i32|i64)`).
+    a64_crc32,
+    /// 4×4-way 8-bit integer dot-product accumulate into `v4i32` (`SDOT`/`UDOT` on ARMv8.2+ `FEAT_DotProd`):
+    /// `out[k] = acc[k] +% sum_{j=0..3} (ext(a[4k+j]) *% ext(b[4k+j]))`.
+    vdot,
 
-    pub fn isTerminator(self: Opcode) bool {
+    /// Returns the static behavioral traits of this opcode.
+    ///
+    /// Strictly exhaustive (`switch (self)` with zero `else =>` wildcards) so adding
+    /// any new IR opcode requires explicit classification across every optimizer pass.
+    pub fn traits(self: Opcode) OpTraits {
         return switch (self) {
-            .jmp, .br_if, .br_table, .ret, .trap, .unreach => true,
-            else => false,
-        };
-    }
+            // Pseudo / SSA block parameter (handled explicitly by passes; never dead-removable).
+            .block_param => .{ .mem_effect = .none },
 
-    pub fn hasSideEffects(self: Opcode) bool {
-        return switch (self) {
-            .load,
-            .vload_ext,
-            .store,
-            .memcpy,
-            .memmove,
-            .memset,
+            // Constants & addresses.
+            .iconst => .{ .mem_effect = .none, .cheap_speculatable = true },
+            .fconst,
+            .undef,
+            .stack_addr,
+            .sym_addr,
+            .arg_addr,
+            .call_arg_addr,
+            .ret_addr,
+            => .{ .mem_effect = .none },
+
+            // Darwin Mach-O TLV thunk calls `_tlv_get_addr`, clobbering caller-saved regs
+            // and lazily initializing thread-local storage.
+            .tls_addr => .{ .mem_effect = .barrier },
+
+            // Explicit compiler/hardware barriers & context capture.
+            .asm_barrier,
+            .compiler_barrier,
+            .a64_isb,
+            .a64_capture_context,
+            => .{ .mem_effect = .barrier },
+
+            // Pure AArch64 scalar/SIMD intrinsics.
+            .a64_xpaclri,
+            .a64_sha256su0,
+            .a64_sha256su1,
+            .a64_sha256h,
+            .a64_sha256h2,
+            .a64_aese,
+            .a64_aesd,
+            .a64_aesmc,
+            .a64_aesimc,
+            .a64_pmull,
+            .a64_pmull2,
+            .a64_tbl,
+            .a64_ext12,
+            .a64_crc32,
+            => .{ .mem_effect = .none },
+
+            // Memory reads/writes (`Inst.memEffect` upgrades volatile/atomic flags to `.barrier`).
+            .load, .vload_ext => .{ .mem_effect = .read },
+            .store, .vstore_trunc, .memcpy, .memmove, .memset => .{ .mem_effect = .write },
+
+            // Integer arithmetic & bitwise.
+            .add,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            => .{ .mem_effect = .none, .is_commutative = true, .cheap_speculatable = true },
+            .sub,
+            .shl,
+            .shr_u,
+            .shr_s,
+            .neg,
+            .bit_not,
+            => .{ .mem_effect = .none, .cheap_speculatable = true },
+            .mul,
+            .mul_hi_u,
+            .mul_hi_s,
+            => .{ .mem_effect = .none, .is_commutative = true },
             .div_u,
             .div_s,
             .rem_u,
             .rem_s,
-            .call,
-            .call_indirect,
-            .call_ret2,
+            => .{ .mem_effect = .none, .may_trap = true },
+            .rotl,
+            .rotr,
+            .clz,
+            .ctz,
+            .popcnt,
+            .bswap,
+            .bit_reverse,
+            => .{ .mem_effect = .none },
+
+            // Pointer arithmetic.
+            .ptr_add => .{ .mem_effect = .none, .cheap_speculatable = true },
+
+            // Floating point.
+            .fadd,
+            .fmul,
+            .fmin,
+            .fmax,
+            => .{ .mem_effect = .none, .is_commutative = true },
+            .fsub,
+            .fdiv,
+            .fma,
+            .gpu_pk_fma_f16,
+            .fneg,
+            .fabs,
+            .fsqrt,
+            .ffloor,
+            .fceil,
+            .ftrunc,
+            .fround,
+            .fround_even,
+            .fexp,
+            => .{ .mem_effect = .none },
+
+            // Pure SIMD vector ops.
+            .vzero,
+            .vsplat,
+            .vbin,
+            .vun,
+            .valignr,
+            .vreduce,
+            .vextract,
+            .vinsert,
+            .vfma,
+            .vdp,
+            .vcmp,
+            .vselect,
+            .vmovemask,
+            .vshufb,
+            .vshift_imm,
+            .vshift,
+            .vrev,
+            .vinterleave_lo,
+            .vinterleave_hi,
+            .x86_crc32,
+            .x86_pclmulqdq,
+            .x86_aes,
+            .x86_sha256,
+            .vdot,
+            => .{ .mem_effect = .none },
+
+            // Comparisons & select (pure, trap-free, 1-cycle speculatable).
+            .icmp, .select => .{ .mem_effect = .none, .cheap_speculatable = true },
+            .fcmp => .{ .mem_effect = .none },
+
+            // Casts.
+            .zext, .sext, .trunc => .{ .mem_effect = .none, .cheap_speculatable = true },
+            .bitcast,
+            .int_to_float_s,
+            .int_to_float_u,
+            .float_cast,
+            .f16_to_f32,
+            .f32_to_f16,
+            .float_to_f16,
+            .gpu_pack_f16x2,
+            .ptr_to_int,
+            .int_to_ptr,
+            => .{ .mem_effect = .none },
+            .float_to_int_s, .float_to_int_u => .{ .mem_effect = .none, .may_trap = true },
+            // Cache prefetch hint: touches no architectural state, never faults, and must not
+            // invalidate GVN load forwarding, while `may_trap = true` preserves it against DCE
+            // and prevents speculative hoisting out of guarded branches.
+            .prefetch => .{ .mem_effect = .none, .may_trap = true },
+
+            // Pure GPU value reads & token lane extracts.
+            .gpu_builtin,
+            .gpu_push_const,
+            .gpu_shared_ptr,
+            .gpu_mma_extract,
+            .gpu_ldmatrix_extract,
+            => .{ .mem_effect = .none },
+
+            // GPU/CPU synchronization, collectives, async DMA, and atomics.
             .gpu_barrier,
             .gpu_subgroup,
             .gpu_mma,
@@ -675,18 +1004,24 @@ pub const Opcode = enum(u8) {
             .gpu_atomic,
             .atomic_rmw,
             .atomic_cmpxchg,
-            .asm_barrier,
-            .a64_isb,
-            .a64_capture_context,
-            .jmp,
-            .br_if,
-            .br_table,
-            .ret,
-            .trap,
-            .unreach,
-            => true,
-            else => false,
+            => .{ .mem_effect = .barrier },
+
+            // Calls.
+            .call, .call_indirect, .call_ret2 => .{ .mem_effect = .barrier },
+
+            // Terminators.
+            .jmp, .br_if, .br_table, .ret => .{ .mem_effect = .none, .is_terminator = true },
+            .trap, .unreach => .{ .mem_effect = .none, .may_trap = true, .is_terminator = true },
         };
+    }
+
+    pub fn isTerminator(self: Opcode) bool {
+        return self.traits().is_terminator;
+    }
+
+    pub fn hasSideEffects(self: Opcode) bool {
+        const t = self.traits();
+        return t.mem_effect != .none or t.may_trap or t.is_terminator;
     }
 
     pub fn isPure(self: Opcode) bool {
@@ -737,12 +1072,23 @@ pub const InstData = union {
     fcmp: struct { cond: FCmpCond, a: InstId, b: InstId },
     vsplat: struct { elem: VecElem, a: InstId },
     vbin: struct { op: VecBinOp, elem: VecElem, a: InstId, b: InstId },
+    vun: struct { op: VecUnOp, elem: VecElem, a: InstId },
+    valignr: struct { imm: u8, a: InstId, b: InstId },
     vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
     vextract: struct { elem: VecElem, lane: u8, a: InstId },
     vinsert: struct { elem: VecElem, lane: u8, vec: InstId, val: InstId },
     vshift_imm: struct { op: VecShiftOp, elem: VecElem, amt: u8, a: InstId },
+    vshift: struct { op: VecShiftOp, elem: VecElem, per_lane: bool = false, a: InstId, cnt: InstId },
+    prefetch: struct { ptr: InstId, rw: u1, locality: u2, cache: u1 },
+    x86_aes: struct { op: X86AesOp, imm: u8 = 0, a: InstId, b: InstId = .none },
+    x86_sha256: struct { op: X86Sha256Op, a: InstId, b: InstId, c: InstId = .none },
     vload_ext: struct { src_elem: VecElem, dst_elem: VecElem, signed: bool, flags: MemFlags, ptr: InstId, off: i32 },
+    vstore_trunc: struct { src_elem: VecElem, dst_elem: VecElem, flags: MemFlags, ptr: InstId, val: InstId, off: i32 },
+    vrev: struct { elem: VecElem, a: InstId },
+    vinterleave: struct { elem: VecElem, a: InstId, b: InstId },
     vfma: struct { elem: VecElem, a: InstId, b: InstId, c: InstId },
+    vdot: struct { signed: bool, a: InstId, b: InstId, acc: InstId },
+    crc32: struct { castagnoli: bool, a: InstId, b: InstId },
     vcmp: struct { elem: VecElem, is_float: bool, cond: u8, a: InstId, b: InstId },
     vselect: struct { elem: VecElem, mask: InstId, t: InstId, f: InstId },
     select: struct { cond: InstId, t: InstId, f: InstId },
@@ -750,7 +1096,7 @@ pub const InstData = union {
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
-    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false, is_a64_sret: bool = false },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, flags: CallFlags = .{}, sysv_varargs_fp_count: SysVVarArgsFpCount = .none },
     gpu_builtin: GpuBuiltin,
     gpu_push_const: u32,
     gpu_barrier: GpuBarrierKind,
@@ -775,6 +1121,41 @@ pub const Inst = struct {
     ty: ScalarType,
     block: BlockId,
     data: InstData,
+
+    /// Returns the effective `MemEffect` of this concrete instruction, upgrading
+    /// volatile or atomic memory operations (`.load`, `.vload_ext`, `.store`,
+    /// `.memcpy`, `.memmove`, `.memset`) from `.read`/`.write` to `.barrier`.
+    pub fn memEffect(self: *const Inst) MemEffect {
+        return switch (self.op) {
+            .load => if (self.data.load.flags.is_volatile or self.data.load.flags.is_atomic) .barrier else .read,
+            .vload_ext => if (self.data.vload_ext.flags.is_volatile or self.data.vload_ext.flags.is_atomic) .barrier else .read,
+            .store => if (self.data.store.flags.is_volatile or self.data.store.flags.is_atomic) .barrier else .write,
+            .vstore_trunc => if (self.data.vstore_trunc.flags.is_volatile or self.data.vstore_trunc.flags.is_atomic) .barrier else .write,
+            .memcpy, .memmove, .memset => if (self.data.mem_op.flags.is_volatile or self.data.mem_op.flags.is_atomic) .barrier else .write,
+            else => self.op.traits().mem_effect,
+        };
+    }
+
+    /// Returns true iff this instruction may be removed by Dead Code Elimination
+    /// when it has zero remaining uses across the function.
+    ///
+    /// Why separate from `Opcode.hasSideEffects()`:
+    /// - `Opcode.hasSideEffects()` stays conservatively `true` for `.load` and `.vload_ext`
+    ///   so hoisting / speculation passes (LICM, if-conversion, vectorization) NEVER
+    ///   speculatively execute a potentially trapping load on a path that didn't execute it.
+    /// - When a non-volatile, non-atomic `.load` or `.vload_ext` already executes and its
+    ///   result has ZERO uses (e.g. unused struct fields from inlined returns like
+    ///   `HashMap.getOrPut().key_ptr` or `AllocSetReset`), deleting it introduces zero new
+    ///   faults and is 100% sound under Zig/C memory semantics.
+    /// - Volatile and atomic loads (and `.tls_addr` thunks) have `memEffect() == .barrier`
+    ///   and are ALWAYS preserved even at zero uses.
+    pub fn isDeadRemovable(self: *const Inst) bool {
+        return switch (self.op) {
+            .load, .vload_ext => self.memEffect() == .read,
+            .block_param => false,
+            else => !self.op.hasSideEffects(),
+        };
+    }
 };
 
 comptime {
@@ -784,6 +1165,10 @@ comptime {
 pub const Block = struct {
     params: std.ArrayListUnmanaged(InstId) = .empty,
     insts: std.ArrayListUnmanaged(InstId) = .empty,
+    /// True when this block was entered via a cold/unlikely branch hint (`@branchHint(.cold)`,
+    /// `@branchHint(.unlikely)`, `try_cold`, `try_ptr_cold`) or terminates in `.trap`/`.unreach`.
+    /// Propagated to `mach.MBlock.is_cold` for cold-tail layout and ELF `.text.unlikely` splitting.
+    is_cold: bool = false,
 
     pub fn deinit(self: *Block, gpa: Allocator) void {
         self.params.deinit(gpa);
@@ -845,6 +1230,10 @@ pub const Func = struct {
     /// True iff entry block parameter `0` is an AArch64 AAPCS64 indirect-result (`sret`)
     /// pointer passed in `x8` (without consuming `x0..x7`).
     a64_sret: bool = false,
+    /// True iff this function directly invokes a `returns_twice` callee (`setjmp`, `sigsetjmp`,
+    /// `_setjmp`, `__sigsetjmp`, `vfork`). Disables both self-tail-recursion elimination (TRE)
+    /// and sibling tail-call unwinding so saved `jmp_buf` frames are never overwritten or torn down.
+    calls_returns_twice: bool = false,
     /// Bit `i` (entry block param `i < 64`, `ty == .ptr`) is set iff the parameter derives
     /// from a `*const T` or `[]const T` whose pointee `T` is deeply interior-immutable
     /// (non-volatile, non-`anyopaque`, and recursively free of `std.atomic.Value` and
@@ -1555,6 +1944,7 @@ pub const Func = struct {
             .arg_addr,
             .call_arg_addr,
             .ret_addr,
+            .compiler_barrier,
             .a64_isb,
             .gpu_builtin,
             .gpu_push_const,
@@ -1622,10 +2012,27 @@ pub const Func = struct {
             .float_to_int_u,
             .float_cast,
             .f16_to_f32,
+            .f32_to_f16,
+            .float_to_f16,
             .ptr_to_int,
             .int_to_ptr,
             .call_ret2,
             => try cb(ctx, inst.data.un.a),
+            .prefetch => try cb(ctx, inst.data.prefetch.ptr),
+            .vun => try cb(ctx, inst.data.vun.a),
+            .valignr, .x86_pclmulqdq => {
+                try cb(ctx, inst.data.valignr.a);
+                try cb(ctx, inst.data.valignr.b);
+            },
+            .x86_aes => {
+                try cb(ctx, inst.data.x86_aes.a);
+                if (inst.data.x86_aes.b != .none) try cb(ctx, inst.data.x86_aes.b);
+            },
+            .x86_sha256 => {
+                try cb(ctx, inst.data.x86_sha256.a);
+                try cb(ctx, inst.data.x86_sha256.b);
+                if (inst.data.x86_sha256.c != .none) try cb(ctx, inst.data.x86_sha256.c);
+            },
             .a64_sha256su0,
             .a64_aese,
             .a64_aesd,
@@ -1658,6 +2065,7 @@ pub const Func = struct {
             .fmin,
             .fmax,
             .gpu_pack_f16x2,
+            .x86_crc32,
             => {
                 try cb(ctx, inst.data.bin.a);
                 try cb(ctx, inst.data.bin.b);
@@ -1682,10 +2090,28 @@ pub const Func = struct {
                 try cb(ctx, inst.data.vinsert.val);
             },
             .vload_ext => try cb(ctx, inst.data.vload_ext.ptr),
-            .vfma => {
+            .vstore_trunc => {
+                try cb(ctx, inst.data.vstore_trunc.ptr);
+                try cb(ctx, inst.data.vstore_trunc.val);
+            },
+            .vrev => try cb(ctx, inst.data.vrev.a),
+            .vinterleave_lo, .vinterleave_hi => {
+                try cb(ctx, inst.data.vinterleave.a);
+                try cb(ctx, inst.data.vinterleave.b);
+            },
+            .vfma, .vdp => {
                 try cb(ctx, inst.data.vfma.a);
                 try cb(ctx, inst.data.vfma.b);
                 try cb(ctx, inst.data.vfma.c);
+            },
+            .vdot => {
+                try cb(ctx, inst.data.vdot.a);
+                try cb(ctx, inst.data.vdot.b);
+                try cb(ctx, inst.data.vdot.acc);
+            },
+            .a64_crc32 => {
+                try cb(ctx, inst.data.crc32.a);
+                try cb(ctx, inst.data.crc32.b);
             },
             .vcmp => {
                 try cb(ctx, inst.data.vcmp.a);
@@ -1701,12 +2127,16 @@ pub const Func = struct {
                 try cb(ctx, inst.data.bin.b);
             },
             .vshift_imm => try cb(ctx, inst.data.vshift_imm.a),
+            .vshift => {
+                try cb(ctx, inst.data.vshift.a);
+                try cb(ctx, inst.data.vshift.cnt);
+            },
             .select => {
                 try cb(ctx, inst.data.select.cond);
                 try cb(ctx, inst.data.select.t);
                 try cb(ctx, inst.data.select.f);
             },
-            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 try cb(ctx, inst.data.fma.a);
                 try cb(ctx, inst.data.fma.b);
                 try cb(ctx, inst.data.fma.c);
@@ -1744,6 +2174,305 @@ pub const Func = struct {
             },
             .ret => {
                 for (self.extraInsts(inst.data.ret.vals)) |v| try cb(ctx, v);
+            },
+        }
+    }
+
+    /// Rewrites every SSA `InstId` operand read by `inst` in place using `mapFn(ctx, id)`.
+    ///
+    /// Strictly exhaustive (`switch (inst.op)` with zero `else =>` wildcards) so adding any
+    /// new IR instruction with SSA operands triggers a compile error if remapping is omitted.
+    /// Instructions whose operand lists live in `self.extra` (`.gpu_mma`, `.call`,
+    /// `.call_indirect`, `.jmp`, `.br_if`, `.br_table`, `.ret`) are rewritten in place;
+    /// callers cloning instructions that share `self.extra` slices with an original must
+    /// allocate fresh `extra` lists for those opcodes rather than mutating shared slices.
+    pub fn remapOperands(
+        self: *Func,
+        inst: *Inst,
+        ctx: anytype,
+        comptime mapFn: fn (@TypeOf(ctx), InstId) InstId,
+    ) void {
+        switch (inst.op) {
+            .block_param,
+            .iconst,
+            .fconst,
+            .vzero,
+            .undef,
+            .stack_addr,
+            .sym_addr,
+            .tls_addr,
+            .arg_addr,
+            .call_arg_addr,
+            .ret_addr,
+            .compiler_barrier,
+            .a64_isb,
+            .gpu_builtin,
+            .gpu_push_const,
+            .gpu_shared_ptr,
+            .gpu_barrier,
+            .gpu_cp_async_ctl,
+            .trap,
+            .unreach,
+            => {},
+            .gpu_subgroup => {
+                inst.data.gpu_subgroup.a = mapFn(ctx, inst.data.gpu_subgroup.a);
+            },
+            .gpu_mma => {
+                for (self.extraInstsMut(inst.data.gpu_mma.args)) |*arg| {
+                    arg.* = mapFn(ctx, arg.*);
+                }
+            },
+            .gpu_mma_extract => {
+                inst.data.gpu_mma_extract.mma = mapFn(ctx, inst.data.gpu_mma_extract.mma);
+            },
+            .gpu_cp_async => {
+                inst.data.gpu_cp_async.dst_shared = mapFn(ctx, inst.data.gpu_cp_async.dst_shared);
+                inst.data.gpu_cp_async.src_global = mapFn(ctx, inst.data.gpu_cp_async.src_global);
+            },
+            .gpu_ldmatrix => {
+                inst.data.gpu_ldmatrix.ptr = mapFn(ctx, inst.data.gpu_ldmatrix.ptr);
+            },
+            .gpu_ldmatrix_extract => {
+                inst.data.gpu_ldmatrix_extract.tok = mapFn(ctx, inst.data.gpu_ldmatrix_extract.tok);
+            },
+            .gpu_atomic => {
+                inst.data.gpu_atomic.ptr = mapFn(ctx, inst.data.gpu_atomic.ptr);
+                inst.data.gpu_atomic.val = mapFn(ctx, inst.data.gpu_atomic.val);
+            },
+            .atomic_rmw => {
+                inst.data.atomic_rmw.ptr = mapFn(ctx, inst.data.atomic_rmw.ptr);
+                inst.data.atomic_rmw.val = mapFn(ctx, inst.data.atomic_rmw.val);
+            },
+            .atomic_cmpxchg => {
+                inst.data.atomic_cmpxchg.ptr = mapFn(ctx, inst.data.atomic_cmpxchg.ptr);
+                inst.data.atomic_cmpxchg.expected = mapFn(ctx, inst.data.atomic_cmpxchg.expected);
+                inst.data.atomic_cmpxchg.new_val = mapFn(ctx, inst.data.atomic_cmpxchg.new_val);
+            },
+            .neg,
+            .bit_not,
+            .asm_barrier,
+            .a64_xpaclri,
+            .a64_capture_context,
+            .a64_aesmc,
+            .a64_aesimc,
+            .clz,
+            .ctz,
+            .popcnt,
+            .bswap,
+            .bit_reverse,
+            .vmovemask,
+            .fneg,
+            .fabs,
+            .fsqrt,
+            .ffloor,
+            .fceil,
+            .ftrunc,
+            .fround,
+            .fround_even,
+            .fexp,
+            .zext,
+            .sext,
+            .trunc,
+            .bitcast,
+            .int_to_float_s,
+            .int_to_float_u,
+            .float_to_int_s,
+            .float_to_int_u,
+            .float_cast,
+            .f16_to_f32,
+            .f32_to_f16,
+            .float_to_f16,
+            .ptr_to_int,
+            .int_to_ptr,
+            .call_ret2,
+            => {
+                inst.data.un.a = mapFn(ctx, inst.data.un.a);
+            },
+            .prefetch => {
+                inst.data.prefetch.ptr = mapFn(ctx, inst.data.prefetch.ptr);
+            },
+            .vun => {
+                inst.data.vun.a = mapFn(ctx, inst.data.vun.a);
+            },
+            .valignr, .x86_pclmulqdq => {
+                inst.data.valignr.a = mapFn(ctx, inst.data.valignr.a);
+                inst.data.valignr.b = mapFn(ctx, inst.data.valignr.b);
+            },
+            .x86_aes => {
+                inst.data.x86_aes.a = mapFn(ctx, inst.data.x86_aes.a);
+                if (inst.data.x86_aes.b != .none) inst.data.x86_aes.b = mapFn(ctx, inst.data.x86_aes.b);
+            },
+            .x86_sha256 => {
+                inst.data.x86_sha256.a = mapFn(ctx, inst.data.x86_sha256.a);
+                inst.data.x86_sha256.b = mapFn(ctx, inst.data.x86_sha256.b);
+                if (inst.data.x86_sha256.c != .none) inst.data.x86_sha256.c = mapFn(ctx, inst.data.x86_sha256.c);
+            },
+            .a64_sha256su0,
+            .a64_aese,
+            .a64_aesd,
+            .a64_pmull,
+            .a64_pmull2,
+            .a64_tbl,
+            .a64_ext12,
+            .add,
+            .sub,
+            .mul,
+            .mul_hi_u,
+            .mul_hi_s,
+            .div_u,
+            .div_s,
+            .rem_u,
+            .rem_s,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .shr_u,
+            .shr_s,
+            .rotl,
+            .rotr,
+            .ptr_add,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fmin,
+            .fmax,
+            .gpu_pack_f16x2,
+            .x86_crc32,
+            .vshufb,
+            => {
+                inst.data.bin.a = mapFn(ctx, inst.data.bin.a);
+                inst.data.bin.b = mapFn(ctx, inst.data.bin.b);
+            },
+            .icmp => {
+                inst.data.icmp.a = mapFn(ctx, inst.data.icmp.a);
+                inst.data.icmp.b = mapFn(ctx, inst.data.icmp.b);
+            },
+            .fcmp => {
+                inst.data.fcmp.a = mapFn(ctx, inst.data.fcmp.a);
+                inst.data.fcmp.b = mapFn(ctx, inst.data.fcmp.b);
+            },
+            .vsplat => {
+                inst.data.vsplat.a = mapFn(ctx, inst.data.vsplat.a);
+            },
+            .vbin => {
+                inst.data.vbin.a = mapFn(ctx, inst.data.vbin.a);
+                inst.data.vbin.b = mapFn(ctx, inst.data.vbin.b);
+            },
+            .vreduce => {
+                inst.data.vred.a = mapFn(ctx, inst.data.vred.a);
+            },
+            .vextract => {
+                inst.data.vextract.a = mapFn(ctx, inst.data.vextract.a);
+            },
+            .vinsert => {
+                inst.data.vinsert.vec = mapFn(ctx, inst.data.vinsert.vec);
+                inst.data.vinsert.val = mapFn(ctx, inst.data.vinsert.val);
+            },
+            .vload_ext => {
+                inst.data.vload_ext.ptr = mapFn(ctx, inst.data.vload_ext.ptr);
+            },
+            .vstore_trunc => {
+                inst.data.vstore_trunc.ptr = mapFn(ctx, inst.data.vstore_trunc.ptr);
+                inst.data.vstore_trunc.val = mapFn(ctx, inst.data.vstore_trunc.val);
+            },
+            .vrev => {
+                inst.data.vrev.a = mapFn(ctx, inst.data.vrev.a);
+            },
+            .vinterleave_lo, .vinterleave_hi => {
+                inst.data.vinterleave.a = mapFn(ctx, inst.data.vinterleave.a);
+                inst.data.vinterleave.b = mapFn(ctx, inst.data.vinterleave.b);
+            },
+            .vfma, .vdp => {
+                inst.data.vfma.a = mapFn(ctx, inst.data.vfma.a);
+                inst.data.vfma.b = mapFn(ctx, inst.data.vfma.b);
+                inst.data.vfma.c = mapFn(ctx, inst.data.vfma.c);
+            },
+            .vdot => {
+                inst.data.vdot.a = mapFn(ctx, inst.data.vdot.a);
+                inst.data.vdot.b = mapFn(ctx, inst.data.vdot.b);
+                inst.data.vdot.acc = mapFn(ctx, inst.data.vdot.acc);
+            },
+            .a64_crc32 => {
+                inst.data.crc32.a = mapFn(ctx, inst.data.crc32.a);
+                inst.data.crc32.b = mapFn(ctx, inst.data.crc32.b);
+            },
+            .vcmp => {
+                inst.data.vcmp.a = mapFn(ctx, inst.data.vcmp.a);
+                inst.data.vcmp.b = mapFn(ctx, inst.data.vcmp.b);
+            },
+            .vselect => {
+                inst.data.vselect.mask = mapFn(ctx, inst.data.vselect.mask);
+                inst.data.vselect.t = mapFn(ctx, inst.data.vselect.t);
+                inst.data.vselect.f = mapFn(ctx, inst.data.vselect.f);
+            },
+            .vshift_imm => {
+                inst.data.vshift_imm.a = mapFn(ctx, inst.data.vshift_imm.a);
+            },
+            .vshift => {
+                inst.data.vshift.a = mapFn(ctx, inst.data.vshift.a);
+                inst.data.vshift.cnt = mapFn(ctx, inst.data.vshift.cnt);
+            },
+            .select => {
+                inst.data.select.cond = mapFn(ctx, inst.data.select.cond);
+                inst.data.select.t = mapFn(ctx, inst.data.select.t);
+                inst.data.select.f = mapFn(ctx, inst.data.select.f);
+            },
+            .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+                inst.data.fma.a = mapFn(ctx, inst.data.fma.a);
+                inst.data.fma.b = mapFn(ctx, inst.data.fma.b);
+                inst.data.fma.c = mapFn(ctx, inst.data.fma.c);
+            },
+            .load => {
+                inst.data.load.ptr = mapFn(ctx, inst.data.load.ptr);
+            },
+            .store => {
+                inst.data.store.ptr = mapFn(ctx, inst.data.store.ptr);
+                inst.data.store.val = mapFn(ctx, inst.data.store.val);
+            },
+            .memcpy, .memmove, .memset => {
+                inst.data.mem_op.dst = mapFn(ctx, inst.data.mem_op.dst);
+                inst.data.mem_op.src_or_byte = mapFn(ctx, inst.data.mem_op.src_or_byte);
+                inst.data.mem_op.len = mapFn(ctx, inst.data.mem_op.len);
+            },
+            .call, .call_indirect => {
+                for (self.extraInstsMut(inst.data.call.args)) |*arg| {
+                    arg.* = mapFn(ctx, arg.*);
+                }
+            },
+            .jmp => {
+                for (self.extraInstsMut(inst.data.jmp.args)) |*arg| {
+                    arg.* = mapFn(ctx, arg.*);
+                }
+            },
+            .br_if => {
+                inst.data.br_if.cond = mapFn(ctx, inst.data.br_if.cond);
+                const br = self.getBrIf(inst.data.br_if.payload);
+                for (self.extraInstsMut(br.then_args)) |*arg| {
+                    arg.* = mapFn(ctx, arg.*);
+                }
+                for (self.extraInstsMut(br.else_args)) |*arg| {
+                    arg.* = mapFn(ctx, arg.*);
+                }
+            },
+            .br_table => {
+                inst.data.br_table.val = mapFn(ctx, inst.data.br_table.val);
+                const view = self.getBrTable(inst.data.br_table.payload);
+                for (self.extraInstsMut(view.default_args)) |*arg| {
+                    arg.* = mapFn(ctx, arg.*);
+                }
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(self, @intCast(ci));
+                    for (self.extraInstsMut(c.args)) |*arg| {
+                        arg.* = mapFn(ctx, arg.*);
+                    }
+                }
+            },
+            .ret => {
+                for (self.extraInstsMut(inst.data.ret.vals)) |*v| {
+                    v.* = mapFn(ctx, v.*);
+                }
             },
         }
     }
@@ -1876,4 +2605,129 @@ pub fn emitConstEqlBytes(
     const diff = try func.appendInst(gpa, bb, .bit_or, chunk_ty, .{ .bin = .{ .a = d0, .b = d1 } });
     const zero = try func.addIconst(gpa, bb, chunk_ty, 0);
     return func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = diff, .b = zero } });
+}
+
+/// One non-overlapping scalar leaf field extracted by flattening a small aggregate for typed copy.
+///
+/// Why: Copying structs field-by-field at exact scalar widths (rather than chunked 8/16/32B
+/// `emitCopyBytes` loads/stores) eliminates x86_64 store-to-load forwarding (STLF) stalls across
+/// mixed field widths (e.g. `Token { tag: i8, loc: { start: usize, end: usize } }`) and allows
+/// SROA + `mem2reg` to promote temporary aggregate stack slots completely into SSA registers.
+pub const CopyLeaf = struct {
+    off: u32,
+    size: u8, // strictly in {1, 2, 4, 8}
+    sty: ScalarType,
+};
+
+/// Returns true iff any two leaves in `leaves` overlap in byte range `[off, off + size)`.
+/// Uses a bounded pairwise check (input length is `<= 16`) with zero heap allocation.
+pub fn leavesHaveOverlap(leaves: []const CopyLeaf) bool {
+    for (leaves, 0..) |a, i| {
+        const a_end: u64 = @as(u64, a.off) + a.size;
+        for (leaves[i + 1 ..]) |b| {
+            const b_end: u64 = @as(u64, b.off) + b.size;
+            if (@as(u64, a.off) < b_end and @as(u64, b.off) < a_end) return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `leaves` do not cover every byte in `[0, total_size)`.
+/// Used to keep `.extern` struct copies bit-exact (e.g. when passed to C `memcmp`/hashing)
+/// by rejecting field-only scalarization whenever padding bytes exist.
+pub fn leavesHavePadding(leaves: []const CopyLeaf, total_size: u64) bool {
+    if (leavesHaveOverlap(leaves)) return true;
+    var covered: u64 = 0;
+    for (leaves) |l| {
+        const end: u64 = @as(u64, l.off) + l.size;
+        if (end > total_size) return true;
+        covered += l.size;
+    }
+    return covered != total_size;
+}
+
+/// Returns true iff `dst_ptr` and `src_ptr` are provably disjoint memory regions.
+///
+/// Sound cases:
+/// - Two distinct local stack slots (`stack_addr` with `slot_a != slot_b`), or
+/// - One local `stack_addr` slot and the function's hidden `sret_ptr` parameter (a callee's
+///   private stack frame can never alias a caller-allocated return buffer).
+/// Conservative (`false`) for all other pointer pairs so callers fall back to load-all-then-
+/// store-all ordering.
+pub fn isProvablyNoAlias(func: *const Func, dst_ptr: InstId, src_ptr: InstId, sret_ptr: InstId) bool {
+    if (dst_ptr == src_ptr) return false;
+    const di = func.instConst(dst_ptr);
+    const si = func.instConst(src_ptr);
+    if (di.op == .stack_addr and si.op == .stack_addr) {
+        return di.data.slot_off.slot != si.data.slot_off.slot;
+    }
+    if (sret_ptr != .none) {
+        if (dst_ptr == sret_ptr and si.op == .stack_addr) return true;
+        if (src_ptr == sret_ptr and di.op == .stack_addr) return true;
+    }
+    return false;
+}
+
+/// Emits typed scalar loads/stores for `leaves` (up to 16 leaves, non-overlapping).
+///
+/// Alias safety & register pressure:
+/// - Non-volatile self-copy (`dst_ptr == src_ptr`) emits 0 instructions.
+/// - When `isProvablyNoAlias` holds (e.g. distinct local slots or `sret` vs local slot),
+///   interleaves `load`/`store` per leaf (peak live register pressure = 1).
+/// - Otherwise (pointers may overlap), loads ALL leaves into SSA temporaries before issuing
+///   ANY store, matching `memmove` semantics even when `src` and `dst` overlap partially.
+pub fn emitCopyLeaves(
+    func: *Func,
+    gpa: Allocator,
+    bb: BlockId,
+    dst_ptr: InstId,
+    src_ptr: InstId,
+    leaves: []const CopyLeaf,
+    dst_flags: MemFlags,
+    src_flags: MemFlags,
+    sret_ptr: InstId,
+) Allocator.Error!void {
+    assert(leaves.len <= 16);
+    if (leaves.len == 0) return;
+    const is_vol = dst_flags.is_volatile or src_flags.is_volatile;
+    if (!is_vol and dst_ptr == src_ptr) return;
+
+    const no_alias = isProvablyNoAlias(func, dst_ptr, src_ptr, sret_ptr);
+    if (no_alias) {
+        for (leaves) |l| {
+            const off_i32: i32 = @intCast(l.off);
+            const v = try func.appendInst(gpa, bb, .load, l.sty, .{
+                .load = .{ .ptr = src_ptr, .off = off_i32, .flags = subMemFlags(src_flags, l.off) },
+            });
+            _ = try func.appendInst(gpa, bb, .store, .void, .{
+                .store = .{ .ptr = dst_ptr, .val = v, .off = off_i32, .flags = subMemFlags(dst_flags, l.off) },
+            });
+        }
+        return;
+    }
+
+    var loaded: [16]InstId = undefined;
+    for (leaves, 0..) |l, i| {
+        loaded[i] = try func.appendInst(gpa, bb, .load, l.sty, .{
+            .load = .{ .ptr = src_ptr, .off = @intCast(l.off), .flags = subMemFlags(src_flags, l.off) },
+        });
+    }
+    for (leaves, 0..) |l, i| {
+        _ = try func.appendInst(gpa, bb, .store, .void, .{
+            .store = .{ .ptr = dst_ptr, .val = loaded[i], .off = @intCast(l.off), .flags = subMemFlags(dst_flags, l.off) },
+        });
+    }
+}
+
+fn subMemFlags(base: MemFlags, off: u64) MemFlags {
+    const al = base.alignment();
+    if (al <= 1 or off == 0) return base;
+    const new_al = std.math.gcd(al, off);
+    return .{
+        .is_volatile = base.is_volatile,
+        .is_atomic = base.is_atomic,
+        .align_log2 = @intCast(@ctz(new_al)),
+        .addr_space = base.addr_space,
+        .ordering = base.ordering,
+    };
 }

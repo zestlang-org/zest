@@ -539,6 +539,65 @@ pub const Cfg = struct {
         const l = self.loops[lid.index()];
         return self.loop_latches_buf[l.latches_start..][0..l.latches_len];
     }
+
+    /// Marks every block targeted by at least one unreachable predecessor's terminator,
+    /// returning `null` (zero allocation) when all blocks in `func` are reachable.
+    ///
+    /// Why: `Cfg.preds` only indexes reachable predecessors, whereas `verify.verify`
+    /// checks block-argument arity on every block in `func.blocks`. Passes that append
+    /// new block parameters (Load-PRE, loop memory promotion, loop unrolling) must skip
+    /// join blocks with dead incoming edges unless those dead edges are updated too.
+    pub fn computeHasUnreachPred(
+        self: *const Cfg,
+        gpa: Allocator,
+        func: *const Func,
+    ) Allocator.Error!?[]bool {
+        const num_blocks = func.blocks.items.len;
+        if (self.rpo.len == num_blocks) return null;
+        const has_unreach = try gpa.alloc(bool, num_blocks);
+        @memset(has_unreach, false);
+        for (0..num_blocks) |bi| {
+            const bid = BlockId.fromIndex(@intCast(bi));
+            if (self.isReachable(bid)) continue;
+            const blk = func.blockConst(bid);
+            const term_id = blk.terminator() orelse continue;
+            const Marker = struct {
+                flags: []bool,
+                fn visit(s: *@This(), target: BlockId, _: ExtraRange) error{}!void {
+                    if (target != .none and target.index() < s.flags.len) {
+                        s.flags[target.index()] = true;
+                    }
+                }
+            };
+            var m: Marker = .{ .flags = has_unreach };
+            func.forEachSuccEdge(func.instConst(term_id), &m, error{}, Marker.visit) catch unreachable;
+        }
+        return has_unreach;
+    }
+
+    /// Returns `true` iff any unreachable block in `func` has a terminator edge targeting `target`.
+    /// Zero-allocation fast-path when all blocks are reachable (`self.rpo.len == func.blocks.items.len`).
+    pub fn hasUnreachablePredTargeting(self: *const Cfg, func: *const Func, target: BlockId) bool {
+        const num_blocks = func.blocks.items.len;
+        if (self.rpo.len == num_blocks) return false;
+        for (0..num_blocks) |bi| {
+            const bid = BlockId.fromIndex(@intCast(bi));
+            if (self.isReachable(bid)) continue;
+            const blk = func.blockConst(bid);
+            const term_id = blk.terminator() orelse continue;
+            const Finder = struct {
+                want: BlockId,
+                found: bool = false,
+                fn visit(s: *@This(), succ: BlockId, _: ExtraRange) error{}!void {
+                    if (succ == s.want) s.found = true;
+                }
+            };
+            var f: Finder = .{ .want = target };
+            func.forEachSuccEdge(func.instConst(term_id), &f, error{}, Finder.visit) catch unreachable;
+            if (f.found) return true;
+        }
+        return false;
+    }
 };
 
 fn intersectDom(idom: []const BlockId, rpo_index: []const u32, b1_in: BlockId, b2_in: BlockId) BlockId {

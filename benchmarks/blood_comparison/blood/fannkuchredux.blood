@@ -1,0 +1,96 @@
+// CLBG Fannkuch-Redux Benchmark for Blood (N = 12)
+// Minimal usize index-type fix over upstream github.com/jkindrix/blood
+// benchmarks/clbg/blood/fannkuchredux.blood so self-hosted Blood 0.1.0 (first_gen)
+// typechecks array indices cleanly (algorithm untouched).
+
+fn fannkuch() -> (i32, i32) {
+    let n: usize = 12;
+
+    let mut perm: [i32; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut perm1: [i32; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut count: [usize; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    let mut i: usize = 0;
+    while i < n {
+        perm1[i] = i as i32;
+        i = i + 1;
+    }
+
+    let mut max_flips: i32 = 0;
+    let mut checksum: i32 = 0;
+    let mut r: usize = n;
+    let mut nperm: u64 = 0;
+
+    let mut done = false;
+    while !done {
+        while r != 1 {
+            count[r - 1] = r;
+            r = r - 1;
+        }
+
+        i = 0;
+        while i < n {
+            perm[i] = perm1[i];
+            i = i + 1;
+        }
+
+        let mut flips: i32 = 0;
+        let mut k: usize = perm[0] as usize;
+        while k != 0 {
+            let k2: usize = (k + 1) / 2;
+            i = 0;
+            while i < k2 {
+                let tmp = perm[i];
+                perm[i] = perm[k - i];
+                perm[k - i] = tmp;
+                i = i + 1;
+            }
+            flips = flips + 1;
+            k = perm[0] as usize;
+        }
+
+        if flips > max_flips {
+            max_flips = flips;
+        }
+        if (nperm & 1) == 0 {
+            checksum = checksum + flips;
+        } else {
+            checksum = checksum - flips;
+        }
+        nperm = nperm + 1;
+
+        let mut inner_done = false;
+        while !inner_done {
+            if r == n {
+                done = true;
+                inner_done = true;
+            } else {
+                let perm0 = perm1[0];
+                i = 0;
+                while i < r {
+                    perm1[i] = perm1[i + 1];
+                    i = i + 1;
+                }
+                perm1[r] = perm0;
+                count[r] = count[r] - 1;
+                if count[r] > 0 {
+                    inner_done = true;
+                } else {
+                    r = r + 1;
+                }
+            }
+        }
+    }
+
+    (checksum, max_flips)
+}
+
+fn main() {
+    let result = fannkuch();
+    let checksum = result.0;
+    let max_flips = result.1;
+
+    println_int(checksum);
+    print_str("Pfannkuchen(12) = ");
+    println_int(max_flips);
+}

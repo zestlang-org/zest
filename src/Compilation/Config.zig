@@ -298,7 +298,12 @@ pub fn resolve(options: Options) ResolveError!Config {
         break :b options.link_libunwind orelse false;
     };
 
-    const import_memory = options.import_memory orelse (options.output_mode == .Obj);
+    // Relocatable Wasm outputs (both `.o` objects and static `.a` archives whose
+    // members are relocatable objects) must import `__linear_memory` rather than
+    // defining/exporting their own memory section.
+    const is_relocatable = options.output_mode == .Obj or
+        (options.output_mode == .Lib and link_mode == .static);
+    const import_memory = options.import_memory orelse is_relocatable;
     const export_memory = b: {
         if (link_mode == .dynamic) {
             if (options.export_memory == true) return error.ExportMemoryAndDynamicIncompatible;

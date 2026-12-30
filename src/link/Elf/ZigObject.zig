@@ -40,6 +40,13 @@ tls_variables: TlsTable = .{},
 
 /// Table of tracked `Uav`s.
 uavs: UavTable = .{},
+/// Optional `.rodata` jump-table symbol owned by a function symbol (`func_sym_index -> jt_sym_index`).
+/// Tracked so incremental `updateFunc` / `freeNavMetadata` cleanly frees stale jump-table atoms.
+jump_tables: std.AutoArrayHashMapUnmanaged(Symbol.Index, Symbol.Index) = .empty,
+/// Optional `.text.unlikely` cold-code fragment symbol owned by a function symbol
+/// (`func_sym_index -> cold_sym_index`). Tracked so incremental `updateFunc` /
+/// `freeNavMetadata` cleanly frees stale cold-code atoms.
+cold_code_atoms: std.AutoArrayHashMapUnmanaged(Symbol.Index, Symbol.Index) = .empty,
 
 debug_info_section_dirty: bool = false,
 debug_abbrev_section_dirty: bool = false,
@@ -52,6 +59,7 @@ debug_rnglists_section_dirty: bool = false,
 eh_frame_section_dirty: bool = false,
 
 text_index: ?Symbol.Index = null,
+text_unlikely_index: ?Symbol.Index = null,
 rodata_index: ?Symbol.Index = null,
 data_relro_index: ?Symbol.Index = null,
 data_index: ?Symbol.Index = null,
@@ -257,6 +265,8 @@ pub fn deinit(self: *ZigObject, allocator: Allocator) void {
         meta.exports.deinit(allocator);
     }
     self.uavs.deinit(allocator);
+    self.jump_tables.deinit(allocator);
+    self.cold_code_atoms.deinit(allocator);
     self.tls_variables.deinit(allocator);
 
     if (self.dwarf) |*dwarf| {
@@ -741,7 +751,6 @@ pub fn checkDuplicates(self: *ZigObject, dupes: anytype, elf_file: *Elf) error{O
 pub fn readFileContents(self: *ZigObject, elf_file: *Elf) !void {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
-    const io = comp.io;
     const shsize: u64 = switch (elf_file.ptr_width) {
         .p32 => @sizeOf(elf.Elf32_Shdr),
         .p64 => @sizeOf(elf.Elf64_Shdr),
@@ -754,7 +763,7 @@ pub fn readFileContents(self: *ZigObject, elf_file: *Elf) !void {
     const size = std.math.cast(usize, end_pos) orelse return error.Overflow;
     try self.data.resize(gpa, size);
 
-    const amt = try elf_file.base.file.?.readPositionalAll(io, self.data.items, 0);
+    const amt = try elf_file.readOutputPositionalAll(self.data.items, 0);
     if (amt != size) return error.InputOutput;
 }
 
@@ -861,7 +870,10 @@ pub fn addAtomsToRelaSections(self: *ZigObject, elf_file: *Elf) !void {
 pub fn updateSymtabSize(self: *ZigObject, elf_file: *Elf) !void {
     for (self.local_symbols.items) |index| {
         const local = &self.symbols.items[index];
-        if (local.atom(elf_file)) |atom_ptr| if (!atom_ptr.alive) continue;
+        if (local.atom(elf_file)) |atom_ptr| if (!atom_ptr.alive) {
+            local.flags.output_symtab = false;
+            continue;
+        };
         const name = local.name(elf_file);
         assert(name.len > 0);
         const esym = local.elfSym(elf_file);
@@ -880,7 +892,10 @@ pub fn updateSymtabSize(self: *ZigObject, elf_file: *Elf) !void {
         const ref = elf_file.resolver.values.items[resolv - 1];
         const ref_sym = elf_file.symbol(ref) orelse continue;
         if (ref_sym.file(elf_file).?.index() != self.index) continue;
-        if (global.atom(elf_file)) |atom_ptr| if (!atom_ptr.alive) continue;
+        if (global.atom(elf_file)) |atom_ptr| if (!atom_ptr.alive) {
+            global.flags.output_symtab = false;
+            continue;
+        };
         global.flags.output_symtab = true;
         if (global.isLocal(elf_file)) {
             global.addExtra(.{ .symtab = self.output_symtab_ctx.nlocals }, elf_file);
@@ -924,13 +939,12 @@ pub fn writeSymtab(self: ZigObject, elf_file: *Elf) void {
 pub fn codeAlloc(self: *ZigObject, elf_file: *Elf, atom_index: Atom.Index) ![]u8 {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
-    const io = comp.io;
     const atom_ptr = self.atom(atom_index).?;
     const file_offset = atom_ptr.offset(elf_file);
     const size = std.math.cast(usize, atom_ptr.size) orelse return error.Overflow;
     const code = try gpa.alloc(u8, size);
     errdefer gpa.free(code);
-    const amt = try elf_file.base.file.?.readPositionalAll(io, code, file_offset);
+    const amt = try elf_file.readOutputPositionalAll(code, file_offset);
     if (amt != code.len) {
         log.err("fetching code for {s} failed", .{atom_ptr.name(elf_file)});
         return error.InputOutput;
@@ -1015,19 +1029,6 @@ pub fn uavSymbol(
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
-    const osec = if (self.data_relro_index) |sym_index|
-        self.symbol(sym_index).outputShndx(elf_file).?
-    else osec: {
-        const osec = try elf_file.addSection(.{
-            .name = try elf_file.insertShString(".data.rel.ro"),
-            .type = elf.SHT_PROGBITS,
-            .addralign = 1,
-            .flags = elf.SHF_ALLOC | elf.SHF_WRITE,
-        });
-        self.data_relro_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".data.rel.ro"), osec);
-        break :osec osec;
-    };
-
     var name_buf: [32]u8 = undefined;
     const name = std.mem.print(&name_buf, "__anon_{d}", .{
         @backingInt(uav),
@@ -1038,7 +1039,6 @@ pub fn uavSymbol(
         name,
         val,
         uav_alignment,
-        osec,
     ) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => |e| return elf_file.base.comp.link_diags.fail(
@@ -1078,7 +1078,44 @@ pub fn getOrCreateMetadataForLazySymbol(
     return symbol_index;
 }
 
+/// Frees an owned `.rodata` jump-table atom cleanly while keeping its `local_symbols`
+/// entry's `ref` intact and explicitly marking `jt_atom.alive = false` (because `Atom.free`
+/// resets `self.* = .{}` whose struct default is `alive = true`!) so `updateSymtabSize`,
+/// `addAtomsToRelaSections`, and `Elf.flushInner` skip it cleanly.
+fn freeJumpTableAtom(self: *ZigObject, elf_file: *Elf, jt_sym_index: Symbol.Index) void {
+    const jt_sym = self.symbol(jt_sym_index);
+    jt_sym.flags.output_symtab = false;
+    if (jt_sym.atom(elf_file)) |jt_atom| {
+        if (jt_atom.alive) {
+            jt_atom.free(elf_file);
+            jt_atom.alive = false;
+        }
+    }
+}
+
+/// Frees an owned `.text.unlikely` cold-code fragment atom cleanly while keeping its
+/// `local_symbols` entry's `ref` intact, clearing `output_symtab` so incremental flushes
+/// never write stale symtab/strtab entries, and explicitly marking `cold_atom.alive = false`
+/// (because `Atom.free` resets `self.* = .{}` whose struct default is `alive = true`!) so
+/// `updateSymtabSize`, `addAtomsToRelaSections`, and `Elf.flushInner` skip it cleanly.
+fn freeColdCodeAtom(self: *ZigObject, elf_file: *Elf, cold_sym_index: Symbol.Index) void {
+    const cold_sym = self.symbol(cold_sym_index);
+    cold_sym.flags.output_symtab = false;
+    if (cold_sym.atom(elf_file)) |cold_atom| {
+        if (cold_atom.alive) {
+            cold_atom.free(elf_file);
+            cold_atom.alive = false;
+        }
+    }
+}
+
 fn freeNavMetadata(self: *ZigObject, elf_file: *Elf, sym_index: Symbol.Index) void {
+    if (self.jump_tables.fetchSwapRemove(sym_index)) |kv| {
+        self.freeJumpTableAtom(elf_file, kv.value);
+    }
+    if (self.cold_code_atoms.fetchSwapRemove(sym_index)) |kv| {
+        self.freeColdCodeAtom(elf_file, kv.value);
+    }
     const sym = self.symbol(sym_index);
     sym.atom(elf_file).?.free(elf_file);
     log.debug("adding %{d} to local symbols free list", .{sym_index});
@@ -1129,6 +1166,65 @@ fn addSectionSymbol(self: *ZigObject, allocator: Allocator, name_off: u32, shndx
     return index;
 }
 
+/// Returns the output section index for `.text.unlikely` (`SHF_ALLOC | SHF_EXECINSTR`,
+/// 1-byte aligned), creating it on first use so GNU `ld` / `lld` and Zig's ELF linker
+/// group all cold code into one contiguous cold island separate from hot `.text`.
+fn getOrCreateTextUnlikelySection(self: *ZigObject, elf_file: *Elf) error{OutOfMemory}!u32 {
+    const gpa = elf_file.base.comp.gpa;
+    if (self.text_unlikely_index) |sidx| return self.symbol(sidx).outputShndx(elf_file).?;
+    const osec = try elf_file.addSection(.{
+        .name = try elf_file.insertShString(".text.unlikely"),
+        .type = elf.SHT_PROGBITS,
+        .addralign = 1,
+        .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR,
+    });
+    self.text_unlikely_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".text.unlikely"), osec);
+    return osec;
+}
+
+/// Returns true iff `nav_index` resolves to a function explicitly marked cold
+/// (`@branchHint(.cold)`) or returning `noreturn` (panic/abort/error helpers),
+/// qualifying for 1-byte-aligned `.text.unlikely` placement when no explicit
+/// `linksection` is specified.
+fn isColdFunc(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
+    const ip = &zcu.intern_pool;
+    const nav = ip.getNav(nav_index);
+    const key = ip.indexToKey(nav.resolved.?.value);
+    if (key != .func) return false;
+    const func = key.func;
+    if (func.analysisUnordered(ip).branch_hint == .cold) return true;
+    const fn_info = ip.indexToKey(func.ty).func_type;
+    return Type.fromInterned(fn_info.return_type).isNoReturn(zcu);
+}
+
+/// Returns the output section index for `.rodata` (`SHF_ALLOC`), creating it on first use.
+fn getOrCreateRodataSection(self: *ZigObject, elf_file: *Elf) error{OutOfMemory}!u32 {
+    const gpa = elf_file.base.comp.gpa;
+    if (self.rodata_index) |sidx| return self.symbol(sidx).outputShndx(elf_file).?;
+    const osec = try elf_file.addSection(.{
+        .name = try elf_file.insertShString(".rodata"),
+        .type = elf.SHT_PROGBITS,
+        .addralign = 1,
+        .flags = elf.SHF_ALLOC,
+    });
+    self.rodata_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".rodata"), osec);
+    return osec;
+}
+
+/// Returns the output section index for `.data.rel.ro` (`SHF_ALLOC | SHF_WRITE`), creating it on first use.
+fn getOrCreateDataRelroSection(self: *ZigObject, elf_file: *Elf) error{OutOfMemory}!u32 {
+    const gpa = elf_file.base.comp.gpa;
+    if (self.data_relro_index) |sidx| return self.symbol(sidx).outputShndx(elf_file).?;
+    const osec = try elf_file.addSection(.{
+        .name = try elf_file.insertShString(".data.rel.ro"),
+        .type = elf.SHT_PROGBITS,
+        .addralign = 1,
+        .flags = elf.SHF_ALLOC | elf.SHF_WRITE,
+    });
+    self.data_relro_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".data.rel.ro"), osec);
+    return osec;
+}
+
 fn getNavShdrIndex(
     self: *ZigObject,
     elf_file: *Elf,
@@ -1149,7 +1245,13 @@ fn getNavShdrIndex(
             if (is_func) {
                 elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_EXECINSTR;
             } else {
-                elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_WRITE;
+                // Only widen an existing section to `SHF_WRITE` for mutable vars or
+                // reloc-bearing constants; a non-reloc `const` placed in `linksection(".rodata")`
+                // must never corrupt `.rodata` to writable.
+                const sec_has_relocs = self.symbol(sym_index).atom(elf_file).?.relocs(elf_file).len > 0;
+                if (!nav.resolved.?.@"const" or sec_has_relocs) {
+                    elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_WRITE;
+                }
             }
             return osec;
         }
@@ -1163,6 +1265,9 @@ fn getNavShdrIndex(
         if (std.mem.eql(u8, section_name, ".text")) {
             elf_file.sections.items(.shdr)[osec].sh_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR;
             self.text_index = section_index;
+        } else if (std.mem.eql(u8, section_name, ".text.unlikely")) {
+            elf_file.sections.items(.shdr)[osec].sh_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR;
+            self.text_unlikely_index = section_index;
         } else if (std.mem.startsWith(u8, section_name, ".text.")) {
             elf_file.sections.items(.shdr)[osec].sh_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR;
         } else if (std.mem.eql(u8, section_name, ".rodata")) {
@@ -1262,6 +1367,12 @@ fn getNavShdrIndex(
     const fqn_slice = nav.fqn.toSlice(ip);
 
     if (is_func) {
+        if (isColdFunc(zcu, nav_index)) {
+            if (split_function_sections) {
+                return addPerNavSection(elf_file, ".text.unlikely.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR, 1);
+            }
+            return self.getOrCreateTextUnlikelySection(elf_file);
+        }
         if (split_function_sections) {
             return addPerNavSection(elf_file, ".text.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR, 1);
         }
@@ -1312,19 +1423,19 @@ fn getNavShdrIndex(
         return osec;
     }
     if (nav.resolved.?.@"const") {
-        if (split_data_sections) {
-            return addPerNavSection(elf_file, ".data.rel.ro.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
+        // Place constant navs with no relocations in read-only `.rodata` (`SHF_ALLOC`);
+        // reserve writable `.data.rel.ro` (`SHF_ALLOC | SHF_WRITE`) strictly for constants
+        // that carry pointer/symbol relocations requiring load-time RELRO patching.
+        if (has_relocs) {
+            if (split_data_sections) {
+                return addPerNavSection(elf_file, ".data.rel.ro.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_WRITE, 1);
+            }
+            return self.getOrCreateDataRelroSection(elf_file);
         }
-        if (self.data_relro_index) |symbol_index|
-            return self.symbol(symbol_index).outputShndx(elf_file).?;
-        const osec = try elf_file.addSection(.{
-            .name = try elf_file.insertShString(".data.rel.ro"),
-            .type = elf.SHT_PROGBITS,
-            .addralign = 1,
-            .flags = elf.SHF_ALLOC | elf.SHF_WRITE,
-        });
-        self.data_relro_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".data.rel.ro"), osec);
-        return osec;
+        if (split_data_sections) {
+            return addPerNavSection(elf_file, ".rodata.", fqn_slice, elf.SHT_PROGBITS, elf.SHF_ALLOC, 1);
+        }
+        return self.getOrCreateRodataSection(elf_file);
     }
     if (nav_val.isUndef(zcu))
         return switch (opt_mode) {
@@ -1439,8 +1550,6 @@ fn updateNavCode(
 ) link.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
-    const comp = elf_file.base.comp;
-    const io = comp.io;
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
 
@@ -1448,7 +1557,15 @@ fn updateNavCode(
 
     const mod = zcu.navFileScope(nav_index).mod.?;
     const target = &mod.resolved_target.result;
-    const required_alignment = switch (nav.resolved.?.@"align") {
+    const required_alignment = if (stt_bits == elf.STT_FUNC) switch (nav.resolved.?.@"align") {
+        .none => if (nav.resolved.?.@"linksection" == .none and isColdFunc(zcu, nav_index))
+            target_util.minFunctionAlignment(target)
+                .maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu))
+        else
+            target_util.functionAlignment(target, mod.optimize_mode)
+                .maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+        else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+    } else switch (nav.resolved.?.@"align") {
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
@@ -1461,6 +1578,40 @@ fn updateNavCode(
     const atom_ptr = sym.atom(elf_file).?;
     const name_offset = try self.strtab.insert(gpa, nav.fqn.toSlice(ip));
 
+    const old_size = atom_ptr.size;
+    const old_vaddr = atom_ptr.value;
+    const old_shndx = atom_ptr.output_section_index;
+    const shndx_changed = old_size > 0 and old_shndx != shdr_index;
+    if (shndx_changed and elf_file.base.child_pid == null) {
+        // Unlink the atom from its previous output section's free_list and intrusive list
+        // before switching `output_section_index` (e.g. toggling `@branchHint(.cold)` across
+        // incremental edits between `.text` and `.text.unlikely`). Leaving a stale ref in
+        // `free_list[old_shndx]` would let a future allocation in `old_shndx` splice into
+        // `shdr_index`'s atom list with a bogus offset.
+        const free_list = &elf_file.sections.items(.free_list)[old_shndx];
+        var fi: usize = 0;
+        while (fi < free_list.items.len) {
+            if (free_list.items[fi].eql(atom_ptr.ref())) {
+                _ = free_list.swapRemove(fi);
+                continue;
+            }
+            fi += 1;
+        }
+        const last_atom_ref = &elf_file.sections.items(.last_atom)[old_shndx];
+        if (last_atom_ref.eql(atom_ptr.ref())) {
+            if (atom_ptr.prevAtom(elf_file)) |prev_atom| {
+                prev_atom.next_atom_ref = .{};
+                last_atom_ref.* = prev_atom.ref();
+            } else {
+                last_atom_ref.* = .{};
+            }
+        }
+        if (atom_ptr.prevAtom(elf_file)) |prev| prev.next_atom_ref = atom_ptr.next_atom_ref;
+        if (atom_ptr.nextAtom(elf_file)) |next| next.prev_atom_ref = atom_ptr.prev_atom_ref;
+        atom_ptr.prev_atom_ref = .{ .index = 0, .file = 0 };
+        atom_ptr.next_atom_ref = .{ .index = 0, .file = 0 };
+    }
+
     atom_ptr.alive = true;
     atom_ptr.name_offset = name_offset;
     atom_ptr.output_section_index = shdr_index;
@@ -1470,20 +1621,18 @@ fn updateNavCode(
     esym.st_info |= stt_bits;
     esym.st_size = code.len;
 
-    const old_size = atom_ptr.size;
-    const old_vaddr = atom_ptr.value;
     atom_ptr.alignment = required_alignment;
     atom_ptr.size = code.len;
 
     if (old_size > 0 and elf_file.base.child_pid == null) {
-        const capacity = atom_ptr.capacity(elf_file);
-        const need_realloc = code.len > capacity or !required_alignment.check(@intCast(atom_ptr.value));
+        const capacity = if (shndx_changed) 0 else atom_ptr.capacity(elf_file);
+        const need_realloc = shndx_changed or code.len > capacity or !required_alignment.check(@intCast(atom_ptr.value));
         if (need_realloc) {
             self.allocateAtom(atom_ptr, true, elf_file) catch |err|
                 return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
 
             log.debug("growing {f} from 0x{x} to 0x{x}", .{ nav.fqn.fmt(ip), old_vaddr, atom_ptr.value });
-            if (old_vaddr != atom_ptr.value) {
+            if (old_vaddr != atom_ptr.value or shndx_changed) {
                 sym.value = 0;
                 esym.st_value = 0;
             }
@@ -1525,7 +1674,7 @@ fn updateNavCode(
     const shdr = elf_file.sections.items(.shdr)[shdr_index];
     if (shdr.sh_type != elf.SHT_NOBITS) {
         const file_offset = atom_ptr.offset(elf_file);
-        elf_file.base.file.?.writePositionalAll(io, code, file_offset) catch |err|
+        elf_file.writeOutputPositionalAll(code, file_offset) catch |err|
             return elf_file.base.cgFail(nav_index, "failed to write to output file: {t}", .{err});
         log.debug("writing {f} from 0x{x} to 0x{x}", .{ nav.fqn.fmt(ip), file_offset, file_offset + code.len });
     }
@@ -1543,8 +1692,6 @@ fn updateTlv(
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const gpa = zcu.gpa;
-    const comp = elf_file.base.comp;
-    const io = comp.io;
     const nav = ip.getNav(nav_index);
 
     log.debug("updateTlv {f}({d})", .{ nav.fqn.fmt(ip), nav_index });
@@ -1581,7 +1728,7 @@ fn updateTlv(
     const shdr = elf_file.sections.items(.shdr)[shndx];
     if (shdr.sh_type != elf.SHT_NOBITS) {
         const file_offset = atom_ptr.offset(elf_file);
-        elf_file.base.file.?.writePositionalAll(io, code, file_offset) catch |err|
+        elf_file.writeOutputPositionalAll(code, file_offset) catch |err|
             return elf_file.base.cgFail(nav_index, "failed to write to output file: {t}", .{err});
         log.debug("writing TLV {s} from 0x{x} to 0x{x}", .{
             atom_ptr.name(elf_file),
@@ -1589,6 +1736,180 @@ fn updateTlv(
             file_offset + code.len,
         });
     }
+}
+
+/// Target of one entry in a rel32 `.rodata` jump table: byte offset within either the
+/// hot function atom (`is_cold == false`) or its split `.text.unlikely` cold atom (`is_cold == true`).
+pub const JumpTableTarget = struct {
+    offset: u32,
+    is_cold: bool = false,
+};
+
+/// Emits a function's 4-byte PC-relative jump table into read-only `.rodata` (per-function
+/// `.rodata.jt.<id>` when relocatable so `--gc-sections` discards dead tables alongside dead
+/// functions, or shared `.rodata` when linking directly) with local `R_X86_64_PC32` relocations
+/// between local symbols (`func_sym_index` / `cold_sym_index` <-> `jt_sym_index`):
+///   - `func_atom` `lea base, [rip + disp32]` -> `jt_sym_index` with `A = target_offset - 4`
+///   - `jt_atom[4*i]` -> `target_sym` (`func_sym_index` or `cold_sym_index`) with `A = target_off + 4*i`
+///     so `S + A - P = (target_sym_addr + target_off) - jt_addr` (zero dynamic relocs, PIC/PIE/DSO-safe).
+pub fn emitRodataRel32JumpTable(
+    self: *ZigObject,
+    elf_file: *Elf,
+    func_sym_index: Symbol.Index,
+    cold_sym_index: ?Symbol.Index,
+    table_relocs: anytype,
+    targets: []const JumpTableTarget,
+) !void {
+    const gpa = elf_file.base.comp.gpa;
+    const table_size: usize = targets.len * 4;
+
+    if (self.jump_tables.fetchSwapRemove(func_sym_index)) |kv| {
+        self.freeJumpTableAtom(elf_file, kv.value);
+    }
+
+    var name_buf: [48]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, ".Ljt.{d}", .{func_sym_index}) catch unreachable;
+    const name_off = try self.strtab.insert(gpa, name);
+    const jt_sym_index = try self.newSymbolWithAtom(gpa, name_off);
+    // `newSymbolWithAtom` leaves `Atom.alive = true` by default; mark dead until `allocateAtom`
+    // succeeds so an OOM in `addPerNavSection` / `getOrCreateRodataSection` never leaves a
+    // zombie alive atom with `output_section_index == 0`.
+    self.symbol(jt_sym_index).atom(elf_file).?.alive = false;
+
+    const split_jt_section = elf_file.base.isRelocatable() and
+        elf_file.base.comp.cache_use != .incremental and
+        elf_file.sections.items(.shdr).len < 30_000 and
+        (elf_file.base.comp.data_sections orelse true);
+    const shndx: u32 = if (split_jt_section)
+        try addPerNavSection(elf_file, ".rodata.jt.", name, elf.SHT_PROGBITS, elf.SHF_ALLOC, 4)
+    else
+        try self.getOrCreateRodataSection(elf_file);
+
+    const jt_sym = self.symbol(jt_sym_index);
+    const jt_esym = &self.symtab.items(.elf_sym)[jt_sym.esym_index];
+    jt_sym.name_offset = name_off;
+    jt_esym.st_name = name_off;
+    jt_esym.st_info |= elf.STT_OBJECT;
+    jt_esym.st_size = table_size;
+    jt_sym.value = 0;
+    jt_esym.st_value = 0;
+
+    const jt_atom = jt_sym.atom(elf_file).?;
+    jt_atom.alive = true;
+    jt_atom.name_offset = name_off;
+    jt_atom.output_section_index = shndx;
+    jt_atom.alignment = .@"4";
+    jt_atom.size = table_size;
+    self.allocateAtom(jt_atom, true, elf_file) catch |err| {
+        jt_atom.alive = false;
+        return err;
+    };
+    errdefer self.freeJumpTableAtom(elf_file, jt_sym_index);
+
+    const zeroes = try gpa.alloc(u8, table_size);
+    defer gpa.free(zeroes);
+    @memset(zeroes, 0);
+    try elf_file.writeOutputPositionalAll(zeroes, jt_atom.offset(elf_file));
+
+    const func_atom = self.symbol(func_sym_index).atom(elf_file).?;
+    for (table_relocs) |tr| {
+        try func_atom.addReloc(gpa, .{
+            .r_offset = tr.source_offset,
+            .r_info = @as(u64, jt_sym_index) << 32 | @backingInt(elf.R_X86_64.PC32),
+            .r_addend = @as(i64, tr.target_offset) - 4,
+        }, self);
+    }
+    for (targets, 0..) |target, i| {
+        const entry_off: u64 = @intCast(i * 4);
+        const target_sym = if (target.is_cold) cold_sym_index.? else func_sym_index;
+        try jt_atom.addReloc(gpa, .{
+            .r_offset = entry_off,
+            .r_info = @as(u64, target_sym) << 32 | @backingInt(elf.R_X86_64.PC32),
+            .r_addend = @as(i64, target.offset) + @as(i64, @intCast(entry_off)),
+        }, self);
+    }
+    try self.jump_tables.put(gpa, func_sym_index, jt_sym_index);
+}
+
+/// Emits a function's out-of-line cold tail fragment as a local `STT_FUNC` symbol `<fqn>.cold`
+/// in 1-byte-aligned `.text.unlikely.<fqn>.<shndx>` (when relocatable with function-sections
+/// enabled so `--gc-sections` drops dead cold fragments alongside dead hot functions) or shared
+/// `.text.unlikely` (otherwise), attaching all cold-relative ELF relocations.
+///
+/// Why: Keeping cold error/panic/shrink-wrapped slow-path blocks out of `.text.<fn>` lets GNU
+/// `ld` / `lld` pack all `.text.unlikely.*` fragments into one contiguous cold island away from
+/// hot L1i cache lines and 4 KB iTLB pages while remaining 100% PIC/PIE/DSO-safe (all cross-
+/// section branches use `R_X86_64_PC32` between `STB_LOCAL` symbols, requiring zero dynamic relocs).
+pub fn emitColdCodeAtom(
+    self: *ZigObject,
+    elf_file: *Elf,
+    func_sym_index: Symbol.Index,
+    fqn: []const u8,
+    cold_code: []const u8,
+    cold_relocs: []const elf.Elf64_Rela,
+) !Symbol.Index {
+    const gpa = elf_file.base.comp.gpa;
+
+    if (self.cold_code_atoms.fetchSwapRemove(func_sym_index)) |kv| {
+        self.freeColdCodeAtom(elf_file, kv.value);
+    }
+
+    var stack_name_buf: [256]u8 = undefined;
+    var heap_name: ?[]u8 = null;
+    defer if (heap_name) |hn| gpa.free(hn);
+    const cold_name: []const u8 = if (fqn.len + ".cold".len <= stack_name_buf.len) blk: {
+        @memcpy(stack_name_buf[0..fqn.len], fqn);
+        @memcpy(stack_name_buf[fqn.len..][0..".cold".len], ".cold");
+        break :blk stack_name_buf[0 .. fqn.len + ".cold".len];
+    } else blk: {
+        const hn = try std.fmt.allocPrint(gpa, "{s}.cold", .{fqn});
+        heap_name = hn;
+        break :blk hn;
+    };
+
+    const name_off = try self.strtab.insert(gpa, cold_name);
+    const cold_sym_index = try self.newSymbolWithAtom(gpa, name_off);
+    // `newSymbolWithAtom` leaves `Atom.alive = true` by default; mark dead until `allocateAtom`
+    // succeeds so an OOM in `addPerNavSection` / `getOrCreateTextUnlikelySection` never leaves a
+    // zombie alive atom with `output_section_index == 0`.
+    self.symbol(cold_sym_index).atom(elf_file).?.alive = false;
+
+    const split_cold_section = elf_file.base.isRelocatable() and
+        elf_file.base.comp.cache_use != .incremental and
+        elf_file.sections.items(.shdr).len < 30_000 and
+        (elf_file.base.comp.function_sections orelse true);
+    const shndx: u32 = if (split_cold_section)
+        try addPerNavSection(elf_file, ".text.unlikely.", fqn, elf.SHT_PROGBITS, elf.SHF_ALLOC | elf.SHF_EXECINSTR, 1)
+    else
+        try self.getOrCreateTextUnlikelySection(elf_file);
+
+    const cold_sym = self.symbol(cold_sym_index);
+    const cold_esym = &self.symtab.items(.elf_sym)[cold_sym.esym_index];
+    cold_sym.name_offset = name_off;
+    cold_esym.st_name = name_off;
+    cold_esym.st_info |= elf.STT_FUNC;
+    cold_esym.st_size = cold_code.len;
+    cold_sym.value = 0;
+    cold_esym.st_value = 0;
+
+    const cold_atom = cold_sym.atom(elf_file).?;
+    cold_atom.alive = true;
+    cold_atom.name_offset = name_off;
+    cold_atom.output_section_index = shndx;
+    cold_atom.alignment = .@"1";
+    cold_atom.size = cold_code.len;
+    self.allocateAtom(cold_atom, true, elf_file) catch |err| {
+        cold_atom.alive = false;
+        return err;
+    };
+    errdefer self.freeColdCodeAtom(elf_file, cold_sym_index);
+
+    try elf_file.writeOutputPositionalAll(cold_code, cold_atom.offset(elf_file));
+    for (cold_relocs) |rel| {
+        try cold_atom.addReloc(gpa, rel, self);
+    }
+    try self.cold_code_atoms.put(gpa, func_sym_index, cold_sym_index);
+    return cold_sym_index;
 }
 
 pub fn updateFunc(
@@ -1610,6 +1931,12 @@ pub fn updateFunc(
 
     const sym_index = try self.getOrCreateMetadataForNav(zcu, func.owner_nav);
     self.atom(self.symbol(sym_index).ref.index).?.freeRelocs(self);
+    if (self.jump_tables.fetchSwapRemove(sym_index)) |kv| {
+        self.freeJumpTableAtom(elf_file, kv.value);
+    }
+    if (self.cold_code_atoms.fetchSwapRemove(sym_index)) |kv| {
+        self.freeColdCodeAtom(elf_file, kv.value);
+    }
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -1641,9 +1968,9 @@ pub fn updateFunc(
         elf_file.getShString(elf_file.sections.items(.shdr)[shndx].sh_name),
         ip.getNav(func.owner_nav).fqn.fmt(ip),
     });
-    const old_rva, const old_alignment = blk: {
+    const old_rva, const old_alignment, const old_shndx = blk: {
         const atom_ptr = self.atom(self.symbol(sym_index).ref.index).?;
-        break :blk .{ atom_ptr.value, atom_ptr.alignment };
+        break :blk .{ atom_ptr.value, atom_ptr.alignment, atom_ptr.output_section_index };
     };
     try self.updateNavCode(elf_file, pt, func.owner_nav, sym_index, shndx, code, elf.STT_FUNC);
     const new_rva, const new_alignment = blk: {
@@ -1656,7 +1983,7 @@ pub fn updateFunc(
 
     // Exports will be updated by `Zcu.processExports` after the update.
 
-    if (old_rva != new_rva and old_rva > 0) {
+    if ((old_rva != new_rva or (old_shndx != 0 and old_shndx != shndx)) and old_rva > 0) {
         // If we had to reallocate the function, we re-use the existing slot for a trampoline.
         // In the rare case that the function has been further overaligned we skip creating a
         // trampoline and update all symbols referring this function.
@@ -1664,13 +1991,17 @@ pub fn updateFunc(
             @panic("TODO update all symbols referring this function");
         }
 
-        // Create a trampoline to the new location at `old_rva`.
+        // Create a trampoline to the new location at `old_rva` inside `old_shndx` (so whole-cold
+        // functions residing in `.text.unlikely` place their trampoline in `.text.unlikely`,
+        // never clobbering `.text`!).
         if (!self.symbol(sym_index).flags.has_trampoline) {
             const name = try std.fmt.allocPrint(gpa, "{s}$trampoline", .{
                 self.symbol(sym_index).name(elf_file),
             });
             defer gpa.free(name);
-            const osec = if (self.text_index) |sect_sym_index|
+            const osec = if (old_shndx != 0)
+                old_shndx
+            else if (self.text_index) |sect_sym_index|
                 self.symbol(sect_sym_index).outputShndx(elf_file).?
             else osec: {
                 const osec = try elf_file.addSection(.{
@@ -1847,18 +2178,7 @@ fn updateLazySymbol(
             self.text_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".text"), osec);
             break :osec osec;
         },
-        .const_data => if (self.rodata_index) |sym_index|
-            self.symbol(sym_index).outputShndx(elf_file).?
-        else osec: {
-            const osec = try elf_file.addSection(.{
-                .name = try elf_file.insertShString(".rodata"),
-                .type = elf.SHT_PROGBITS,
-                .addralign = 1,
-                .flags = elf.SHF_ALLOC,
-            });
-            self.rodata_index = try self.addSectionSymbol(gpa, try self.addString(gpa, ".rodata"), osec);
-            break :osec osec;
-        },
+        .const_data => try self.getOrCreateRodataSection(elf_file),
     };
     const local_sym = self.symbol(symbol_index);
     local_sym.name_offset = name_str_index;
@@ -1889,7 +2209,6 @@ fn lowerConst(
     name: []const u8,
     val: Value,
     required_alignment: InternPool.Alignment,
-    output_section_index: u32,
 ) !link.File.SymbolId {
     const gpa = pt.zcu.gpa;
 
@@ -1916,6 +2235,12 @@ fn lowerConst(
     local_esym.st_info |= elf.STT_OBJECT;
     local_esym.st_size = code.len;
     const atom_ptr = local_sym.atom(elf_file).?;
+    // Choose `.data.rel.ro` vs read-only `.rodata` after `generateSymbol` emits any relocs.
+    const has_relocs = atom_ptr.relocs(elf_file).len > 0;
+    const output_section_index = if (has_relocs)
+        try self.getOrCreateDataRelroSection(elf_file)
+    else
+        try self.getOrCreateRodataSection(elf_file);
     atom_ptr.alive = true;
     atom_ptr.alignment = required_alignment;
     atom_ptr.size = code.len;
@@ -2069,8 +2394,6 @@ fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
 }
 
 fn writeTrampoline(tr_sym: Symbol, target: Symbol, elf_file: *Elf) !void {
-    const comp = elf_file.base.comp;
-    const io = comp.io;
     const atom_ptr = tr_sym.atom(elf_file).?;
     const fileoff = atom_ptr.offset(elf_file);
     const source_addr = tr_sym.address(.{}, elf_file);
@@ -2080,7 +2403,7 @@ fn writeTrampoline(tr_sym: Symbol, target: Symbol, elf_file: *Elf) !void {
         .x86_64 => try x86_64.writeTrampolineCode(source_addr, target_addr, &buf),
         else => @panic("TODO implement write trampoline for this CPU arch"),
     };
-    try elf_file.base.file.?.writePositionalAll(io, out, fileoff);
+    try elf_file.writeOutputPositionalAll(out, fileoff);
 
     if (elf_file.base.child_pid) |pid| {
         switch (builtin.os.tag) {
@@ -2180,6 +2503,7 @@ pub fn resetShdrIndexes(self: *ZigObject, backlinks: []const u32) void {
     }
     inline for ([_]?Symbol.Index{
         self.text_index,
+        self.text_unlikely_index,
         self.rodata_index,
         self.data_relro_index,
         self.data_index,
@@ -2210,6 +2534,7 @@ pub fn asFile(self: *ZigObject) File {
 pub fn sectionSymbol(self: *ZigObject, shndx: u32, elf_file: *Elf) ?*Symbol {
     inline for ([_]?Symbol.Index{
         self.text_index,
+        self.text_unlikely_index,
         self.rodata_index,
         self.data_relro_index,
         self.data_index,

@@ -218,7 +218,10 @@ pub const VInstFlags = packed struct(u8) {
     /// `target.scratch_gp` internally, so `legalizeInst` may use `target.scratch_gp` as a
     /// single temporary GP operand register before emergency-spilling a live-through GP register.
     allow_scratch_gp_temp: bool = false,
-    _pad: u1 = 0,
+    /// Target constrains every `.fp` operand of this instruction to low 16 physical registers
+    /// (`0..15`, e.g. x86_64 legacy SSE / 2-or-3-byte VEX instructions that lack an EVEX form
+    /// when `xmm16..31` / `ymm16..31` are allocatable under AVX-512VL).
+    restrict_fp_low16: bool = false,
 };
 
 /// Generic virtual machine instruction.

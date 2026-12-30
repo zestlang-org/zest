@@ -69,10 +69,9 @@ Once leaf modules pass `zest check -fzest`:
 
 ---
 
-## Migrating C or C++20 Code Alongside Zig
+## Migrating C Code Alongside Zig
 
-Zest also ships two source-to-source translators:
+Zest also ships an idiomatic C source-to-source translator:
 - **C → Zig:** `zest translate-c -fidiomatic -lc file.c > file.zig` (lifts slices, enums, bitfields, comments, and `goto` state machines).
-- **C++20 → Zig:** `zest translate-cpp file.cpp -I include -o file.zig` (translates classes, VTables, RAII, templates, and STL containers via Clang 22 AST).
 
 Translate into `.zig` first, verify behavioral parity with tests, and then selectively harden hot or security-critical modules with `-fzest`.

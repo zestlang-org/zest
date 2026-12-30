@@ -2090,8 +2090,8 @@ const usage_fetch =
     \\
     \\Examples:
     \\
-    \\  zig fetch --save git+https://example.com/andrewrk/fun-example-tool.git
-    \\  zig fetch --save https://example.com/andrewrk/fun-example-tool/archive/refs/heads/master.tar.gz
+    \\  zest fetch --save git+https://example.com/andrewrk/fun-example-tool.git
+    \\  zest fetch --save https://example.com/andrewrk/fun-example-tool/archive/refs/heads/master.tar.gz
     \\
     \\Options:
     \\  -h, --help                    Print this help and exit
@@ -2126,7 +2126,7 @@ const usage_libc =
     \\    Detect the native libc installation and print the resulting
     \\    paths to stdout. You can save this into a file and then edit
     \\    the paths to create a cross compilation libc kit. Then you
-    \\    can pass `--libc [file]` for Zig to use it.
+    \\    can pass `--libc [file]` for Zest to use it.
     \\
     \\Usage: zest libc [paths_file]
     \\
@@ -2200,7 +2200,7 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
             }
 
             if (ok_count == template_paths.len) {
-                log.info("see `zig build --help` for a menu of options", .{});
+                log.info("see `zest build --help` for a menu of options", .{});
             }
             return process.cleanExit(io);
         },
@@ -2439,7 +2439,7 @@ fn resolveTopLevelSteps(maker: *Maker, step_names: []const []const u8) ![]const 
     for (0..step_names.len) |i| {
         const step_name = step_names[step_names.len - i - 1];
         const s = maker.scanned_config.top_level_steps.get(step_name) orelse {
-            log.info("to list available steps: zig build -l", .{});
+            log.info("to list available steps: zest build -l", .{});
             fatal("no such step: {s}", .{step_name});
         };
         result.putAssumeCapacity(s, {});
@@ -3471,7 +3471,7 @@ fn argsRest(args: []const []const u8, idx: usize) ?[]const []const u8 {
 }
 
 fn fatalWithHint(comptime f: []const u8, args: anytype) noreturn {
-    log.info("to access the help menu: zig build -h", .{});
+    log.info("to access the help menu: zest build -h", .{});
     fatal(f, args);
 }
 
@@ -4166,8 +4166,8 @@ fn findBuildRoot(arena: Allocator, io: Io, options: FindBuildRootOptions) !Build
         } else |err| switch (err) {
             error.FileNotFound => {
                 dirname = Dir.path.dirname(dirname orelse options.cwd_path) orelse {
-                    log.info("initialize {s} template file with \"zig init\"", .{std.zig.build_zig_basename});
-                    log.info("see \"zig --help\" for more options", .{});
+                    log.info("initialize {s} template file with \"zest init\"", .{std.zig.build_zig_basename});
+                    log.info("see \"zest --help\" for more options", .{});
                     fatal("no build.zig file found, in the current directory or any parent directories", .{});
                 };
                 continue;

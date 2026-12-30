@@ -185,6 +185,44 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.vbin.b);
         },
+        .vun => {
+            try w.print(" {s}.{s} ", .{ @tagName(inst.data.vun.op), @tagName(inst.data.vun.elem) });
+            try writeInstId(w, inst.data.vun.a);
+        },
+        .valignr, .x86_pclmulqdq => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.valignr.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.valignr.b);
+            try w.print(", #{d}", .{inst.data.valignr.imm});
+        },
+        .x86_aes => {
+            const ae = inst.data.x86_aes;
+            try w.print(" {s} ", .{@tagName(ae.op)});
+            try writeInstId(w, ae.a);
+            if (ae.b != .none) {
+                try w.writeAll(", ");
+                try writeInstId(w, ae.b);
+            }
+            if (ae.op == .keygenassist) try w.print(", #{d}", .{ae.imm});
+        },
+        .x86_sha256 => {
+            const sh = inst.data.x86_sha256;
+            try w.print(" {s} ", .{@tagName(sh.op)});
+            try writeInstId(w, sh.a);
+            try w.writeAll(", ");
+            try writeInstId(w, sh.b);
+            if (sh.c != .none) {
+                try w.writeAll(", ");
+                try writeInstId(w, sh.c);
+            }
+        },
+        .prefetch => {
+            const pf = inst.data.prefetch;
+            try w.writeAll(" [");
+            try writeInstId(w, pf.ptr);
+            try w.print("] rw={d} loc={d}", .{ pf.rw, pf.locality });
+        },
         .vreduce => {
             try w.print(" {s}.{s} ", .{ @tagName(inst.data.vred.op), @tagName(inst.data.vred.elem) });
             try writeInstId(w, inst.data.vred.a);
@@ -206,7 +244,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try writeSignedOff(w, vl.off);
             try w.print("] align={d}", .{vl.flags.alignment()});
         },
-        .vfma => {
+        .vfma, .vdp => {
             try w.print(" .{s} ", .{@tagName(inst.data.vfma.elem)});
             try writeInstId(w, inst.data.vfma.a);
             try w.writeAll(", ");
@@ -245,6 +283,33 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try writeInstId(w, vs.a);
             try w.print(", {d}", .{vs.amt});
         },
+        .vshift => {
+            const vs = inst.data.vshift;
+            try w.print(" .{s}.{s}{s} ", .{ @tagName(vs.op), @tagName(vs.elem), if (vs.per_lane) ".per_lane" else "" });
+            try writeInstId(w, vs.a);
+            try w.writeAll(", ");
+            try writeInstId(w, vs.cnt);
+        },
+        .vstore_trunc => {
+            const vt = inst.data.vstore_trunc;
+            try w.print(" .{s}->{s} [", .{ @tagName(vt.src_elem), @tagName(vt.dst_elem) });
+            try writeInstId(w, vt.ptr);
+            try writeSignedOff(w, vt.off);
+            try w.writeAll("], ");
+            try writeInstId(w, vt.val);
+            try w.print(" align={d}", .{vt.flags.alignment()});
+        },
+        .vrev => {
+            try w.print(" .{s} ", .{@tagName(inst.data.vrev.elem)});
+            try writeInstId(w, inst.data.vrev.a);
+        },
+        .vinterleave_lo, .vinterleave_hi => {
+            const vi = inst.data.vinterleave;
+            try w.print(" .{s} ", .{@tagName(vi.elem)});
+            try writeInstId(w, vi.a);
+            try w.writeAll(", ");
+            try writeInstId(w, vi.b);
+        },
         .stack_addr => {
             try w.writeAll(" ");
             try writeSlotId(w, inst.data.slot_off.slot);
@@ -258,7 +323,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         },
         .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
-        .ret_addr, .a64_isb => {},
+        .ret_addr, .compiler_barrier, .a64_isb => {},
         .load => {
             try w.writeAll(" [");
             try writeInstId(w, inst.data.load.ptr);
@@ -266,7 +331,10 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.print("] align={d}", .{inst.data.load.flags.alignment()});
             if (inst.data.load.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(inst.data.load.flags.addr_space)});
             if (inst.data.load.flags.is_volatile) try w.writeAll(" volatile");
-            if (inst.data.load.flags.is_atomic) try w.writeAll(" atomic");
+            if (inst.data.load.flags.is_atomic) {
+                try w.writeAll(" atomic");
+                if (inst.data.load.flags.ordering != .unordered) try w.print(" {s}", .{@tagName(inst.data.load.flags.ordering)});
+            }
         },
         .store => {
             try w.writeAll(" [");
@@ -277,7 +345,10 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.print(" align={d}", .{inst.data.store.flags.alignment()});
             if (inst.data.store.flags.addr_space != .generic) try w.print(" addrspace={s}", .{@tagName(inst.data.store.flags.addr_space)});
             if (inst.data.store.flags.is_volatile) try w.writeAll(" volatile");
-            if (inst.data.store.flags.is_atomic) try w.writeAll(" atomic");
+            if (inst.data.store.flags.is_atomic) {
+                try w.writeAll(" atomic");
+                if (inst.data.store.flags.ordering != .unordered) try w.print(" {s}", .{@tagName(inst.data.store.flags.ordering)});
+            }
         },
         .memcpy, .memmove, .memset => {
             try w.writeAll(" ");
@@ -319,6 +390,8 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .float_to_int_u,
         .float_cast,
         .f16_to_f32,
+        .f32_to_f16,
+        .float_to_f16,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
@@ -360,6 +433,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .fmin,
         .fmax,
         .gpu_pack_f16x2,
+        .x86_crc32,
         => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.bin.a);
@@ -386,13 +460,27 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.select.f);
         },
-        .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+        .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.fma.a);
             try w.writeAll(", ");
             try writeInstId(w, inst.data.fma.b);
             try w.writeAll(", ");
             try writeInstId(w, inst.data.fma.c);
+        },
+        .a64_crc32 => {
+            try w.print(" {s} ", .{if (inst.data.crc32.castagnoli) "crc32c" else "crc32"});
+            try writeInstId(w, inst.data.crc32.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.crc32.b);
+        },
+        .vdot => {
+            try w.print(" {s} ", .{if (inst.data.vdot.signed) "sdot" else "udot"});
+            try writeInstId(w, inst.data.vdot.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vdot.b);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vdot.acc);
         },
         .gpu_builtin => try w.print(" {s}", .{@tagName(inst.data.gpu_builtin)}),
         .gpu_push_const => try w.print(" +{d}", .{inst.data.gpu_push_const}),
@@ -456,6 +544,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try writeInstId(w, at.ptr);
             try w.writeAll("], ");
             try writeInstId(w, at.val);
+            if (at.flags.ordering != .unordered) try w.print(" {s}", .{@tagName(at.flags.ordering)});
         },
         .atomic_cmpxchg => {
             const cx = inst.data.atomic_cmpxchg;
@@ -470,11 +559,17 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
             try writeArgList(w, func.extraInsts(inst.data.call.args));
             if (inst.data.call.cc != 0) try w.print(" cc={d}", .{inst.data.call.cc});
+            if (inst.data.call.sysv_varargs_fp_count.count()) |fp_n| {
+                try w.print(" sysv_varargs_fp={d}", .{fp_n});
+            }
         },
         .call_indirect => {
             try w.writeAll(" ");
             try writeArgList(w, func.extraInsts(inst.data.call.args));
             if (inst.data.call.cc != 0) try w.print(" cc={d}", .{inst.data.call.cc});
+            if (inst.data.call.sysv_varargs_fp_count.count()) |fp_n| {
+                try w.print(" sysv_varargs_fp={d}", .{fp_n});
+            }
         },
         .jmp => {
             try w.writeAll(" ");

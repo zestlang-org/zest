@@ -29,7 +29,9 @@ const net = Io.net;
 const linux = std.os.linux;
 const posix = std.posix;
 
+/// Core `.zest` scheduler primitives and state machine for `std.zest.Uring`.
 pub const sched = @import("uring_sched.zest");
+/// Audited Linux `io_uring` M:N micro-kernel backing `std.zest.Uring`.
 pub const kernel_mod = @import("uring_kernel.zig");
 
 const Kernel = kernel_mod.Kernel;
@@ -48,10 +50,15 @@ const errnoBug = Io.Threaded.errnoBug;
 /// address until `deinit()` returns (worker threads and fibers hold pointers
 /// into `self.kernel`).
 pub const Uring = struct {
+    /// Stack size class assigned when spawning a fiber (re-exported from `uring_sched`).
     pub const StackClass = sched.StackClass;
+    /// Generational fiber identifier (re-exported from `uring_sched`).
     pub const FiberId = sched.FiberId;
+    /// `IORING_REGISTER_PBUF_RING` buffer consumption mode (re-exported from `uring_sched`).
     pub const PbufMode = sched.PbufMode;
+    /// Runtime initialization options (re-exported from `uring_kernel`).
     pub const InitOptions = kernel_mod.KernelOptions;
+    /// Cumulative worker and ring statistics snapshot (re-exported from `uring_kernel`).
     pub const Stats = kernel_mod.KernelStats;
 
     /// Zero-copy packet leased from a worker's `IORING_REGISTER_PBUF_RING` (or
@@ -266,7 +273,9 @@ pub const Uring = struct {
         const Wrapper = struct {
             fn start(ctx_ptr: *const anyopaque) void {
                 const typed_args: *const Args = @ptrCast(@alignCast(ctx_ptr));
-                _ = @as(Io.Cancelable!void, @call(.auto, func, typed_args.*)) catch {};
+                _ = @as(Io.Cancelable!void, @call(.auto, func, typed_args.*)) catch {
+                    // Cancellation ends this group fiber without aborting sibling fibers.
+                };
             }
         };
         _ = try self.kernel.spawnVoidTask(

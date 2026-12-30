@@ -1,9 +1,28 @@
 {
   "name": "zest-lang",
   "displayName": "Zest",
-  "description": "Syntax highlighting, Core Zest snippets, and built-in Language Server (zest lsp) support for .zest files.",
-  "version": "0.2.0",
+  "description": "Zest 0.4 language support: syntax highlighting, Core .zest & GPU snippets, semantic tokens, commands (check/test/doc/explain), and built-in Language Server (zest lsp).",
+  "version": "0.4.0",
   "publisher": "zest-lang",
+  "license": "MIT",
+  "homepage": "https://github.com/zestlang-org/zest#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zestlang-org/zest.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/zestlang-org/zest/issues"
+  },
+  "keywords": [
+    "zest",
+    "zest-lang",
+    "lsp",
+    "systems",
+    "memory-safety",
+    "ownership",
+    "gpu"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -16,9 +35,17 @@
   "activationEvents": [
     "onLanguage:zest",
     "onCommand:zest.restartLsp",
-    "onCommand:zest.explainCode"
+    "onCommand:zest.explainCode",
+    "onCommand:zest.check",
+    "onCommand:zest.test",
+    "onCommand:zest.doc",
+    "onCommand:zest.toggleInlayHints"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "test": "node --test test/extension.test.js",
+    "package": "./package_vsix.sh"
+  },
   "contributes": {
     "languages": [
       {
@@ -46,7 +73,86 @@
         "path": "./snippets/zest.json"
       }
     ],
+    "semanticTokenTypes": [
+      {
+        "id": "owner",
+        "superType": "variable",
+        "description": "Core .zest affine owner binding or type (Box, Rc, OwnedSlice, Arena, SlotMap)."
+      },
+      {
+        "id": "view",
+        "superType": "variable",
+        "description": "Core .zest borrowed view binding or parameter."
+      },
+      {
+        "id": "gpu",
+        "superType": "function",
+        "description": "Core .zest GPU kernel symbol, push-constant root, or intrinsic."
+      }
+    ],
+    "semanticTokenModifiers": [
+      {
+        "id": "owner",
+        "description": "Symbol carries affine Core .zest ownership."
+      },
+      {
+        "id": "view",
+        "description": "Symbol is a non-owning borrowed view."
+      },
+      {
+        "id": "gpu",
+        "description": "Symbol belongs to a GPU kernel or std.zest.gpu execution context."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "zest",
+        "scopes": {
+          "interface": [
+            "entity.name.type.interface.zest",
+            "entity.name.type.interface"
+          ],
+          "owner": [
+            "storage.type.owner.zest",
+            "support.class.zest"
+          ],
+          "view": [
+            "variable.other.readwrite.view.zest",
+            "storage.modifier.zest"
+          ],
+          "gpu": [
+            "support.function.gpu.zest",
+            "entity.name.function.zest"
+          ],
+          "*.owner": [
+            "storage.type.owner.zest"
+          ],
+          "*.view": [
+            "variable.other.readwrite.view.zest"
+          ],
+          "*.gpu": [
+            "support.function.gpu.zest"
+          ]
+        }
+      }
+    ],
     "commands": [
+      {
+        "command": "zest.check",
+        "title": "Zest: Check Current File / Workspace"
+      },
+      {
+        "command": "zest.test",
+        "title": "Zest: Run Tests"
+      },
+      {
+        "command": "zest.doc",
+        "title": "Zest: Generate Docs (zest doc)"
+      },
+      {
+        "command": "zest.toggleInlayHints",
+        "title": "Zest: Toggle Ownership Inlay Hints"
+      },
       {
         "command": "zest.restartLsp",
         "title": "Zest: Restart Language Server"

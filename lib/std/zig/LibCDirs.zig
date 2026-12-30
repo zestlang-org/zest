@@ -22,6 +22,23 @@ pub fn detect(
     libc_installation: ?*const LibCInstallation,
     environ_map: *const std.process.Environ.Map,
 ) LibCInstallation.FindError!LibCDirs {
+    return detectCached(arena, io, zig_lib_dir, target, is_native_abi, link_libc, libc_installation, environ_map, null);
+}
+
+/// Like `detect`, but consults and populates an optional on-disk cache inside
+/// `global_cache_dir` for native libc discovery so repeated compilations avoid
+/// re-spawning the system C compiler on every translation unit.
+pub fn detectCached(
+    arena: Allocator,
+    io: Io,
+    zig_lib_dir: Path,
+    target: *const std.Target,
+    is_native_abi: bool,
+    link_libc: bool,
+    libc_installation: ?*const LibCInstallation,
+    environ_map: *const std.process.Environ.Map,
+    global_cache_dir: ?std.Build.Cache.Directory,
+) LibCInstallation.FindError!LibCDirs {
     if (!link_libc) {
         return .{
             .libc_include_dir_list = &[0][]u8{},
@@ -42,6 +59,7 @@ pub fn detect(
         libc.* = LibCInstallation.findNative(arena, io, .{
             .target = target,
             .environ_map = environ_map,
+            .cache_dir = global_cache_dir,
         }) catch |err| switch (err) {
             error.CCompilerExitCode,
             error.CCompilerCrashed,
@@ -83,6 +101,7 @@ pub fn detect(
             .verbose = true,
             .target = target,
             .environ_map = environ_map,
+            .cache_dir = global_cache_dir,
         });
         return detectFromInstallation(arena, target, libc);
     }

@@ -913,7 +913,7 @@ test "renderTextReport and renderJsonReport escape special characters and produc
         },
         .gpu = .{
             .status = .info,
-            .summary = "external plugin (zest-accel)",
+            .summary = "zest-accel not installed; host OS default",
             .kfd_present = false,
             .drm_render_present = false,
         },
@@ -926,7 +926,7 @@ test "renderTextReport and renderJsonReport escape special characters and produc
     try testing.expect(mem.indexOf(u8, text, "[ok]") != null);
     try testing.expect(mem.indexOf(u8, text, "[info]") != null);
     try testing.expect(mem.indexOf(u8, text, "io_uring") != null);
-    try testing.expect(mem.indexOf(u8, text, "external plugin (zest-accel)") != null);
+    try testing.expect(mem.indexOf(u8, text, "zest-accel not installed; host OS default") != null);
 
     var json_buf: Io.Writer.Allocating = .init(gpa);
     defer json_buf.deinit();

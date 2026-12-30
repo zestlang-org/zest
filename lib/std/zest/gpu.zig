@@ -1,7 +1,7 @@
 //! Open-Core stub module for `std.zest.gpu`.
 //!
 //! ## Why this exists
-//! Public Zest (`v0.3.0`) ships a zero-LLVM CPU compiler (`x86_64` and `aarch64`)
+//! Public Zest (`v0.4.0`) ships a zero-LLVM CPU compiler (`x86_64` and `aarch64`)
 //! and safe Core `.zest` runtime primitives (`Arena`, `SlotMap`, `Uring`, `Kqueue`,
 //! `Iocp`, `SimIo`, `pprof`). GPU and accelerator compilation (PTX, AMDGCN, Metal
 //! MSL, SPIR-V, TPU) and accelerator runtimes are delivered via the external

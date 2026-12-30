@@ -1322,6 +1322,11 @@ pub const File = struct {
 
     /// Legacy function for old linker code
     pub fn copyRangeAll(base: *File, old_offset: u64, new_offset: u64, size: u64) !void {
+        if (base.cast(.elf)) |elf_file| {
+            if (elf_file.mem_buf != null) {
+                return elf_file.copyOutputRange(old_offset, new_offset, size);
+            }
+        }
         const comp = base.comp;
         const io = comp.io;
         const file = base.file.?;

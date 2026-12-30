@@ -1,0 +1,524 @@
+//! Pure Core Zest (`.zest`) `go doc`-style terminal formatter.
+//!
+//! Why: Terminal docs should be crisp, scannable, and zero-ceremony — plain
+//! indented sections with no ANSI escape clutter so output pipes cleanly into
+//! pagers, editors, and CI logs while matching `go doc`'s familiar rhythm.
+//!
+//! How: Supports four modes via `QueryFlags`:
+//! - default: overview + grouped signatures (types show method signatures underneath)
+//! - `-short`: compact one-line-per-symbol summary with first-sentence comment
+//! - `-all`: full doc comments for every symbol, nested method, and example
+//! - `-src`: verbatim source snippet with exact `[src: path:line-end_line]` header
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("doc_model.zest");
+const query = @import("doc_query.zest");
+const DocStore = model.DocStore;
+const SymbolKind = model.SymbolKind;
+const QueryFlags = query.QueryFlags;
+const no_index = model.no_index;
+
+/// Formats a package overview and its symbols in `go doc` style.
+pub fn emitPackageTerm(
+    store: *const DocStore,
+    gpa: Allocator,
+    pkg_idx: u32,
+    flags: QueryFlags,
+    out: *std.ArrayList(u8),
+) !void {
+    if (pkg_idx >= store.packages.items.len) return;
+    const pkg = store.packages.items[pkg_idx];
+    const ip = store.str(pkg.import_path);
+    const src_path = store.str(pkg.src_path);
+
+    if (flags.short) {
+        try out.appendSlice(gpa, ip);
+        const syn = model.firstSentence(store.str(pkg.overview));
+        if (syn.len > 0) {
+            try out.appendSlice(gpa, " // ");
+            try appendSingleLine(gpa, out, syn);
+        }
+        try out.append(gpa, '\n');
+        var si: usize = 0;
+        while (si < store.symbols.items.len) : (si += 1) {
+            const sym = store.symbols.items[si];
+            if (sym.pkg_idx != pkg_idx or sym.parent_idx != no_index) continue;
+            if (!query.isSymbolVisible(sym, flags)) continue;
+            try emitShortLine(store, gpa, @intCast(si), "", out);
+            if (sym.kind.isTypeLike()) {
+                var ci: usize = 0;
+                while (ci < store.symbols.items.len) : (ci += 1) {
+                    const child = store.symbols.items[ci];
+                    if (child.parent_idx != @as(u32, @intCast(si))) continue;
+                    if (!query.isSymbolVisible(child, flags)) continue;
+                    try emitShortLine(store, gpa, @intCast(ci), "    ", out);
+                }
+            }
+        }
+        return;
+    }
+
+    // Header matching `package foo // import "foo" [path]`
+    try out.appendSlice(gpa, "package ");
+    try out.appendSlice(gpa, ip);
+    try out.appendSlice(gpa, " // import \"");
+    try out.appendSlice(gpa, ip);
+    try out.appendSlice(gpa, "\" [");
+    try out.appendSlice(gpa, src_path);
+    try out.appendSlice(gpa, "]\n");
+
+    const overview = if (flags.all) store.str(pkg.overview) else store.str(pkg.synopsis);
+    if (overview.len > 0) {
+        try out.append(gpa, '\n');
+        try appendIndented(gpa, out, overview, "");
+        try out.append(gpa, '\n');
+    }
+
+    const sections = [_]SymbolKind{
+        .submodule,
+        .reexport,
+        .constant,
+        .variable,
+        .function,
+        .type_decl,
+    };
+
+    for (sections) |sec_kind| {
+        var emitted_header = false;
+        var si: usize = 0;
+        while (si < store.symbols.items.len) : (si += 1) {
+            const sym = store.symbols.items[si];
+            if (sym.pkg_idx != pkg_idx or sym.parent_idx != no_index) continue;
+            if (!query.isSymbolVisible(sym, flags)) continue;
+            const matches_sec = if (sec_kind == .type_decl)
+                sym.kind.isTypeLike()
+            else
+                sym.kind == sec_kind;
+            if (!matches_sec) continue;
+
+            if (!emitted_header) {
+                try out.appendSlice(gpa, "\n");
+                try out.appendSlice(gpa, sec_kind.termSectionHeading());
+                try out.append(gpa, '\n');
+                emitted_header = true;
+            }
+
+            try emitSymbolSummaryEntry(store, gpa, @intCast(si), flags, out);
+        }
+    }
+
+    if (flags.all) {
+        var ei: usize = 0;
+        while (ei < store.examples.items.len) : (ei += 1) {
+            const ex = store.examples.items[ei];
+            if (ex.pkg_idx != pkg_idx or ex.target_sym_idx != no_index) continue;
+            try out.append(gpa, '\n');
+            try emitExampleTerm(store, gpa, ex, out);
+        }
+    }
+}
+
+/// Formats a single resolved symbol (with methods when type-like, or raw source under `-src`).
+pub fn emitSymbolTerm(
+    store: *const DocStore,
+    gpa: Allocator,
+    sym_idx: u32,
+    alias_sym_idx: u32,
+    flags: QueryFlags,
+    src_text: []const u8,
+    out: *std.ArrayList(u8),
+) !void {
+    if (sym_idx >= store.symbols.items.len) return;
+    const sym = store.symbols.items[sym_idx];
+    const pkg = store.packages.items[sym.pkg_idx];
+
+    if (flags.src) {
+        try out.appendSlice(gpa, "[src: ");
+        try out.appendSlice(gpa, store.str(sym.src_path));
+        try out.append(gpa, ':');
+        try appendU32(gpa, out, sym.line);
+        if (sym.end_line > sym.line) {
+            try out.append(gpa, '-');
+            try appendU32(gpa, out, sym.end_line);
+        }
+        try out.appendSlice(gpa, "]\n");
+        if (src_text.len > 0) {
+            try out.appendSlice(gpa, src_text);
+            if (src_text[src_text.len - 1] != '\n') try out.append(gpa, '\n');
+        } else {
+            try out.appendSlice(gpa, store.str(sym.signature));
+            try out.append(gpa, '\n');
+        }
+        return;
+    }
+
+    if (flags.short) {
+        try emitShortLine(store, gpa, sym_idx, "", out);
+        if (sym.kind.isTypeLike()) {
+            var ci: usize = 0;
+            while (ci < store.symbols.items.len) : (ci += 1) {
+                const child = store.symbols.items[ci];
+                if (child.parent_idx != sym_idx) continue;
+                if (!query.isSymbolVisible(child, flags)) continue;
+                try emitShortLine(store, gpa, @intCast(ci), "    ", out);
+            }
+        }
+        return;
+    }
+
+    try out.appendSlice(gpa, "package ");
+    try out.appendSlice(gpa, store.str(pkg.import_path));
+    try out.appendSlice(gpa, " // [src: ");
+    try out.appendSlice(gpa, store.str(sym.src_path));
+    try out.append(gpa, ':');
+    try appendU32(gpa, out, sym.line);
+    try out.appendSlice(gpa, "]\n");
+
+    if (alias_sym_idx != no_index and alias_sym_idx < store.symbols.items.len) {
+        const alias_sym = store.symbols.items[alias_sym_idx];
+        try out.appendSlice(gpa, "// re-exported as ");
+        try out.appendSlice(gpa, store.str(store.packages.items[alias_sym.pkg_idx].import_path));
+        try out.append(gpa, '.');
+        try out.appendSlice(gpa, store.str(alias_sym.name));
+        try out.append(gpa, '\n');
+    }
+
+    try out.append(gpa, '\n');
+    try out.appendSlice(gpa, store.str(sym.signature));
+    try out.append(gpa, '\n');
+
+    const doc_text = store.str(sym.doc);
+    if (doc_text.len > 0) {
+        try out.append(gpa, '\n');
+        try appendIndented(gpa, out, doc_text, "    ");
+        try out.append(gpa, '\n');
+    }
+
+    // Print attached examples for this symbol.
+    {
+        var ei: usize = 0;
+        while (ei < store.examples.items.len) : (ei += 1) {
+            const ex = store.examples.items[ei];
+            if (ex.target_sym_idx != sym_idx) continue;
+            try out.append(gpa, '\n');
+            try emitExampleTerm(store, gpa, ex, out);
+        }
+    }
+
+    // For types/interfaces, list child methods, constants, and fields underneath.
+    if (sym.kind.isTypeLike()) {
+        const pool = store.pool.items;
+        var ci: usize = 0;
+        while (ci < store.symbols.items.len) : (ci += 1) {
+            const child = store.symbols.items[ci];
+            if (child.parent_idx != sym_idx) continue;
+            if (!query.isSymbolVisible(child, flags)) continue;
+            try out.append(gpa, '\n');
+            try out.appendSlice(gpa, child.signature.slice(pool));
+            try out.append(gpa, '\n');
+            const cdoc = if (flags.all) child.doc.slice(pool) else child.synopsis.slice(pool);
+            if (cdoc.len > 0) {
+                try appendIndented(gpa, out, cdoc, "    ");
+                try out.append(gpa, '\n');
+            }
+            if (flags.all) {
+                var ei: usize = 0;
+                while (ei < store.examples.items.len) : (ei += 1) {
+                    const ex = store.examples.items[ei];
+                    if (ex.target_sym_idx != @as(u32, @intCast(ci))) continue;
+                    try out.append(gpa, '\n');
+                    try emitExampleTerm(store, gpa, ex, out);
+                }
+            }
+        }
+    }
+}
+
+/// Emits one package-level declaration entry (plus nested methods for types).
+fn emitSymbolSummaryEntry(
+    store: *const DocStore,
+    gpa: Allocator,
+    sym_idx: u32,
+    flags: QueryFlags,
+    out: *std.ArrayList(u8),
+) !void {
+    const pool = store.pool.items;
+    const sym = store.symbols.items[sym_idx];
+    try appendIndented(gpa, out, sym.signature.slice(pool), "    ");
+    try out.append(gpa, '\n');
+
+    if (flags.all) {
+        const doc_text = sym.doc.slice(pool);
+        if (doc_text.len > 0) {
+            try appendIndented(gpa, out, doc_text, "        ");
+            try out.append(gpa, '\n');
+        }
+    } else if (sym.kind.isTypeLike()) {
+        const syn = model.firstSentence(sym.doc.slice(pool));
+        if (syn.len > 0) {
+            try appendIndented(gpa, out, syn, "        ");
+            try out.append(gpa, '\n');
+        }
+    }
+
+    if (sym.kind.isTypeLike()) {
+        var ci: usize = 0;
+        while (ci < store.symbols.items.len) : (ci += 1) {
+            const child = store.symbols.items[ci];
+            if (child.parent_idx != sym_idx) continue;
+            if (!query.isSymbolVisible(child, flags)) continue;
+            try appendIndented(gpa, out, child.signature.slice(pool), "        ");
+            try out.append(gpa, '\n');
+            if (flags.all) {
+                const cdoc = child.doc.slice(pool);
+                if (cdoc.len > 0) {
+                    try appendIndented(gpa, out, cdoc, "            ");
+                    try out.append(gpa, '\n');
+                }
+                var ei: usize = 0;
+                while (ei < store.examples.items.len) : (ei += 1) {
+                    const ex = store.examples.items[ei];
+                    if (ex.target_sym_idx != @as(u32, @intCast(ci))) continue;
+                    try out.append(gpa, '\n');
+                    try emitExampleTermIndented(store, gpa, ex, "            ", out);
+                }
+            }
+        }
+    }
+
+    if (flags.all) {
+        var ei: usize = 0;
+        while (ei < store.examples.items.len) : (ei += 1) {
+            const ex = store.examples.items[ei];
+            if (ex.target_sym_idx != sym_idx) continue;
+            try out.append(gpa, '\n');
+            try emitExampleTermIndented(store, gpa, ex, "        ", out);
+        }
+    }
+}
+
+/// Emits one compact line for `-short` mode.
+fn emitShortLine(
+    store: *const DocStore,
+    gpa: Allocator,
+    sym_idx: u32,
+    indent: []const u8,
+    out: *std.ArrayList(u8),
+) !void {
+    const sym = store.symbols.items[sym_idx];
+    try out.appendSlice(gpa, indent);
+    const sig = store.str(sym.signature);
+    try appendFirstLine(gpa, out, sig);
+    const syn = model.firstSentence(store.str(sym.doc));
+    if (syn.len > 0) {
+        try out.appendSlice(gpa, " // ");
+        try appendSingleLine(gpa, out, syn);
+    }
+    try out.append(gpa, '\n');
+}
+
+/// Appends `text` collapsed onto a single line (newlines normalized to single spaces).
+fn appendSingleLine(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var prev_space = false;
+    for (text) |ch| {
+        if (ch == '\n' or ch == '\r' or ch == ' ' or ch == '\t') {
+            if (!prev_space) {
+                try out.append(gpa, ' ');
+                prev_space = true;
+            }
+        } else {
+            try out.append(gpa, ch);
+            prev_space = false;
+        }
+    }
+}
+
+/// Emits one verified example snippet in terminal format at column 0.
+fn emitExampleTerm(
+    store: *const DocStore,
+    gpa: Allocator,
+    ex: model.DocExample,
+    out: *std.ArrayList(u8),
+) !void {
+    try emitExampleTermIndented(store, gpa, ex, "", out);
+}
+
+/// Emits one verified example snippet indented by `prefix` for nested summary entries.
+fn emitExampleTermIndented(
+    store: *const DocStore,
+    gpa: Allocator,
+    ex: model.DocExample,
+    prefix: []const u8,
+    out: *std.ArrayList(u8),
+) !void {
+    try out.appendSlice(gpa, prefix);
+    try out.appendSlice(gpa, "EXAMPLE: ");
+    try out.appendSlice(gpa, store.str(ex.title));
+    try out.appendSlice(gpa, " [");
+    try out.appendSlice(gpa, store.str(ex.src_path));
+    try out.append(gpa, ':');
+    try appendU32(gpa, out, ex.line);
+    try out.appendSlice(gpa, "]\n");
+    var code_prefix: [32]u8 = @splat(' ');
+    const plen = @min(prefix.len + 4, code_prefix.len);
+    try appendIndented(gpa, out, store.str(ex.code), code_prefix[0..plen]);
+    try out.append(gpa, '\n');
+}
+
+/// Appends only the first line of `text` (collapsing multi-line signatures for `-short`).
+fn appendFirstLine(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    const nl = std.mem.indexOfScalar(u8, text, '\n');
+    const line = if (nl) |n| model.trimAscii(text[0..n]) else text;
+    try out.appendSlice(gpa, line);
+    if (nl != null) try out.appendSlice(gpa, " ...");
+}
+
+/// Appends `text` with `prefix` prepended to every non-empty line.
+fn appendIndented(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8, prefix: []const u8) !void {
+    var start: usize = 0;
+    while (start <= text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, start, '\n');
+        const end = nl orelse text.len;
+        const line = text[start..end];
+        if (line.len > 0) {
+            try out.appendSlice(gpa, prefix);
+            try out.appendSlice(gpa, line);
+        }
+        if (nl == null) break;
+        try out.append(gpa, '\n');
+        start = end + 1;
+    }
+}
+
+/// Appends a base-10 unsigned 32-bit integer without formatting overhead.
+fn appendU32(gpa: Allocator, out: *std.ArrayList(u8), value: u32) !void {
+    var buf: [16]u8 = @splat(0);
+    var n = value;
+    var len: usize = 0;
+    if (n == 0) {
+        try out.append(gpa, '0');
+        return;
+    }
+    while (n > 0) : (len += 1) {
+        buf[len] = @intCast('0' + (n % 10));
+        n /= 10;
+    }
+    var i: usize = len;
+    while (i > 0) {
+        i -= 1;
+        try out.append(gpa, buf[i]);
+    }
+}
+
+test "emit_term: default, -all, -short, and -src formatting" {
+    const gpa = std.testing.allocator;
+    var store = DocStore.init();
+    defer store.deinit(gpa);
+
+    const p = try store.addPackage(gpa, "std.zest.demo", "demo.zest", "Demo helpers.\n\nExtended intro.");
+    const ty = try store.addSymbol(gpa, .{
+        .pkg_idx = p,
+        .kind = .type_decl,
+        .name = "Counter",
+        .signature = "pub const Counter = struct",
+        .doc = "Simple counter. Zero initialized.",
+        .src_path = "demo.zest",
+        .line = 5,
+        .end_line = 20,
+    });
+    const m = try store.addSymbol(gpa, .{
+        .pkg_idx = p,
+        .parent_idx = ty,
+        .kind = .method,
+        .name = "inc",
+        .signature = "pub fn inc(self: *Counter) void",
+        .doc = "Increments the counter by one.",
+        .src_path = "demo.zest",
+        .line = 10,
+        .end_line = 12,
+    });
+    _ = try store.addExample(gpa, .{
+        .pkg_idx = p,
+        .target_name = "Counter.inc",
+        .title = "Increment",
+        .code = "c.inc();",
+        .src_path = "demo.zest",
+        .line = 30,
+        .end_line = 32,
+    });
+    store.finishPackage(p);
+    store.resolveCrossRefs();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    try emitPackageTerm(&store, gpa, p, .{}, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "package std.zest.demo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "TYPES") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "pub fn inc(self: *Counter) void") != null);
+
+    buf.clearRetainingCapacity();
+    try emitPackageTerm(&store, gpa, p, .{ .short = true }, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "// Simple counter.") != null);
+
+    buf.clearRetainingCapacity();
+    try emitSymbolTerm(&store, gpa, m, no_index, .{ .all = true }, "", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "[src: demo.zest:10]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "EXAMPLE: Increment") != null);
+
+    buf.clearRetainingCapacity();
+    try emitSymbolTerm(&store, gpa, m, no_index, .{ .src = true }, "pub fn inc(self: *Counter) void { self.n += 1; }", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "[src: demo.zest:10-12]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "self.n += 1;") != null);
+}
+
+test "emit_term: multi-line synopsis, child signature, and nested example stay indented" {
+    const gpa = std.testing.allocator;
+    var store = DocStore.init();
+    defer store.deinit(gpa);
+
+    const p = try store.addPackage(gpa, "std.zest.wrap", "wrap.zest", "Wrap.");
+    const ty = try store.addSymbol(gpa, .{
+        .pkg_idx = p,
+        .kind = .type_decl,
+        .name = "Pair",
+        .signature = "pub const Pair = struct",
+        .doc = "First line\nsecond line.",
+        .src_path = "wrap.zest",
+        .line = 1,
+        .end_line = 10,
+    });
+    _ = try store.addSymbol(gpa, .{
+        .pkg_idx = p,
+        .parent_idx = ty,
+        .kind = .method,
+        .name = "make",
+        .signature = "pub fn make(\n    a: u32,\n) Pair",
+        .src_path = "wrap.zest",
+        .line = 2,
+        .end_line = 5,
+    });
+    _ = try store.addExample(gpa, .{
+        .pkg_idx = p,
+        .target_name = "Pair.make",
+        .title = "Build",
+        .code = "const x = Pair.make(1);",
+        .src_path = "wrap.zest",
+        .line = 20,
+        .end_line = 22,
+    });
+    store.finishPackage(p);
+    store.resolveCrossRefs();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    try emitPackageTerm(&store, gpa, p, .{}, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\n        second line.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\n            a: u32,") != null);
+
+    buf.clearRetainingCapacity();
+    try emitPackageTerm(&store, gpa, p, .{ .all = true }, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\n            EXAMPLE: Build") != null);
+}

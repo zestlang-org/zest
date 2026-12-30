@@ -1,7 +1,7 @@
 //! First-class, data-oriented, chunked bump allocator (`std.zest.Arena`) with
 //! compile-time scope-bound borrows in Core `.zest` (`-fzest`).
 //!
-//! Why: Request handlers, parsers, and translated C context pools need O(1)
+//! Why: Request handlers, parsers, and ported C context pools need O(1)
 //! bump allocation and O(1) bulk `reset()` / `deinit()` without paying per-object
 //! free overhead or risking use-after-reset / use-after-deinit bugs.
 //!
@@ -370,3 +370,14 @@ pub const Arena = struct {
         return raw + header_aligned;
     }
 };
+
+test "example: Arena Bump allocate values and reset" {
+    const gpa = std.testing.allocator;
+    var arena = Arena.init(gpa);
+    defer arena.deinit();
+
+    const greeting = try arena.dupe(u8, "hello, zest");
+    try std.testing.expectEqualStrings("hello, zest", greeting);
+    arena.reset();
+    try std.testing.expectEqual(@as(usize, 0), arena.stats().used_bytes);
+}

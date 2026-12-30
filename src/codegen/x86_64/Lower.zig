@@ -336,6 +336,7 @@ pub fn lowerMir(lower: *Lower, index: Mir.Inst.Index) Error!struct {
             .pseudo_dbg_var_m,
             .pseudo_dbg_var_val,
 
+            .pseudo_raw_bytes,
             .pseudo_dead_none,
             => {},
             else => unreachable,

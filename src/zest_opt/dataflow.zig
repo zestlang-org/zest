@@ -27,6 +27,7 @@ const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
 
+const air_rewrite = @import("air_rewrite.zig");
 const air_walk = @import("air_walk.zig");
 const fold = @import("fold.zig");
 
@@ -5221,16 +5222,8 @@ fn compactMainBody(opt: *DataflowCtx) Allocator.Error!void {
     defer new_body.deinit(opt.gpa);
     try opt.buildCompactedBody(orig_body, &new_body);
 
-    const new_payload = try opt.appendBlockExtra(new_body.items);
+    const new_payload = try air_rewrite.appendBlockExtra(opt.gpa, opt.air, new_body.items);
     opt.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
-}
-
-fn appendBlockExtra(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-    const start: u32 = @intCast(opt.air.extra.items.len);
-    try opt.air.extra.ensureUnusedCapacity(opt.gpa, 1 + body.len);
-    opt.air.extra.appendAssumeCapacity(@intCast(body.len));
-    opt.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-    return start;
 }
 
 fn compactChildBodies(opt: *DataflowCtx, inst: Air.Inst.Index) Allocator.Error!void {
@@ -5241,7 +5234,7 @@ fn compactChildBodies(opt: *DataflowCtx, inst: Air.Inst.Index) Allocator.Error!v
             var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_body.deinit(opt.gpa);
             try opt.buildCompactedBody(orig_body, &new_body);
-            const new_payload = try opt.appendBlockExtra(new_body.items);
+            const new_payload = try air_rewrite.appendBlockExtra(opt.gpa, opt.air, new_body.items);
             opt.air.instructions.items(.data)[@backingInt(inst)].ty_pl.payload = new_payload;
         },
         .dbg_inline_block => {
@@ -5262,7 +5255,7 @@ fn compactChildBodies(opt: *DataflowCtx, inst: Air.Inst.Index) Allocator.Error!v
             var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer new_body.deinit(opt.gpa);
             try opt.buildCompactedBody(orig_body, &new_body);
-            const new_payload = try opt.appendBlockExtra(new_body.items);
+            const new_payload = try air_rewrite.appendBlockExtra(opt.gpa, opt.air, new_body.items);
             opt.air.instructions.items(.data)[@backingInt(inst)].pl_op.payload = new_payload;
         },
         .try_ptr, .try_ptr_cold => {

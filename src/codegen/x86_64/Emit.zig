@@ -7,6 +7,17 @@ pic: bool,
 atom_id: link.File.AtomId,
 debug_output: link.File.DebugInfoOutput,
 w: *std.Io.Writer,
+/// Bitmask `(align - 1)` for padding x86_64 loop headers relative to function start.
+/// Computed by `computeLoopAlignMask` and clamped to the function's actual emitted
+/// alignment so loop padding never exceeds the function's own linker alignment guarantee.
+loop_align_mask: u32 = 0,
+/// Function FQN when ELF cold-section splitting (`.text.unlikely.<fn>` / `<fn>.cold`)
+/// is permitted for this function; `null` for lazy symbols, explicit `linksection`, or
+/// whole-cold functions already placed in `.text.unlikely`.
+cold_split_fqn: ?[]const u8 = null,
+/// While emitting the cold tail (`mir_index >= cold_split_idx`), points to a scratch list
+/// collecting ELF relocations at cold-relative offsets for `ZigObject.emitColdCodeAtom`.
+active_cold_relocs: ?*std.ArrayListUnmanaged(std.elf.Elf64_Rela) = null,
 
 prev_di_loc: Loc,
 /// Relative to the beginning of `code`.
@@ -92,8 +103,14 @@ fn isFallthrough(
     target: Mir.Inst.Index,
     jump_targets: *const std.DynamicBitSetUnmanaged,
     from_uncond: bool,
+    cold_split_idx: ?Mir.Inst.Index,
 ) bool {
     if (target < from_next or target >= mir.instructions.len) return false;
+    // Never treat a jump crossing the hot/cold split boundary as a linear fallthrough,
+    // because hot and cold reside in separate ELF sections (`.text` vs `.text.unlikely`).
+    if (cold_split_idx) |si| {
+        if (from_next <= si and target >= si) return false;
+    }
     var cur = from_next;
     var dead_region = from_uncond;
     while (cur < target) : (cur += 1) {
@@ -171,7 +188,10 @@ fn isLocalMemBase(mir: Mir, payload: u32) bool {
 /// Returns `null` for multi-instruction pseudos or symbol/TLS/GOT reloc operands.
 fn maxMirInstBytes(mir: Mir, mi: Mir.Inst) ?u32 {
     if (isZeroBytePseudo(mi)) return 0;
-    if (mi.tag == .pseudo) return null;
+    if (mi.tag == .pseudo) {
+        if (mi.ops == .pseudo_raw_bytes) return mi.data.bytes.len;
+        return null;
+    }
     return switch (mi.ops) {
         .none => 4,
         .r => 6,
@@ -192,10 +212,49 @@ fn maxMirInstBytes(mir: Mir, mi: Mir.Inst) ?u32 {
     };
 }
 
+/// Computes the bitmask `(align - 1)` used to pad x86_64 loop headers relative to
+/// function start. Uses 16-byte alignment (matching GCC `-O2` `.p2align 4,,10; .p2align 3`
+/// via `loopAlignPad`) clamped to the function's actual emitted alignment (`func_align - 1`)
+/// so explicit `align(N)`, `.small`, and lazy functions never over-pad.
+pub fn computeLoopAlignMask(
+    target: *const std.Target,
+    opt_mode: std.builtin.OptimizeMode,
+    explicit_align: InternPool.Alignment,
+) u32 {
+    if (target.cpu.arch != .x86_64) return 0;
+    const want_align: u32 = switch (opt_mode) {
+        .fast, .safe, .debug => 16,
+        .small => 1,
+    };
+    const func_align_ip: InternPool.Alignment = switch (explicit_align) {
+        .none => target_util.functionAlignment(target, opt_mode),
+        else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+    };
+    const func_align: u64 = func_align_ip.toByteUnits() orelse 1;
+    const eff_align: u32 = @intCast(@min(@as(u64, want_align), func_align));
+    return if (eff_align <= 1) 0 else eff_align - 1;
+}
+
+/// Maximum NOP padding inserted before an aligned x86_64 loop header (`.p2align 4,,10`).
+pub const max_loop_align_skip: u32 = 10;
+
+/// Computes the exact NOP padding bytes for a loop header at `cur_off` given `align_mask`.
+///
+/// Why: Unconditional 32-byte alignment inserts up to 31 bytes of NOPs per loop (~130 KB of
+/// NOP bloat across PostgreSQL; 23% of `AllocSetReset`). Matching GCC `-O2` (`.p2align 4,,10;
+/// .p2align 3`) aligns to 16B when `<= 10` bytes are needed and falls back to 8B (`<= 7` bytes)
+/// otherwise, keeping uop-cache alignment while cutting loop-align NOP bloat by ~3.5x.
+pub fn loopAlignPad(cur_off: usize, align_mask: usize) usize {
+    if (align_mask == 0) return 0;
+    const pad = ((align_mask + 1) - (cur_off & align_mask)) & align_mask;
+    if (align_mask >= 15 and pad > max_loop_align_skip) {
+        return (8 - (cur_off & 7)) & 7;
+    }
+    return pad;
+}
+
 fn loopAlignMask(emit: *const Emit) u32 {
-    if (emit.lower.target.cpu.arch != .x86_64) return 0;
-    const opt_mode = emit.bin_file.comp.root_mod.optimize_mode;
-    return if (opt_mode == .fast or opt_mode == .safe) 31 else 15;
+    return emit.loop_align_mask;
 }
 
 fn canUseShortJump(
@@ -203,7 +262,13 @@ fn canUseShortJump(
     mir_index: Mir.Inst.Index,
     target: Mir.Inst.Index,
     loop_headers: *const std.DynamicBitSetUnmanaged,
+    cold_split_idx: ?Mir.Inst.Index,
 ) bool {
+    // Cross-section branches (`hot <-> cold`) must always encode as 4-byte `rel32` so
+    // `R_X86_64_PC32` relocations can reach between `.text` and `.text.unlikely`.
+    if (cold_split_idx) |si| {
+        if ((mir_index < si) != (target < si)) return false;
+    }
     if (target <= mir_index) {
         const target_off: i64 = @intCast(emit.code_offset_mapping.items[target]);
         const end_off: i64 = @intCast(emit.w.end + 2);
@@ -211,7 +276,7 @@ fn canUseShortJump(
         return disp >= -128 and disp <= 127;
     }
     if (target - mir_index > 40) return false;
-    const max_align_pad = loopAlignMask(emit);
+    const max_align_pad = @min(loopAlignMask(emit), max_loop_align_skip);
     var bound: u32 = 0;
     var k: Mir.Inst.Index = mir_index + 1;
     while (k < target) : (k += 1) {
@@ -234,6 +299,7 @@ fn emitShortJump(emit: *Emit, opcode: u8, target: Mir.Inst.Index) Error!void {
         .source_length = 1,
         .target = target,
         .target_offset = 0,
+        .from_cold = emit.active_cold_relocs != null,
     });
 }
 
@@ -287,11 +353,14 @@ fn isMirUncondJmp(mi: Mir.Inst) bool {
 }
 
 /// Returns true iff `mi` unconditionally terminates linear fallthrough to `cur + 1`
-/// (unconditional jump, external-thunk tail jump, `ret`, `ud2`, or `int3` trap).
+/// (unconditional jump, symbol/external-thunk tail jump, `ret`, `ud2`, or `int3` trap).
 fn isMirNoFallthrough(mi: Mir.Inst) bool {
     if (isMirUncondJmp(mi)) return true;
     return switch (mi.tag) {
-        .j => mi.ops == .extern_func,
+        .j => switch (mi.ops) {
+            .extern_func, .nav, .uav, .lazy_sym => true,
+            else => false,
+        },
         .ret, .ud => true,
         .int => mi.ops == .none,
         else => false,
@@ -455,15 +524,111 @@ pub fn emitMir(emit: *Emit) Error!void {
             else => {},
         }
     }
+    // Determine whether ELF `.text.unlikely` cold-section splitting activates for this function.
+    // Guarded strictly to x86_64 non-hot-swap non-incremental ELF (incremental mode reallocates
+    // functions with 5-byte trampolines at `old_rva` where `Symbol.address()` returns the stub)
+    // with a valid `cold_split_idx`, hot-only non-rel32 jump tables (rel32 `.rodata.jt` tables
+    // split cleanly across hot/cold via per-entry `R_X86_64_PC32`), and no non-CFI/non-end debug
+    // pseudos inside the cold suffix.
+    const active_split_idx: ?Mir.Inst.Index = split_blk: {
+        const si = emit.lower.mir.cold_split_idx orelse break :split_blk null;
+        if (si == 0 or si >= mir_len) break :split_blk null;
+        if (emit.cold_split_fqn == null) break :split_blk null;
+        if (emit.lower.target.cpu.arch != .x86_64) break :split_blk null;
+        const elf_file = emit.bin_file.cast(.elf) orelse break :split_blk null;
+        if (elf_file.base.child_pid != null or elf_file.base.file == null) break :split_blk null;
+        if (elf_file.base.comp.cache_use == .incremental) break :split_blk null;
+        if (elf_file.zigObjectPtr() == null) break :split_blk null;
+        if (!emit.lower.mir.table_rel32) {
+            for (emit.lower.mir.table) |entry| {
+                if (entry >= si or resolveJumpTarget(emit.lower.mir, entry) >= si) break :split_blk null;
+            }
+        }
+        for (si..mir_len) |ci| {
+            const cmi = emit.lower.mir.instructions.get(@intCast(ci));
+            if (cmi.tag == .pseudo) switch (cmi.ops) {
+                .pseudo_dead_none,
+                .pseudo_dbg_end_none,
+                .pseudo_cfi_def_cfa_ri_s,
+                .pseudo_cfi_def_cfa_register_r,
+                .pseudo_cfi_def_cfa_offset_i_s,
+                .pseudo_cfi_adjust_cfa_offset_i_s,
+                .pseudo_cfi_offset_ri_s,
+                .pseudo_cfi_val_offset_ri_s,
+                .pseudo_cfi_rel_offset_ri_s,
+                .pseudo_cfi_register_rr,
+                .pseudo_cfi_restore_r,
+                .pseudo_cfi_undefined_r,
+                .pseudo_cfi_same_value_r,
+                .pseudo_cfi_remember_state_none,
+                .pseudo_cfi_restore_state_none,
+                .pseudo_cfi_escape_bytes,
+                .pseudo_j_z_and_np_inst,
+                .pseudo_j_nz_or_p_inst,
+                .pseudo_set_z_and_np_r,
+                .pseudo_set_nz_or_p_r,
+                .pseudo_probe_align_ri_s,
+                .pseudo_probe_adjust_setup_rri_s,
+                .pseudo_probe_adjust_loop_rr,
+                .pseudo_probe_adjust_unrolled_ri_s,
+                .pseudo_raw_bytes,
+                => {},
+                else => break :split_blk null,
+            };
+            // Defensively reject any `.table` / `.rip_table` memory operand inside cold
+            // (including cached MIR blobs).
+            const maybe_mem_payload: ?u32 = switch (cmi.ops) {
+                .rm, .mr, .pseudo_cmov_nz_or_p_rm, .pseudo_set_z_and_np_m, .pseudo_set_nz_or_p_m => cmi.data.rx.payload,
+                .rmi_s, .rmi_u => cmi.data.rx.payload + 1,
+                .rrm, .rmr, .mrr => cmi.data.rrx.payload,
+                .rmi, .mri => cmi.data.rix.payload,
+                .rrmr => cmi.data.rrrx.payload,
+                .rrmi => cmi.data.rrix.payload,
+                .m => cmi.data.x.payload,
+                .mi_s, .mi_u => cmi.data.x.payload + 1,
+                else => null,
+            };
+            if (maybe_mem_payload) |mp| {
+                if (@as(u64, mp) + 1 < emit.lower.mir.extra.len) {
+                    const info: Mir.Memory.Info = @bitCast(emit.lower.mir.extra[mp]);
+                    if (info.base == .table or info.base == .rip_table) break :split_blk null;
+                }
+            }
+        }
+        break :split_blk si;
+    };
+
+    const hot_w = emit.w;
+    var cold_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer cold_aw.deinit();
+    var cold_elf_relocs: std.ArrayListUnmanaged(std.elf.Elf64_Rela) = .empty;
+    defer cold_elf_relocs.deinit(gpa);
+    var cold_cfi_ops: std.ArrayListUnmanaged(link.File.Dwarf.WipNav.ColdCfiOp) = .empty;
+    defer cold_cfi_ops.deinit(gpa);
+    var hot_cfi_depth: u32 = 0;
+    defer {
+        emit.w = hot_w;
+        emit.active_cold_relocs = null;
+    }
+    var emitting_cold = false;
+    var hot_code_len: u32 = 0;
+
     var after_uncond_jmp = false;
     for (0..mir_len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
-        if (loop_headers.isSet(mir_index)) {
-            const align_mask: usize = loopAlignMask(emit);
-            if (align_mask > 0) {
-                const pad = ((align_mask + 1) - (emit.w.end & align_mask)) & align_mask;
-                if (pad > 0) try emitAlignNops(emit, pad);
+        if (active_split_idx) |si| {
+            if (mir_index == si) {
+                emitting_cold = true;
+                hot_code_len = @intCast(hot_w.end);
+                emit.w = &cold_aw.writer;
+                emit.active_cold_relocs = &cold_elf_relocs;
+                after_uncond_jmp = false;
             }
+        }
+        // Skip loop-header alignment padding in 1-byte-aligned `.text.unlikely` cold fragments.
+        if (!emitting_cold and loop_headers.isSet(mir_index)) {
+            const pad = loopAlignPad(emit.w.end, loopAlignMask(emit));
+            if (pad > 0) try emitAlignNops(emit, pad);
         }
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         if (jump_targets.isSet(mir_index)) after_uncond_jmp = false;
@@ -481,6 +646,71 @@ pub fn emitMir(emit: *Emit) Error!void {
         lowered_inst: for (lowered.insts, 0..) |lowered_inst, lowered_index| {
             if (lowered_inst.prefix == .directive) {
                 const start_offset: u32 = @intCast(emit.w.end);
+                // Record hot prologue CFI ops (at `loc = 0`, outside balanced remember/restore
+                // blocks) and all cold-relative CFI ops so the out-of-line `<fn>.cold` atom gets
+                // a complete, exact `.eh_frame` FDE via `dwarf.addColdFuncFde`.
+                if (active_split_idx != null and emit.debug_output == .dwarf) {
+                    const cold_cfa: link.File.Dwarf.Cfa = switch (lowered_inst.encoding.mnemonic) {
+                        .@".cfi_def_cfa" => .{ .def_cfa = .{
+                            .reg = lowered_inst.ops[0].reg.dwarfNum(),
+                            .off = lowered_inst.ops[1].imm.signed,
+                        } },
+                        .@".cfi_def_cfa_register" => .{
+                            .def_cfa_register = lowered_inst.ops[0].reg.dwarfNum(),
+                        },
+                        .@".cfi_def_cfa_offset" => .{
+                            .def_cfa_offset = lowered_inst.ops[0].imm.signed,
+                        },
+                        .@".cfi_adjust_cfa_offset" => .{
+                            .adjust_cfa_offset = lowered_inst.ops[0].imm.signed,
+                        },
+                        .@".cfi_offset" => .{ .offset = .{
+                            .reg = lowered_inst.ops[0].reg.dwarfNum(),
+                            .off = lowered_inst.ops[1].imm.signed,
+                        } },
+                        .@".cfi_val_offset" => .{ .val_offset = .{
+                            .reg = lowered_inst.ops[0].reg.dwarfNum(),
+                            .off = lowered_inst.ops[1].imm.signed,
+                        } },
+                        .@".cfi_rel_offset" => .{ .rel_offset = .{
+                            .reg = lowered_inst.ops[0].reg.dwarfNum(),
+                            .off = lowered_inst.ops[1].imm.signed,
+                        } },
+                        .@".cfi_register" => .{ .register = .{
+                            lowered_inst.ops[0].reg.dwarfNum(),
+                            lowered_inst.ops[1].reg.dwarfNum(),
+                        } },
+                        .@".cfi_restore" => .{
+                            .restore = lowered_inst.ops[0].reg.dwarfNum(),
+                        },
+                        .@".cfi_undefined" => .{
+                            .undefined = lowered_inst.ops[0].reg.dwarfNum(),
+                        },
+                        .@".cfi_same_value" => .{
+                            .same_value = lowered_inst.ops[0].reg.dwarfNum(),
+                        },
+                        .@".cfi_remember_state" => .remember_state,
+                        .@".cfi_restore_state" => .restore_state,
+                        .@".cfi_escape" => .{
+                            .escape = lowered_inst.ops[0].bytes,
+                        },
+                        else => unreachable,
+                    };
+                    if (emitting_cold) {
+                        try cold_cfi_ops.append(gpa, .{ .loc = start_offset, .cfa = cold_cfa });
+                    } else {
+                        switch (cold_cfa) {
+                            .remember_state => hot_cfi_depth += 1,
+                            .restore_state => hot_cfi_depth -|= 1,
+                            else => if (hot_cfi_depth == 0) {
+                                try cold_cfi_ops.append(gpa, .{ .loc = 0, .cfa = cold_cfa });
+                            },
+                        }
+                    }
+                }
+                // Do not emit cold-fragment CFI directives into the hot function's FDE:
+                // the hot FDE spans `[0, hot_code_len]` and requires monotonic offsets.
+                if (emitting_cold) continue;
                 switch (emit.debug_output) {
                     inline .dwarf, .dwarf2, .eh_frame => |dwarf| switch (lowered_inst.encoding.mnemonic) {
                         .@".cfi_def_cfa" => try dwarf.genDebugFrame(start_offset, .{ .def_cfa = .{
@@ -562,6 +792,8 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 .any => false,
                                 .pcrel => true,
                             },
+                            .is_func = ip.indexToKey(@"extern".ty) == .func_type,
+                            .is_weak = @"extern".linkage == .weak,
                         } else .{ .symbol = symbol_id, .is_extern = false };
                         if (ip.getNav(nav).resolved.?.@"threadlocal" and comp.config.any_non_single_threaded) {
                             break :target .{ .tlv = target_symbol };
@@ -607,6 +839,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             .name = extern_func.toSlice(&emit.lower.mir).?,
                         })))) else return emit.fail("external symbol unimplemented for {s}", .{@tagName(emit.bin_file.tag)}),
                         .is_extern = true,
+                        .is_func = true,
                     } },
                 },
             };
@@ -630,16 +863,57 @@ pub fn emitMir(emit: *Emit) Error!void {
                     }
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         if (!emit.pic) switch (lowered_inst.encoding.mnemonic) {
-                            .lea => try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .imm = .s(0) },
-                            }, emit.lower.target), reloc_info),
+                            .lea => {
+                                assert(lowered_inst.ops[reloc.op_index] == .mem and lowered_inst.ops[reloc.op_index].mem == .sib);
+                                const old_sib = lowered_inst.ops[reloc.op_index].mem.sib;
+                                if (old_sib.scale_index.scale == 0) {
+                                    // Non-indexed `lea sym, %dst`:
+                                    // - Extern functions (`STT_FUNC`, e.g. `&abs`) and weak externs MUST load
+                                    //   their canonical address via `R_X86_64_GOTPCREL` so PIE links succeed
+                                    //   (GNU ld rejects `R_X86_64_PC32` against shared-lib funcs/undef weaks,
+                                    //   and undefined weak `0(%rip)` would yield PIE load base instead of NULL).
+                                    // - All other symbols (local symbols & strong `extern var` globals) emit
+                                    //   PIE-safe `lea 0(%rip), %dst` (`R_X86_64_PC32`).
+                                    if (target.is_extern and !target.force_pcrel_direct and (target.is_func or target.is_weak)) {
+                                        reloc.target.symbol.got_pcrel = true;
+                                        try emit.encodeInst(try .new(.none, .mov, &.{
+                                            lowered_inst.ops[0],
+                                            .{ .mem = .initRip(.ptr, 0) },
+                                        }, emit.lower.target), reloc_info);
+                                    } else {
+                                        try emit.encodeInst(try .new(.none, .lea, &.{
+                                            lowered_inst.ops[0],
+                                            .{ .mem = .initRip(.none, 0) },
+                                        }, emit.lower.target), reloc_info);
+                                    }
+                                } else {
+                                    // Indexed `lea [sym + idx*scale], %dst` cannot use RIP-relative encoding;
+                                    // preserve `scale_index` with a disp32 `R_X86_64_32S` relocation.
+                                    var new_ops = lowered_inst.ops;
+                                    new_ops[reloc.op_index] = .{ .mem = .initSib(.none, .{
+                                        .scale_index = old_sib.scale_index,
+                                    }) };
+                                    try emit.encodeInst(try .new(
+                                        lowered_inst.prefix,
+                                        .lea,
+                                        &new_ops,
+                                        emit.lower.target,
+                                    ), reloc_info);
+                                }
+                            },
                             else => {
                                 var new_ops = lowered_inst.ops;
+                                assert(lowered_inst.ops[reloc.op_index] == .mem and lowered_inst.ops[reloc.op_index].mem == .sib);
                                 const old_sib = lowered_inst.ops[reloc.op_index].mem.sib;
-                                new_ops[reloc.op_index] = .{ .mem = .initSib(old_sib.ptr_size, .{
-                                    .scale_index = if (old_sib.scale_index.scale != 0) old_sib.scale_index else null,
-                                }) };
+                                // Non-indexed memory accesses (loads/stores/cmps, including extern globals
+                                // under `-fno-PIC`) use PIE-safe `R_X86_64_PC32` RIP-relative addressing;
+                                // indexed SIB operands cannot use RIP-relative encoding so keep `R_X86_64_32S`.
+                                new_ops[reloc.op_index] = if (old_sib.scale_index.scale == 0)
+                                    .{ .mem = .initRip(old_sib.ptr_size, 0) }
+                                else
+                                    .{ .mem = .initSib(old_sib.ptr_size, .{
+                                        .scale_index = old_sib.scale_index,
+                                    }) };
                                 try emit.encodeInst(try .new(
                                     lowered_inst.prefix,
                                     lowered_inst.encoding.mnemonic,
@@ -647,12 +921,13 @@ pub fn emitMir(emit: *Emit) Error!void {
                                     emit.lower.target,
                                 ), reloc_info);
                             },
-                        } else if (target.is_extern) switch (lowered_inst.encoding.mnemonic) {
+                        } else if (target.is_extern and !target.force_pcrel_direct) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.ptr, 0) },
                             }, emit.lower.target), reloc_info),
                             .mov => {
+                                assert(reloc.op_index == 1);
                                 try emit.encodeInst(try .new(.none, .mov, &.{
                                     lowered_inst.ops[0],
                                     .{ .mem = .initRip(.ptr, 0) },
@@ -670,19 +945,26 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.none, 0) },
                             }, emit.lower.target), reloc_info),
-                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) },
-                            }, emit.lower.target), reloc_info),
+                            .mov, .cmp, .xchg => {
+                                var new_ops = lowered_inst.ops;
+                                new_ops[reloc.op_index] = .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) };
+                                try emit.encodeInst(try .new(
+                                    lowered_inst.prefix,
+                                    lowered_inst.encoding.mnemonic,
+                                    &new_ops,
+                                    emit.lower.target,
+                                ), reloc_info);
+                            },
                             else => unreachable,
                         }
                     } else if (emit.bin_file.cast(.macho)) |_| {
-                        if (target.is_extern) switch (lowered_inst.encoding.mnemonic) {
+                        if (target.is_extern and !target.force_pcrel_direct) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.ptr, 0) },
                             }, emit.lower.target), reloc_info),
                             .mov => {
+                                assert(reloc.op_index == 1);
                                 try emit.encodeInst(try .new(.none, .mov, &.{
                                     lowered_inst.ops[0],
                                     .{ .mem = .initRip(.ptr, 0) },
@@ -700,10 +982,16 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.none, 0) },
                             }, emit.lower.target), reloc_info),
-                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) },
-                            }, emit.lower.target), reloc_info),
+                            .mov, .cmp, .xchg => {
+                                var new_ops = lowered_inst.ops;
+                                new_ops[reloc.op_index] = .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) };
+                                try emit.encodeInst(try .new(
+                                    lowered_inst.prefix,
+                                    lowered_inst.encoding.mnemonic,
+                                    &new_ops,
+                                    emit.lower.target,
+                                ), reloc_info);
+                            },
                             else => unreachable,
                         }
                     } else if (emit.bin_file.cast(.coff)) |_| {
@@ -713,6 +1001,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 .{ .mem = .initRip(.ptr, 0) },
                             }, emit.lower.target), reloc_info),
                             .mov => {
+                                assert(reloc.op_index == 1);
                                 try emit.encodeInst(try .new(.none, .mov, &.{
                                     lowered_inst.ops[0],
                                     .{ .mem = .initRip(.ptr, 0) },
@@ -730,10 +1019,16 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.none, 0) },
                             }, emit.lower.target), reloc_info),
-                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) },
-                            }, emit.lower.target), reloc_info),
+                            .mov, .cmp, .xchg => {
+                                var new_ops = lowered_inst.ops;
+                                new_ops[reloc.op_index] = .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) };
+                                try emit.encodeInst(try .new(
+                                    lowered_inst.prefix,
+                                    lowered_inst.encoding.mnemonic,
+                                    &new_ops,
+                                    emit.lower.target,
+                                ), reloc_info);
+                            },
                             else => unreachable,
                         }
                     } else return emit.fail("TODO implement relocs for {s}", .{
@@ -912,7 +1207,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 reloc_info[0].target == .inst)
             {
                 if (lowered_inst.encoding.mnemonic == .jmp and
-                    isFallthrough(emit.lower.mir, mir_index + 1, reloc_info[0].target.inst, &jump_targets, true))
+                    isFallthrough(emit.lower.mir, mir_index + 1, reloc_info[0].target.inst, &jump_targets, true, active_split_idx))
                 {
                     after_uncond_jmp = true;
                     continue :lowered_inst;
@@ -920,21 +1215,23 @@ pub fn emitMir(emit: *Emit) Error!void {
                 if (invertJcc(lowered_inst.encoding.mnemonic)) |inv_mnem| {
                     const jcc_target = reloc_info[0].target.inst;
                     if (findNextNonPseudo(emit.lower.mir, mir_index + 1)) |jmp_idx| {
+                        const same_split_side = if (active_split_idx) |si| (mir_index < si) == (jmp_idx < si) else true;
                         const next_inst = emit.lower.mir.instructions.get(jmp_idx);
-                        if (next_inst.tag == .j and
+                        if (same_split_side and
+                            next_inst.tag == .j and
                             next_inst.ops == .inst and
                             next_inst.data.inst.fixes == ._mp and
-                            isFallthrough(emit.lower.mir, jmp_idx + 1, jcc_target, &jump_targets, true) and
+                            isFallthrough(emit.lower.mir, jmp_idx + 1, jcc_target, &jump_targets, true, active_split_idx) and
                             !tableHasTargetInRange(emit.lower.mir.table, mir_index, jmp_idx))
                         {
                             const jmp_target = resolveJumpTarget(emit.lower.mir, next_inst.data.inst.inst);
                             if (jmp_target <= mir_index or jmp_target > jmp_idx) {
                                 skip_jmp_index = jmp_idx;
                                 after_uncond_jmp = false;
-                                if (!isFallthrough(emit.lower.mir, jmp_idx + 1, jmp_target, &jump_targets, true)) {
+                                if (!isFallthrough(emit.lower.mir, jmp_idx + 1, jmp_target, &jump_targets, true, active_split_idx)) {
                                     reloc_info[0].target = .{ .inst = jmp_target };
                                     if (lowered_inst.prefix == .none and
-                                        canUseShortJump(emit, mir_index, jmp_target, &loop_headers))
+                                        canUseShortJump(emit, mir_index, jmp_target, &loop_headers, active_split_idx))
                                     {
                                         if (shortJumpOpcode(inv_mnem)) |op| {
                                             try emitShortJump(emit, op, jmp_target);
@@ -954,7 +1251,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                     }
                 }
                 if (lowered_inst.prefix == .none and
-                    canUseShortJump(emit, mir_index, reloc_info[0].target.inst, &loop_headers))
+                    canUseShortJump(emit, mir_index, reloc_info[0].target.inst, &loop_headers, active_split_idx))
                 {
                     if (shortJumpOpcode(lowered_inst.encoding.mnemonic)) |op| {
                         try emitShortJump(emit, op, reloc_info[0].target.inst);
@@ -1043,11 +1340,14 @@ pub fn emitMir(emit: *Emit) Error!void {
                     },
                     .eh_frame, .none => {},
                 },
-                .pseudo_dbg_end_none => try emit.dbgAdvanceLineAndPc(.{
-                    .line = emit.prev_di_loc.line,
-                    .column = emit.prev_di_loc.column,
-                    .end = true,
-                }),
+                .pseudo_dbg_end_none => try emit.dbgAdvanceLineAndPcAt(
+                    .{
+                        .line = emit.prev_di_loc.line,
+                        .column = emit.prev_di_loc.column,
+                        .end = true,
+                    },
+                    if (emitting_cold) hot_code_len else emit.w.end,
+                ),
                 .pseudo_dbg_arg_i_s,
                 .pseudo_dbg_arg_i_u,
                 .pseudo_dbg_arg_i_64,
@@ -1183,26 +1483,150 @@ pub fn emitMir(emit: *Emit) Error!void {
                     inline .dwarf, .dwarf2 => |dwarf| try dwarf.genVarArgsDebugInfo(),
                     .eh_frame, .none => {},
                 },
+                .pseudo_raw_bytes => {
+                    const raw = mir_inst.data.bytes.get(emit.lower.mir);
+                    emit.w.writeAll(raw) catch return error.OutOfMemory;
+                    after_uncond_jmp = false;
+                },
                 .pseudo_dead_none => {},
             }
         }
     }
-    for (emit.relocs.items) |reloc| {
-        const target = emit.code_offset_mapping.items[reloc.target];
-        const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
-        const inst_bytes = emit.w.buffered()[reloc.inst_offset..][0..reloc.inst_length];
-        switch (reloc.source_length) {
-            else => unreachable,
-            inline 1, 4 => |source_length| std.mem.writeInt(
-                @Int(.signed, @as(u16, 8) * source_length),
-                inst_bytes[reloc.source_offset..][0..source_length],
-                @intCast(disp),
-                .little,
-            ),
+    // Restore the hot writer & relocation sink before resolving relocs / emitting jump tables.
+    emit.w = hot_w;
+    emit.active_cold_relocs = null;
+
+    var emitted_cold_sym_index: ?u32 = null;
+    if (active_split_idx) |si| {
+        const elf_file = emit.bin_file.cast(.elf).?;
+        const zo = elf_file.zigObjectPtr().?;
+        const func_sym_index: u32 = @backingInt(emit.atom_id);
+        const cold_bytes = cold_aw.written();
+        var hot_to_cold_count: usize = 0;
+
+        for (emit.relocs.items) |reloc| {
+            const target_in_cold = reloc.target >= si;
+            if (reloc.from_cold == target_in_cold) {
+                const target = emit.code_offset_mapping.items[reloc.target];
+                const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
+                const buf = if (reloc.from_cold) cold_bytes else emit.w.buffered();
+                const inst_bytes = buf[reloc.inst_offset..][0..reloc.inst_length];
+                switch (reloc.source_length) {
+                    else => unreachable,
+                    inline 1, 4 => |source_length| std.mem.writeInt(
+                        @Int(.signed, @as(u16, 8) * source_length),
+                        inst_bytes[reloc.source_offset..][0..source_length],
+                        @intCast(disp),
+                        .little,
+                    ),
+                }
+            } else if (reloc.from_cold) {
+                // Cross-section `cold -> hot` branch: `R_X86_64_PC32` targeting local `func_sym_index`.
+                // `S + A - P` = `(hot + target_off + target_offset - (inst_len - src_off)) - (cold + inst_off + src_off)`
+                //             = `(hot + target_off + target_offset) - (cold + inst_off + inst_len)`.
+                assert(reloc.source_length == 4);
+                const target_off = emit.code_offset_mapping.items[reloc.target];
+                const next_ip_delta = @as(i64, reloc.inst_length) - @as(i64, reloc.source_offset);
+                try cold_elf_relocs.append(gpa, .{
+                    .r_offset = @as(u64, reloc.inst_offset) + reloc.source_offset,
+                    .r_info = @as(u64, func_sym_index) << 32 | @backingInt(std.elf.R_X86_64.PC32),
+                    .r_addend = @as(i64, @intCast(target_off)) + reloc.target_offset - next_ip_delta,
+                });
+            } else {
+                hot_to_cold_count += 1;
+            }
+        }
+
+        var table_to_cold_count: usize = 0;
+        if (emit.lower.mir.table_rel32) {
+            for (emit.lower.mir.table) |entry| {
+                if (entry >= si) table_to_cold_count += 1;
+            }
+        }
+
+        if (hot_to_cold_count + table_to_cold_count > 0) {
+            assert(cold_bytes.len > 0);
+            const cold_sym_index = zo.emitColdCodeAtom(
+                elf_file,
+                func_sym_index,
+                emit.cold_split_fqn.?,
+                cold_bytes,
+                cold_elf_relocs.items,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return emit.fail("failed to emit .text.unlikely cold atom: {s}", .{@errorName(err)}),
+            };
+            emitted_cold_sym_index = cold_sym_index;
+            const hot_atom = zo.symbol(func_sym_index).atom(elf_file).?;
+            for (emit.relocs.items) |reloc| {
+                if (!reloc.from_cold and reloc.target >= si) {
+                    // Cross-section `hot -> cold` branch: `R_X86_64_PC32` targeting local `cold_sym_index`.
+                    assert(reloc.source_length == 4);
+                    const target_off = emit.code_offset_mapping.items[reloc.target];
+                    const next_ip_delta = @as(i64, reloc.inst_length) - @as(i64, reloc.source_offset);
+                    try hot_atom.addReloc(gpa, .{
+                        .r_offset = @as(u64, reloc.inst_offset) + reloc.source_offset,
+                        .r_info = @as(u64, cold_sym_index) << 32 | @backingInt(std.elf.R_X86_64.PC32),
+                        .r_addend = @as(i64, @intCast(target_off)) + reloc.target_offset - next_ip_delta,
+                    }, zo);
+                }
+            }
+            if (emit.debug_output == .dwarf) {
+                try emit.debug_output.dwarf.addColdFuncFde(
+                    @fromBackingInt(@intCast(cold_sym_index)),
+                    cold_bytes.len,
+                    cold_cfi_ops.items,
+                );
+            }
+        }
+    } else {
+        for (emit.relocs.items) |reloc| {
+            const target = emit.code_offset_mapping.items[reloc.target];
+            const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
+            const inst_bytes = emit.w.buffered()[reloc.inst_offset..][0..reloc.inst_length];
+            switch (reloc.source_length) {
+                else => unreachable,
+                inline 1, 4 => |source_length| std.mem.writeInt(
+                    @Int(.signed, @as(u16, 8) * source_length),
+                    inst_bytes[reloc.source_offset..][0..source_length],
+                    @intCast(disp),
+                    .little,
+                ),
+            }
         }
     }
     if (emit.lower.mir.table.len > 0) {
         if (emit.lower.mir.table_rel32) {
+            // On ELF (non-hot-swap), place 4-byte PC-relative jump tables in `.rodata`
+            // (`.rodata.jt.<id>` when relocatable for `--gc-sections`, `.rodata` otherwise)
+            // using local-symbol `R_X86_64_PC32` relocations. Keeps `.text` / I-cache pure
+            // executable code while remaining 100% PIC/PIE/DSO-safe (zero dynamic relocs).
+            // Other formats (Mach-O, COFF, elf2, hot-swap) keep the zero-reloc inline `.text` table.
+            if (emit.bin_file.cast(.elf)) |elf_file| rodata_jt: {
+                if (elf_file.base.child_pid != null or elf_file.base.file == null) break :rodata_jt;
+                const zo = elf_file.zigObjectPtr() orelse break :rodata_jt;
+                const targets = try gpa.alloc(@TypeOf(zo.*).JumpTableTarget, emit.lower.mir.table.len);
+                defer gpa.free(targets);
+                for (emit.lower.mir.table, 0..) |entry, i| {
+                    const is_cold = active_split_idx != null and entry >= active_split_idx.?;
+                    assert(!is_cold or emitted_cold_sym_index != null);
+                    targets[i] = .{
+                        .offset = emit.code_offset_mapping.items[entry],
+                        .is_cold = is_cold,
+                    };
+                }
+                zo.emitRodataRel32JumpTable(
+                    elf_file,
+                    @backingInt(emit.atom_id),
+                    emitted_cold_sym_index,
+                    emit.table_relocs.items,
+                    targets,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return emit.fail("failed to emit .rodata jump table: {s}", .{@errorName(err)}),
+                };
+                return;
+            }
             // Compact 4-byte PC-relative jump table (`entry = target_off - table_off`):
             // halves `.text` footprint vs 8-byte absolute entries and requires zero external
             // linker relocations, making it safe across ELF/elf2/MachO/COFF and PIC/PIE.
@@ -1296,13 +1720,34 @@ const RelocInfo = struct {
             is_extern: bool,
             is_dll_import: bool = false,
             force_pcrel_direct: bool = false,
+            /// True when the referenced extern symbol is a function (`.extern_func` or
+            /// `.nav` whose extern type is `.func_type`), requiring GOT indirection on
+            /// `.lea` under non-PIC ELF so PIE links accept `&extern_fn`.
+            is_func: bool = false,
+            /// True when the referenced extern symbol has `.weak` linkage, requiring
+            /// GOT indirection on `.lea` so undefined weak symbols evaluate to NULL.
+            is_weak: bool = false,
+            /// Set by non-PIC ELF `.lea` lowering when it emits `mov 0(%rip), %dst`
+            /// through the GOT rather than direct `lea 0(%rip), %dst`.
+            got_pcrel: bool = false,
         };
     };
 };
 
+/// Routes an ELF relocation either to `active_cold_relocs` (cold-relative offsets while
+/// emitting a `.text.unlikely` cold tail) or directly to the function's primary hot atom.
+fn addElfReloc(emit: *Emit, elf_file: *link.File.Elf, rel: std.elf.Elf64_Rela) std.mem.Allocator.Error!void {
+    const gpa = emit.bin_file.comp.gpa;
+    if (emit.active_cold_relocs) |cold_list| {
+        try cold_list.append(gpa, rel);
+        return;
+    }
+    const zo = elf_file.zigObjectPtr().?;
+    const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
+    try atom.addReloc(gpa, rel, zo);
+}
+
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {
-    const comp = emit.bin_file.comp;
-    const gpa = comp.gpa;
     const start_offset: u32 = @intCast(emit.w.end);
     lowered_inst.encode(emit.w, .{}) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -1336,68 +1781,106 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
                 .source_length = reloc_length,
                 .target = target_inst,
                 .target_offset = reloc.off,
+                .from_cold = emit.active_cold_relocs != null,
             });
         },
-        .table => try emit.table_relocs.append(emit.lower.allocator, .{
-            .source_offset = end_offset - 4,
-            .target_offset = reloc.off,
-        }),
-        .symbol => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
-            const r_type: std.elf.R_X86_64 = if (!emit.pic)
-                .@"32S"
-            else if (target.is_extern and !target.force_pcrel_direct)
-                .GOTPCREL
-            else
-                .PC32;
-            try atom.addReloc(gpa, .{
-                .r_offset = end_offset - 4,
-                .r_info = @as(u64, @backingInt(target.symbol)) << 32 | @backingInt(r_type),
-                .r_addend = if (emit.pic) reloc.off - 4 else reloc.off,
-            }, zo);
-        } else if (emit.bin_file.cast(.macho)) |macho_file| {
-            const zo = macho_file.getZigObject().?;
-            const atom = zo.symbols.items[@backingInt(emit.atom_id)].getAtom(macho_file).?;
-            try atom.addReloc(macho_file, .{
-                .tag = .@"extern",
-                .offset = end_offset - 4,
-                .target = @backingInt(target.symbol),
-                .addend = reloc.off,
-                .type = if (target.is_extern and !target.force_pcrel_direct) .got_load else .signed,
-                .meta = .{
-                    .pcrel = true,
-                    .has_subtractor = false,
-                    .length = 2,
-                    .symbolnum = @intCast(@backingInt(target.symbol)),
-                },
+        .table => {
+            assert(emit.active_cold_relocs == null);
+            try emit.table_relocs.append(emit.lower.allocator, .{
+                .source_offset = end_offset - 4,
+                .target_offset = reloc.off,
             });
-        } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addReloc(
-            emit.atom_id,
-            end_offset - 4,
-            target.symbol,
-            if (emit.pic) reloc.off - 4 else reloc.off,
-            .{ .X86_64 = rt: {
-                if (!emit.pic) break :rt .@"32S";
-                if (target.is_extern and !target.force_pcrel_direct) break :rt .GOTPCREL;
-                break :rt .PC32;
-            } },
-        ) else if (emit.bin_file.cast(.coff)) |coff| try coff.addReloc(
-            @fromBackingInt(@intCast(@backingInt(emit.atom_id))),
-            end_offset - 4,
-            @fromBackingInt(@intCast(@backingInt(target.symbol))),
-            .{ .known = reloc.off },
-            .{ .AMD64 = .REL32 },
-        ) else unreachable,
+        },
+        .symbol => |target| {
+            // Instructions like `movb/w/l/q $imm, sym(%rip)` and `cmpb/w/l/q $imm, sym(%rip)`
+            // place trailing immediate bytes AFTER the 4-byte `disp32` relocation field.
+            // Walk trailing non-memory immediate operands backwards to compute exact
+            // `r_offset = end_offset - 4 - imm_bytes` and RIP-relative `addend = reloc.off - 4 - imm_bytes`.
+            var imm_bytes: u32 = 0;
+            if (reloc.op_index < lowered_inst.ops.len) {
+                var oi: usize = lowered_inst.ops.len;
+                while (oi > reloc.op_index + 1) {
+                    oi -= 1;
+                    const enc_op = lowered_inst.encoding.data.ops[oi];
+                    if (enc_op == .none or enc_op == .unity) continue;
+                    if (enc_op.isImmediate()) {
+                        imm_bytes += @intCast(@divCeil(enc_op.immBitSize(), 8));
+                    }
+                }
+            }
+            const disp_end = end_offset - imm_bytes;
+            const disp_off = disp_end - 4;
+            const is_rip = reloc.op_index < lowered_inst.ops.len and
+                lowered_inst.ops[reloc.op_index] == .mem and
+                lowered_inst.ops[reloc.op_index].mem == .rip;
+            if (emit.bin_file.cast(.elf)) |elf_file| {
+                const r_type: std.elf.R_X86_64 = if (!emit.pic)
+                    (if (target.got_pcrel) .GOTPCREL else if (is_rip) .PC32 else .@"32S")
+                else if (target.is_extern and !target.force_pcrel_direct)
+                    .GOTPCREL
+                else
+                    .PC32;
+                try emit.addElfReloc(elf_file, .{
+                    .r_offset = disp_off,
+                    .r_info = @as(u64, @backingInt(target.symbol)) << 32 | @backingInt(r_type),
+                    .r_addend = if (emit.pic or is_rip) reloc.off - 4 - @as(i64, imm_bytes) else reloc.off,
+                });
+            } else if (emit.bin_file.cast(.macho)) |macho_file| {
+                const zo = macho_file.getZigObject().?;
+                const atom = zo.symbols.items[@backingInt(emit.atom_id)].getAtom(macho_file).?;
+                const rel_type: @import("../../link/MachO/Relocation.zig").Type = if (target.is_extern and !target.force_pcrel_direct)
+                    .got_load
+                else switch (imm_bytes) {
+                    0 => .signed,
+                    1 => .signed1,
+                    2 => .signed2,
+                    4 => .signed4,
+                    else => unreachable,
+                };
+                try atom.addReloc(macho_file, .{
+                    .tag = .@"extern",
+                    .offset = disp_off,
+                    .target = @backingInt(target.symbol),
+                    .addend = reloc.off,
+                    .type = rel_type,
+                    .meta = .{
+                        .pcrel = true,
+                        .has_subtractor = false,
+                        .length = 2,
+                        .symbolnum = @intCast(@backingInt(target.symbol)),
+                    },
+                });
+            } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addReloc(
+                emit.atom_id,
+                disp_off,
+                target.symbol,
+                if (emit.pic or is_rip) reloc.off - 4 - @as(i64, imm_bytes) else reloc.off,
+                .{ .X86_64 = rt: {
+                    if (!emit.pic) break :rt if (target.got_pcrel) .GOTPCREL else if (is_rip) .PC32 else .@"32S";
+                    if (target.is_extern and !target.force_pcrel_direct) break :rt .GOTPCREL;
+                    break :rt .PC32;
+                } },
+            ) else if (emit.bin_file.cast(.coff)) |coff| try coff.addReloc(
+                @fromBackingInt(@intCast(@backingInt(emit.atom_id))),
+                disp_off,
+                @fromBackingInt(@intCast(@backingInt(target.symbol))),
+                .{ .known = reloc.off },
+                .{ .AMD64 = switch (imm_bytes) {
+                    0 => .REL32,
+                    1 => .REL32_1,
+                    2 => .REL32_2,
+                    4 => .REL32_4,
+                    else => unreachable,
+                } },
+            ) else unreachable;
+        },
         .branch => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
             const r_type: std.elf.R_X86_64 = .PLT32;
-            try atom.addReloc(gpa, .{
+            try emit.addElfReloc(elf_file, .{
                 .r_offset = end_offset - 4,
                 .r_info = @as(u64, @backingInt(target.symbol)) << 32 | @backingInt(r_type),
                 .r_addend = reloc.off - 4,
-            }, zo);
+            });
         } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addReloc(
             emit.atom_id,
             end_offset - 4,
@@ -1430,14 +1913,12 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
         .tls => |target_symbol| if (emit.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
             const r_type: std.elf.R_X86_64 = if (emit.pic) .TLSLD else unreachable;
-            try atom.addReloc(gpa, .{
+            try emit.addElfReloc(elf_file, .{
                 .r_offset = end_offset - 4,
                 .r_info = @as(u64, @backingInt(target_symbol)) << 32 | @backingInt(r_type),
                 .r_addend = reloc.off - 4,
-            }, zo);
+            });
         } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addReloc(
             emit.atom_id,
             end_offset - 4,
@@ -1448,14 +1929,12 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
         .tlv => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
             const r_type: std.elf.R_X86_64 = if (emit.pic) .DTPOFF32 else .TPOFF32;
-            try atom.addReloc(gpa, .{
+            try emit.addElfReloc(elf_file, .{
                 .r_offset = end_offset - 4,
                 .r_info = @as(u64, @backingInt(target.symbol)) << 32 | @backingInt(r_type),
                 .r_addend = reloc.off,
-            }, zo);
+            });
         } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addReloc(
             emit.atom_id,
             end_offset - 4,
@@ -1510,6 +1989,8 @@ const Reloc = struct {
     target: Mir.Inst.Index,
     /// Offset from the target.
     target_offset: i32,
+    /// True iff this instruction was emitted into the out-of-line `.text.unlikely` cold fragment.
+    from_cold: bool = false,
 };
 
 const TableReloc = struct {
@@ -1527,16 +2008,20 @@ const Loc = struct {
 };
 
 fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
+    return emit.dbgAdvanceLineAndPcAt(loc, emit.w.end);
+}
+
+fn dbgAdvanceLineAndPcAt(emit: *Emit, loc: Loc, cur_pc: usize) Error!void {
     switch (emit.debug_output) {
         inline .dwarf, .dwarf2 => |dwarf| {
             const delta_line = @as(i33, loc.line) - @as(i33, emit.prev_di_loc.line);
-            const delta_pc: usize = emit.w.end - emit.prev_di_pc;
+            const delta_pc: usize = cur_pc - emit.prev_di_pc;
             log.debug("  (advance pc={d} and line={d})", .{ delta_pc, delta_line });
             if (loc.is_stmt) |is_stmt| if (is_stmt != emit.prev_di_loc.is_stmt) try dwarf.negateStmt();
             if (loc.column != emit.prev_di_loc.column) try dwarf.setColumn(loc.column);
             try dwarf.advanceLineAndPc(delta_line, delta_pc, loc.end);
             emit.prev_di_loc = loc;
-            emit.prev_di_pc = emit.w.end;
+            emit.prev_di_pc = cur_pc;
         },
         .eh_frame, .none => {},
     }
@@ -1554,5 +2039,6 @@ const log = std.log.scoped(.emit);
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");
+const target_util = @import("../../target.zig");
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");

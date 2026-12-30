@@ -11,8 +11,10 @@ const build_options = @import("build_options");
 const Air = @import("Air.zig");
 const Compilation = @import("Compilation.zig");
 const InternPool = @import("InternPool.zig");
+const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
 const link = @import("link.zig");
+const target_util = @import("target.zig");
 const x86_64_abi = @import("codegen/x86_64/abi.zig");
 
 pub const ir = @import("zest_ssa/ir.zig");
@@ -98,21 +100,42 @@ fn vecConfigForTarget(target: std.Target) vec_loop.VecConfig {
             }
             const has_avx2 = target.cpu.has(.x86, .avx2);
             const has_sse4_1 = target.cpu.has(.x86, .sse4_1);
+            const has_avx512f = has_avx2 and target.cpu.has(.x86, .avx512f);
+            const has_avx512vl = has_avx512f and target.cpu.has(.x86, .avx512vl);
+            const has_avx512bw = has_avx512f and target.cpu.has(.x86, .avx512bw);
+            const has_avx512dq = has_avx512f and target.cpu.has(.x86, .avx512dq);
+            const has_avx512vnni = has_avx512f and target.cpu.has(.x86, .avx512vnni);
+            const has_avx512vpopcntdq = has_avx512f and target.cpu.has(.x86, .avx512vpopcntdq);
+            const has_avx512bitalg = has_avx512bw and target.cpu.has(.x86, .avx512bitalg);
+            const use_v512 = has_avx512f and has_avx512vl and has_avx512bw and has_avx512dq and !target.cpu.has(.x86, .prefer_256_bit);
             break :blk .{
-                .vec_bytes = if (has_avx2) 32 else 16,
+                .vec_bytes = if (use_v512) 64 else if (has_avx2) 32 else 16,
                 .unroll_factor = if (has_avx2) 4 else 2,
                 .has_int_mul_i16 = true,
                 .has_int_mul_i32 = has_avx2 or has_sse4_1,
+                .has_int_mul_i64 = has_avx512dq and has_avx512vl,
                 .has_float_vec = true,
                 .has_int_minmax = has_avx2 or has_sse4_1,
+                .has_int_minmax_i64 = has_avx512f and has_avx512vl,
                 .has_load_ext = has_avx2 or has_sse4_1,
                 .has_fma = target.cpu.has(.x86, .fma),
                 .has_vselect = true,
+                .has_vshift = true,
+                .has_vshift_sra_i64 = has_avx512f and has_avx512vl,
+                .has_store_trunc = true,
+                .has_vrev = true,
+                .has_vinterleave = true,
+                .has_float_div_sqrt = true,
+                .has_vec_dsp = has_avx2 or has_sse4_1,
+                .has_vec_popcnt_dq = has_avx512vpopcntdq and has_avx512vl,
+                .has_vec_popcnt_bw = has_avx512bitalg and has_avx512vl,
+                .has_avx512vnni = has_avx512vnni and has_avx512vl,
             };
         },
         .aarch64 => if (target.cpu.has(.aarch64, .fp_armv8) and target.cpu.has(.aarch64, .neon)) .{
             .vec_bytes = 16,
             .unroll_factor = 4,
+            .store_map_max_unroll = 4,
             .has_int_mul_i16 = true,
             .has_int_mul_i32 = true,
             .has_float_vec = true,
@@ -120,9 +143,25 @@ fn vecConfigForTarget(target: std.Target) vec_loop.VecConfig {
             .has_load_ext = true,
             .has_fma = true,
             .has_vselect = true,
+            .has_vshift = true,
+            .has_store_trunc = true,
+            .has_vrev = true,
+            .has_vinterleave = true,
+            .has_dotprod = target.cpu.has(.aarch64, .dotprod),
+            .has_sat_arith = true,
         } else .{},
         else => .{},
     };
+}
+
+/// Returns true iff `func` still has at least one non-escaped, non-zero-sized local stack slot
+/// that a follow-up `mem2reg` pass could promote (e.g. write-only temporary slots un-escaped
+/// after GVN/CFG load-forwarding eliminated their phi-based readers).
+fn hasLivePromotableSlots(func: *const ir.Func) bool {
+    for (func.slots.items) |slot| {
+        if (slot.size > 0 and !slot.escaped and !slot.is_arg_area) return true;
+    }
+    return false;
 }
 
 pub fn tryGenerateX86_64(
@@ -162,8 +201,27 @@ pub fn tryGenerateX86_64(
     const budget_mode = stackBudgetMode(comp.environ_map);
 
     const has_sse2 = target_res.cpu.has(.x86, .sse2) and !target_res.cpu.has(.x86, .soft_float);
-    const has_avx2 = has_sse2 and target_res.cpu.has(.x86, .avx2);
+    const has_avx = has_sse2 and target_res.cpu.has(.x86, .avx);
+    const has_avx2 = has_avx and target_res.cpu.has(.x86, .avx2);
     const has_sse4_1 = has_sse2 and target_res.cpu.has(.x86, .sse4_1);
+    const has_sse4_2 = has_sse2 and target_res.cpu.has(.x86, .sse4_2);
+    const has_crc32 = target_res.cpu.has(.x86, .crc32);
+    // F16C encodings (`vmovd`/`vcvtph2ps`/`vcvtps2ph`/`vpextrw`) are VEX-only and require AVX.
+    const has_f16c = has_avx and target_res.cpu.has(.x86, .f16c);
+    const has_pclmul = has_sse2 and target_res.cpu.has(.x86, .pclmul);
+    const has_aes = has_sse2 and target_res.cpu.has(.x86, .aes);
+    const has_vaes = has_sse2 and target_res.cpu.has(.x86, .vaes);
+    const has_sha = has_sse2 and target_res.cpu.has(.x86, .sha);
+    const has_prfchw = target_res.cpu.has(.x86, .prfchw);
+    const has_avx512f = has_avx2 and target_res.cpu.has(.x86, .avx512f);
+    const has_avx512vl = has_avx512f and target_res.cpu.has(.x86, .avx512vl);
+    const has_avx512bw = has_avx512f and target_res.cpu.has(.x86, .avx512bw);
+    const has_avx512dq = has_avx512f and target_res.cpu.has(.x86, .avx512dq);
+    const has_avx512vbmi = has_avx512bw and target_res.cpu.has(.x86, .avx512vbmi);
+    const has_avx512vbmi2 = has_avx512bw and target_res.cpu.has(.x86, .avx512vbmi2);
+    const has_avx512vnni = has_avx512f and target_res.cpu.has(.x86, .avx512vnni);
+    const has_avx512vpopcntdq = has_avx512f and target_res.cpu.has(.x86, .avx512vpopcntdq);
+    const has_avx512bitalg = has_avx512bw and target_res.cpu.has(.x86, .avx512bitalg);
 
     var lower_why: ?[]const u8 = null;
     var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
@@ -197,8 +255,16 @@ pub fn tryGenerateX86_64(
     }
 
     const vec_cfg = vecConfigForTarget(target_res.*);
-    const allow_abs_sym_sib = !mod.pic and target_res.ofmt == .elf and
+    const is_nopic_small_elf = !mod.pic and target_res.ofmt == .elf and
         (mod.code_model == .default or mod.code_model == .small);
+    // Explicit `-fno-PIC` on `x86_64-linux-gnu` + `-lc` `.Obj` (permitted via `Module.zig`)
+    // may be linked into a PIE executable (e.g. Ubuntu default `gcc` / PostgreSQL): keep
+    // PIE-safe `R_X86_64_PC32` direct symbol accesses enabled, but suppress `R_X86_64_32S`
+    // indexed SIB addressing.
+    const require_pie_safe_relocs = comp.config.output_mode == .Obj and
+        target_util.requiresPic(target_res, comp.config.link_libc);
+    const allow_direct_sym_pc32 = is_nopic_small_elf;
+    const allow_abs_sym_sib = is_nopic_small_elf and !require_pie_safe_relocs;
     const isel_opts: x86_64.isel.IselOptions = .{
         .any_error_tracing = comp.config.any_error_tracing,
         .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
@@ -207,13 +273,36 @@ pub fn tryGenerateX86_64(
         .has_popcnt = target_res.cpu.has(.x86, .popcnt),
         .has_ssse3 = has_sse2 and target_res.cpu.has(.x86, .ssse3),
         .has_sse4_1 = has_sse4_1,
-        .has_avx = has_sse2 and target_res.cpu.has(.x86, .avx),
+        .has_sse4_2 = has_sse4_2,
+        .has_crc32 = has_crc32,
+        .has_avx = has_avx,
         .has_avx2 = has_avx2,
         .has_fma = has_sse2 and target_res.cpu.has(.x86, .fma),
+        .has_f16c = has_f16c,
+        .has_pclmul = has_pclmul,
+        .has_aes = has_aes,
+        .has_vaes = has_vaes,
+        .has_sha = has_sha,
+        .has_prfchw = has_prfchw,
+        .has_avx512f = has_avx512f,
+        .has_avx512vl = has_avx512vl,
+        .has_avx512bw = has_avx512bw,
+        .has_avx512dq = has_avx512dq,
+        .has_avx512vbmi = has_avx512vbmi,
+        .has_avx512vbmi2 = has_avx512vbmi2,
+        .has_avx512vnni = has_avx512vnni,
+        .has_avx512vpopcntdq = has_avx512vpopcntdq,
+        .has_avx512bitalg = has_avx512bitalg,
         .needs_stack_probe = target_res.os.tag == .windows,
+        .allow_direct_sym_pc32 = allow_direct_sym_pc32,
         .allow_abs_sym_sib = allow_abs_sym_sib,
         .use_sysv_auto_regs = x86_64_abi.useKernelSysvAutoRegs(target_res),
         .has_sse2 = has_sse2,
+        .c_abi_is_win64 = if (target_res.cCallingConvention()) |cc| cc == .x86_64_win else false,
+        .omit_frame_pointer = mod.omit_frame_pointer,
+        .has_movbe = target_res.cpu.has(.x86, .movbe),
+        .has_fsrm = target_res.cpu.has(.x86, .fsrm),
+        .has_fast_shld_imm = target_res.cpu.has(.x86, .fast_shld_rotate),
     };
     // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
     // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
@@ -243,6 +332,8 @@ pub fn tryGenerateX86_64(
         false);
     var cache_key: ?func_cache.KeyResult = null;
     defer if (cache_key) |*ck| ck.deinit(gpa);
+    const uav_bytes = try extractConstUavBytes(gpa, zcu, &ssa_func);
+    defer if (uav_bytes.len > 0) gpa.free(uav_bytes);
 
     if (cache_enabled) {
         comptime std.debug.assert(
@@ -255,6 +346,7 @@ pub fn tryGenerateX86_64(
             .optimize_mode = mod.optimize_mode,
             .pic = mod.pic,
             .strip = mod.strip,
+            .omit_frame_pointer = mod.omit_frame_pointer,
             .any_error_tracing = comp.config.any_error_tracing,
             .allow_jump_table = allow_jump_table,
             .use_rethunk = use_rethunk,
@@ -276,14 +368,38 @@ pub fn tryGenerateX86_64(
                 .has_popcnt = isel_opts.has_popcnt,
                 .has_ssse3 = isel_opts.has_ssse3,
                 .has_sse4_1 = isel_opts.has_sse4_1,
+                .has_sse4_2 = isel_opts.has_sse4_2,
+                .has_crc32 = isel_opts.has_crc32,
                 .has_avx = isel_opts.has_avx,
                 .has_avx2 = isel_opts.has_avx2,
                 .has_fma = isel_opts.has_fma,
+                .has_f16c = isel_opts.has_f16c,
+                .has_pclmul = isel_opts.has_pclmul,
+                .has_aes = isel_opts.has_aes,
+                .has_vaes = isel_opts.has_vaes,
+                .has_sha = isel_opts.has_sha,
+                .has_prfchw = isel_opts.has_prfchw,
+                .has_avx512f = isel_opts.has_avx512f,
+                .has_avx512vl = isel_opts.has_avx512vl,
+                .has_avx512bw = isel_opts.has_avx512bw,
+                .has_avx512dq = isel_opts.has_avx512dq,
+                .has_avx512vbmi = isel_opts.has_avx512vbmi,
+                .has_avx512vbmi2 = isel_opts.has_avx512vbmi2,
+                .has_avx512vnni = isel_opts.has_avx512vnni,
+                .has_avx512vpopcntdq = isel_opts.has_avx512vpopcntdq,
+                .has_avx512bitalg = isel_opts.has_avx512bitalg,
                 .needs_stack_probe = isel_opts.needs_stack_probe,
+                .allow_direct_sym_pc32 = isel_opts.allow_direct_sym_pc32,
                 .allow_abs_sym_sib = isel_opts.allow_abs_sym_sib,
                 .use_sysv_auto_regs = isel_opts.use_sysv_auto_regs,
                 .has_sse2 = isel_opts.has_sse2,
+                .c_abi_is_win64 = isel_opts.c_abi_is_win64,
+                .omit_frame_pointer = isel_opts.omit_frame_pointer,
+                .has_movbe = isel_opts.has_movbe,
+                .has_fsrm = isel_opts.has_fsrm,
+                .has_fast_shld_imm = isel_opts.has_fast_shld_imm,
             },
+            .uav_bytes = uav_bytes,
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
         const ck = &cache_key.?;
@@ -329,6 +445,26 @@ pub fn tryGenerateX86_64(
     if (scfg2.changedAny()) {
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        // If `simplify_cfg` if-converted branch diamonds into `select` instructions
+        // (e.g. `pfree`/`repalloc_extended` optional-pointer unwrap chains), re-run GVN
+        // so `select(icmp_ne(x, c), x, c) -> x` and chained-select folding fire even on
+        // loop-free functions.
+        if (scfg2.if_converted > 0) {
+            _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        }
+    }
+    if (try simplify_cfg.eliminateSelfTailRecursion(gpa, &ssa_func) > 0) {
+        _ = try simplify_cfg.run(gpa, &ssa_func);
+        ssa_cfg.deinit(gpa);
+        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        const gvn_tre = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_tre.changedAny()) {
+            const scfg_tre2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_tre2.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
     }
     if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
         _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
@@ -415,6 +551,34 @@ pub fn tryGenerateX86_64(
         }
         if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
     }
+    // Re-run `mem2reg` once before auto-vectorization if any promotable stack slots remain:
+    // GVN/CFG phi-load forwarding can un-escape temporary branch-arm slots into write-only dead
+    // stores whose removal lets `ifConvertPureBranches` + `gvn` collapse branch diamonds into
+    // single-block vectorizable loops (e.g. signed-index pointer arithmetic).
+    if (hasLivePromotableSlots(&ssa_func)) {
+        const m2r_pre_vec = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+        if (m2r_pre_vec.slots_promoted > 0 or m2r_pre_vec.stores_eliminated > 0) {
+            post_licm_changed = true;
+            const scfg_pv1 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_pv1.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const gvn_pv = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_pv.changedAny()) {
+                const scfg_pv2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_pv2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+            const licm_pv = try licm.run(gpa, &ssa_func, &ssa_cfg);
+            if (licm_pv.changedAny()) {
+                const scfg_pv3 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_pv3.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
+        }
+    }
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
     const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
     if (vec_stats.changedAny() or coalesced_copies > 0) {
@@ -447,16 +611,45 @@ pub fn tryGenerateX86_64(
         const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
         const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
         if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
-            ssa_cfg.deinit(gpa);
-            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        // Re-run LICM after rotation: loop-body loads that were previously guarded by the
+        // header condition now execute unconditionally on every rotated iteration, so invariant
+        // pointer/field loads (e.g. `owner->hash` in a probe loop) can hoist to the preheader.
+        const licm_rot = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (licm_rot.changedAny()) {
+            const gvn_rot2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const scfg_rot2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (gvn_rot2.changedAny() or scfg_rot2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+    }
+
+    if (try licm.recognizeZeroFillLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+        const scfg_zf = try simplify_cfg.run(gpa, &ssa_func);
+        _ = scfg_zf;
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        const gvn_zf = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_zf.changedAny()) {
+            const scfg_zf2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_zf2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
         }
     }
 
     if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
         post_licm_changed = true;
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
         const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const uav_folded = gvn.foldConstUavLoads(&ssa_func, &ssa_cfg, uav_bytes);
+        if (uav_folded > 0) {
+            _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        }
         const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
-        if (gvn_u.changedAny() or scfg_u.changedAny()) {
+        if (gvn_u.changedAny() or uav_folded > 0 or scfg_u.changedAny()) {
             ssa_cfg.deinit(gpa);
             ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
         }
@@ -473,9 +666,17 @@ pub fn tryGenerateX86_64(
     if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
         post_licm_changed = true;
     }
+    if (try licm.strengthReduceMulIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+    }
+    if (try licm.eliminateDeadSameLocLoads(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+    }
 
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;
+    const sunk_cold_loads = try licm.sinkColdLoads(gpa, &ssa_func, &ssa_cfg);
+    if (sunk_cold_loads > 0) post_licm_changed = true;
     const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
     if (sunk_loads > 0) post_licm_changed = true;
     const sched_stats = try schedule.run(gpa, &ssa_func);
@@ -524,8 +725,23 @@ pub fn tryGenerateX86_64(
     defer alloc.deinit(gpa);
 
     var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, .{
+        .has_ssse3 = isel_opts.has_ssse3,
+        .has_sse4_1 = isel_opts.has_sse4_1,
+        .has_sse4_2 = isel_opts.has_sse4_2,
         .has_avx = isel_opts.has_avx,
+        .has_avx2 = isel_opts.has_avx2,
+        .has_prfchw = isel_opts.has_prfchw,
+        .has_avx512f = isel_opts.has_avx512f,
+        .has_avx512vl = isel_opts.has_avx512vl,
+        .has_avx512bw = isel_opts.has_avx512bw,
+        .has_avx512dq = isel_opts.has_avx512dq,
+        .has_avx512vbmi = isel_opts.has_avx512vbmi,
+        .has_avx512vbmi2 = isel_opts.has_avx512vbmi2,
+        .has_avx512vnni = isel_opts.has_avx512vnni,
+        .has_avx512vpopcntdq = isel_opts.has_avx512vpopcntdq,
+        .has_avx512bitalg = isel_opts.has_avx512bitalg,
         .strip = mod.strip,
+        .omit_frame_pointer = mod.omit_frame_pointer,
         .needs_stack_probe = isel_opts.needs_stack_probe,
         .allow_jump_table = allow_jump_table,
         .use_rethunk = use_rethunk,
@@ -575,6 +791,33 @@ fn recomputeCfg(gpa: Allocator, ssa_func: *const ir.Func, ssa_cfg: *cfg.Cfg) All
     const new_cfg = try cfg.Cfg.compute(gpa, ssa_func);
     ssa_cfg.deinit(gpa);
     ssa_cfg.* = new_cfg;
+}
+
+/// Extracts immutable byte-array slices for `ssa_func.uavs` from `InternPool` once per
+/// function so both `func_cache.computeKey` and `gvn.foldConstUavLoads` share identical views.
+fn extractConstUavBytes(
+    gpa: Allocator,
+    zcu: *const Zcu,
+    ssa_func: *const ir.Func,
+) Allocator.Error![]?[]const u8 {
+    if (ssa_func.uavs.items.len == 0) return &.{};
+    const ip = &zcu.intern_pool;
+    const slices = try gpa.alloc(?[]const u8, ssa_func.uavs.items.len);
+    for (ssa_func.uavs.items, 0..) |uav, idx| {
+        slices[idx] = null;
+        const orig_ty: Type = .fromInterned(@fromBackingInt(@intCast(uav.orig_ty)));
+        if (!orig_ty.isConstPtr(zcu)) continue;
+        const key = ip.indexToKey(@fromBackingInt(@intCast(uav.val)));
+        if (key != .aggregate) continue;
+        const agg = key.aggregate;
+        if (agg.storage != .bytes) continue;
+        const agg_ty: Type = .fromInterned(agg.ty);
+        if (agg_ty.zigTypeTag(zcu) != .array) continue;
+        if (agg_ty.childType(zcu).toIntern() != .u8_type) continue;
+        const arr_len: usize = @intCast(agg_ty.arrayLenIncludingSentinel(zcu));
+        slices[idx] = agg.storage.bytes.toSlice(arr_len, ip);
+    }
+    return slices;
 }
 
 /// Attempts to compile `func_index` on AArch64 through ZestSSA's target-independent
@@ -662,6 +905,16 @@ pub fn tryGenerateAarch64(
     const vec_cfg: vec_loop.VecConfig = if (is_debug) .{} else vecConfigForTarget(target_res.*);
     const a64_isel_opts: aarch64.isel.IselOptions = .{
         .any_error_tracing = comp.config.any_error_tracing,
+        .has_neon = target_res.cpu.has(.aarch64, .neon),
+        .has_lse = target_res.cpu.has(.aarch64, .lse),
+        .has_rcpc = target_res.cpu.has(.aarch64, .rcpc),
+        .has_rcpc_immo = target_res.cpu.has(.aarch64, .rcpc_immo),
+        .has_crc = target_res.cpu.has(.aarch64, .crc),
+        .has_dotprod = target_res.cpu.has(.aarch64, .dotprod),
+        .has_cssc = target_res.cpu.has(.aarch64, .cssc),
+        .has_mops = target_res.cpu.has(.aarch64, .mops),
+        .has_sha3 = target_res.cpu.has(.aarch64, .sha3),
+        .has_fp16 = target_res.cpu.has(.aarch64, .fullfp16),
     };
 
     const cache_enabled = !trace_matched and budget_mode == .off and func_cache.shouldDiskCache(&ssa_func) and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
@@ -670,10 +923,13 @@ pub fn tryGenerateAarch64(
         false);
     var cache_key: ?func_cache.KeyResult = null;
     defer if (cache_key) |*ck| ck.deinit(gpa);
+    const uav_bytes = try extractConstUavBytes(gpa, zcu, &ssa_func);
+    defer if (uav_bytes.len > 0) gpa.free(uav_bytes);
 
     if (cache_enabled) {
         comptime std.debug.assert(
-            @typeInfo(aarch64.isel.IselOptions).@"struct".field_names.len == 1,
+            @typeInfo(aarch64.isel.IselOptions).@"struct".field_names.len ==
+                @typeInfo(func_cache.A64IselFlags).@"struct".field_names.len,
         );
         const cache_cfg: func_cache.CacheConfig = .{
             .compiler_version = build_options.version ++ "\x00" ++ build_options.zest_version,
@@ -681,6 +937,7 @@ pub fn tryGenerateAarch64(
             .optimize_mode = mod.optimize_mode,
             .pic = mod.pic,
             .strip = mod.strip,
+            .omit_frame_pointer = mod.omit_frame_pointer,
             .any_error_tracing = comp.config.any_error_tracing,
             .allow_jump_table = true,
             .needs_stack_probe = false,
@@ -704,6 +961,20 @@ pub fn tryGenerateAarch64(
                 .needs_stack_probe = false,
                 .allow_abs_sym_sib = false,
             },
+            .a64_isel_opts = .{
+                .any_error_tracing = a64_isel_opts.any_error_tracing,
+                .has_neon = a64_isel_opts.has_neon,
+                .has_lse = a64_isel_opts.has_lse,
+                .has_rcpc = a64_isel_opts.has_rcpc,
+                .has_rcpc_immo = a64_isel_opts.has_rcpc_immo,
+                .has_crc = a64_isel_opts.has_crc,
+                .has_dotprod = a64_isel_opts.has_dotprod,
+                .has_cssc = a64_isel_opts.has_cssc,
+                .has_mops = a64_isel_opts.has_mops,
+                .has_sha3 = a64_isel_opts.has_sha3,
+                .has_fp16 = a64_isel_opts.has_fp16,
+            },
+            .uav_bytes = uav_bytes,
         };
         cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
         const ck = &cache_key.?;
@@ -771,6 +1042,26 @@ pub fn tryGenerateAarch64(
         if (scfg2.changedAny()) {
             middle_end_changed = true;
             try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            // If `simplify_cfg` if-converted branch diamonds into `select` instructions
+            // (e.g. `pfree`/`repalloc_extended` optional-pointer unwrap chains), re-run GVN
+            // so `select(icmp_ne(x, c), x, c) -> x` and chained-select folding fire even on
+            // loop-free functions.
+            if (scfg2.if_converted > 0) {
+                const gvn_ic = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+                if (gvn_ic.changedAny()) middle_end_changed = true;
+            }
+        }
+        if (try simplify_cfg.eliminateSelfTailRecursion(gpa, &ssa_func) > 0) {
+            middle_end_changed = true;
+            _ = try simplify_cfg.run(gpa, &ssa_func);
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            const gvn_tre = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_tre.changedAny()) {
+                const scfg_tre2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_tre2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
         }
         if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
             middle_end_changed = true;
@@ -836,6 +1127,30 @@ pub fn tryGenerateAarch64(
             }
             if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
         }
+        if (hasLivePromotableSlots(&ssa_func)) {
+            const m2r_pre_vec = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+            if (m2r_pre_vec.slots_promoted > 0 or m2r_pre_vec.stores_eliminated > 0) {
+                middle_end_changed = true;
+                const scfg_pv1 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_pv1.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+                const gvn_pv = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+                if (gvn_pv.changedAny()) {
+                    const scfg_pv2 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_pv2.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
+                }
+                const licm_pv = try licm.run(gpa, &ssa_func, &ssa_cfg);
+                if (licm_pv.changedAny()) {
+                    const scfg_pv3 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_pv3.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
+                }
+            }
+        }
 
         const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
         const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
@@ -872,9 +1187,14 @@ pub fn tryGenerateAarch64(
 
         if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
             middle_end_changed = true;
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            const uav_folded = gvn.foldConstUavLoads(&ssa_func, &ssa_cfg, uav_bytes);
+            if (uav_folded > 0) {
+                _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            }
             const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
-            if (gvn_u.changedAny() or scfg_u.changedAny()) {
+            if (gvn_u.changedAny() or uav_folded > 0 or scfg_u.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
             const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
@@ -889,9 +1209,17 @@ pub fn tryGenerateAarch64(
         if (try licm.strengthReduceScaledIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
             middle_end_changed = true;
         }
+        if (try licm.strengthReduceMulIvs(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+        }
+        if (try licm.eliminateDeadSameLocLoads(gpa, &ssa_func, &ssa_cfg) > 0) {
+            middle_end_changed = true;
+        }
 
         const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
         if (sunk_insts > 0) middle_end_changed = true;
+        const sunk_cold_loads = try licm.sinkColdLoads(gpa, &ssa_func, &ssa_cfg);
+        if (sunk_cold_loads > 0) middle_end_changed = true;
         const sunk_loads = try licm.sinkLocalLoads(gpa, &ssa_func);
         if (sunk_loads > 0) middle_end_changed = true;
         const sched_stats = try schedule.run(gpa, &ssa_func);
@@ -997,8 +1325,8 @@ pub fn tryGenerateAarch64(
 /// Only activates when an accelerator target is explicitly requested via
 /// `ZEST_ACCEL_TARGET` or `ZEST_SSA_{PTX,AMDGCN,MSL,SPIRV,TPU}=1` so upstream Zig
 /// `stage2_spirv` compilations remain 100% untouched. When `zest-accel` is not
-/// installed (the default Open-Core build), logs a clear diagnostic and returns
-/// `null` so `link/Spirv.zig:flush` fails cleanly without crashing or leaking GPU IP.
+/// installed (the default Open-Core build), returns a placeholder `SpirvMir` so
+/// `link/Spirv.zig:flush` emits `accel_seam.NOT_INSTALLED_MSG` cleanly once.
 pub fn tryGenerateSpirv(
     lf: *link.File,
     pt: Zcu.PerThread,
@@ -1225,8 +1553,6 @@ pub fn tryGenerateSpirv(
                 @errorName(err),
                 diag_msg orelse "no diagnostic provided",
             });
-            // Return an empty placeholder `SpirvMir` so upstream `stage2_spirv` does not
-            // attempt to lower `__zest_gpu_*` externs before `link/Spirv.zig:flush` fails.
             return .{
                 .id_bound = 1,
                 .module = .empty,
@@ -1517,14 +1843,14 @@ fn x86MirToBlob(
         var mem_extra_idx: ?u32 = null;
 
         switch (op) {
-            .none, .pseudo_dbg_end_none => {
+            .none, .pseudo_dbg_end_none, .pseudo_cfi_remember_state_none, .pseudo_cfi_restore_state_none => {
                 wire[0] = @backingInt(d.none.fixes);
             },
             .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
                 wire[0] = @backingInt(d.inst.fixes);
                 std.mem.writeInt(u32, wire[4..8], d.inst.inst, .little);
             },
-            .r, .pseudo_cfi_def_cfa_register_r => {
+            .r, .pseudo_cfi_def_cfa_register_r, .pseudo_cfi_restore_r => {
                 wire[0] = @backingInt(d.r.fixes);
                 wire[1] = @backingInt(d.r.r1);
             },
@@ -1599,10 +1925,20 @@ fn x86MirToBlob(
                 std.mem.writeInt(u32, wire[4..8], d.x.payload, .little);
                 mem_extra_idx = d.x.payload;
             },
-            .mi_s => {
+            .mi_s, .mi_u => {
                 wire[0] = @backingInt(d.x.fixes);
                 std.mem.writeInt(u32, wire[4..8], d.x.payload, .little);
                 mem_extra_idx = d.x.payload + 1;
+            },
+            .pseudo_raw_bytes => {
+                const words_needed: u64 = (@as(u64, d.bytes.len) + 3) / 4;
+                if (d.bytes.len == 0 or d.bytes.len > 15 or @as(u64, d.bytes.payload) + words_needed > extra.len) {
+                    patches.deinit(gpa);
+                    freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                    return null;
+                }
+                std.mem.writeInt(u32, wire[0..4], d.bytes.payload, .little);
+                std.mem.writeInt(u32, wire[4..8], d.bytes.len, .little);
             },
             .nav => {
                 const raw_nav_id: u32 = @backingInt(d.nav.index);
@@ -1691,6 +2027,7 @@ fn x86MirToBlob(
     const patches_owned = try patches.toOwnedSlice(gpa);
     return .{
         .total_stack_bytes = total_stack_bytes,
+        .cold_split_idx = mir.cold_split_idx,
         .tags = tags,
         .ops = ops,
         .data = data,
@@ -1781,12 +2118,19 @@ fn blobToX86Mir(
                 }
                 mem_extra_idx = d.rx.payload + 1;
             },
-            .mi_s => {
+            .mi_s, .mi_u => {
                 if (@as(u64, d.x.payload) + 4 >= blob.extra.len) {
                     insts.deinit(gpa);
                     return null;
                 }
                 mem_extra_idx = d.x.payload + 1;
+            },
+            .pseudo_raw_bytes => {
+                const words_needed: u64 = (@as(u64, d.bytes.len) + 3) / 4;
+                if (d.bytes.len == 0 or d.bytes.len > 15 or @as(u64, d.bytes.payload) + words_needed > blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
             },
             .nav => {
                 expected_nav_insts += 1;
@@ -1906,6 +2250,15 @@ fn blobToX86Mir(
         return null;
     }
 
+    if (blob.cold_split_idx) |si| {
+        if (si == 0 or si >= inst_count) {
+            gpa.free(table);
+            gpa.free(extra);
+            insts.deinit(gpa);
+            return null;
+        }
+    }
+
     return .{
         .instructions = insts.toOwnedSlice(),
         .extra = extra,
@@ -1913,6 +2266,7 @@ fn blobToX86Mir(
         .locals = &.{},
         .table = table,
         .table_rel32 = table.len > 0,
+        .cold_split_idx = blob.cold_split_idx,
         .frame_locs = .empty,
     };
 }
@@ -2260,14 +2614,14 @@ fn decodeReg(b: u8) ?X86Bits.Register {
 
 fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_SIZE]u8) ?X86Mir.Inst.Data {
     return switch (op) {
-        .none, .pseudo_dbg_end_none => .{ .none = .{
+        .none, .pseudo_dbg_end_none, .pseudo_cfi_remember_state_none, .pseudo_cfi_restore_state_none => .{ .none = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
         } },
         .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => .{ .inst = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .inst = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .r, .pseudo_cfi_def_cfa_register_r => .{ .r = .{
+        .r, .pseudo_cfi_def_cfa_register_r, .pseudo_cfi_restore_r => .{ .r = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
         } },
@@ -2322,9 +2676,13 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .r2 = decodeReg(wire[2]) orelse return null,
             .payload = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .m, .mi_s => .{ .x = .{
+        .m, .mi_s, .mi_u => .{ .x = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .payload = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .pseudo_raw_bytes => .{ .bytes = .{
+            .payload = std.mem.readInt(u32, wire[0..4], .little),
+            .len = std.mem.readInt(u32, wire[4..8], .little),
         } },
         .nav => .{ .nav = .{
             .index = @fromBackingInt(0),
@@ -2377,7 +2735,14 @@ test "func_cache: x86MirToBlob -> serialize -> deserialize -> blobToX86Mir round
     try insts.append(gpa, .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = .rax, .payload = nav_mem_idx } } });
     try insts.append(gpa, .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = .rcx, .payload = uav_mem_idx } } });
     try insts.append(gpa, .{ .tag = .call, .ops = .nav, .data = .{ .nav = .{ .index = @fromBackingInt(200), .off = 0 } } });
-    try insts.append(gpa, .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._mp, .inst = 4 } } });
+    try insts.append(gpa, .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._mp, .inst = 5 } } });
+    // Include an AVX-512 `.pseudo_raw_bytes` instruction (`vpmullq ymm16, ymm17, ymm18`, 6 bytes).
+    const raw_idx: u32 = @intCast(extra_list.items.len);
+    var raw_words: [2]u32 = @splat(0);
+    const vpmullq_bytes = [_]u8{ 0x62, 0xa2, 0xf5, 0x20, 0x40, 0xc2 };
+    @memcpy(std.mem.sliceAsBytes(&raw_words)[0..vpmullq_bytes.len], &vpmullq_bytes);
+    try extra_list.appendSlice(gpa, &raw_words);
+    try insts.append(gpa, .{ .tag = .pseudo, .ops = .pseudo_raw_bytes, .data = .{ .bytes = .{ .payload = raw_idx, .len = vpmullq_bytes.len } } });
     try insts.append(gpa, .{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } });
 
     const orig_mir: X86Mir = .{
@@ -2385,7 +2750,7 @@ test "func_cache: x86MirToBlob -> serialize -> deserialize -> blobToX86Mir round
         .extra = extra_list.items,
         .string_bytes = &.{},
         .locals = &.{},
-        .table = &.{ 0, 4 },
+        .table = &.{ 0, 5 },
         .frame_locs = .empty,
     };
 
@@ -2417,11 +2782,12 @@ test "func_cache: x86MirToBlob -> serialize -> deserialize -> blobToX86Mir round
         return error.TestExpectedRematMir;
     defer remat_mir.deinit(gpa);
 
-    try testing.expectEqual(@as(usize, 5), remat_mir.instructions.len);
+    try testing.expectEqual(@as(usize, 6), remat_mir.instructions.len);
     try testing.expectEqual(@as(u32, 9200), @backingInt(remat_mir.instructions.items(.data)[2].nav.index));
     try testing.expectEqual(@as(u32, 9100), remat_mir.extra[nav_mem_idx + 1]);
     try testing.expectEqual(@as(u32, 7500), remat_mir.extra[uav_mem_idx + 1]);
     try testing.expectEqual(@as(u32, 7600), remat_mir.extra[uav_mem_idx + 3]);
+    try testing.expectEqualSlices(u8, &vpmullq_bytes, remat_mir.instructions.items(.data)[4].bytes.get(remat_mir));
 
     // Malformed #1: `.inst_nav` patch pointing to a non-`.nav` instruction (index 0 is `.rm`) -> null, 0 leaks.
     var bad_patch_blob = dec_blob;
@@ -2458,6 +2824,17 @@ test "func_cache: x86MirToBlob -> serialize -> deserialize -> blobToX86Mir round
     var bad_rm_blob = dec_blob;
     bad_rm_blob.data = bad_rm_data;
     try testing.expect((try blobToX86Mir(gpa, &bad_rm_blob, &nav_table2, &uavs2)) == null);
+
+    // Malformed #5: `.pseudo_raw_bytes` with `len == 0`, `len == 16`, or OOB payload -> null, 0 leaks.
+    for ([_][2]u32{ .{ raw_idx, 0 }, .{ raw_idx, 16 }, .{ 999, 6 } }) |pair| {
+        var bad_raw_data = try gpa.dupe([func_cache.INST_DATA_WIRE_SIZE]u8, dec_blob.data);
+        defer gpa.free(bad_raw_data);
+        std.mem.writeInt(u32, bad_raw_data[4][0..4], pair[0], .little);
+        std.mem.writeInt(u32, bad_raw_data[4][4..8], pair[1], .little);
+        var bad_raw_blob = dec_blob;
+        bad_raw_blob.data = bad_raw_data;
+        try testing.expect((try blobToX86Mir(gpa, &bad_raw_blob, &nav_table2, &uavs2)) == null);
+    }
 }
 
 test "func_cache: ri_64 uses .ri union payload on round-trip & bounds check" {
@@ -2631,6 +3008,111 @@ test "func_cache: a64MirToBlob -> serializeA64 -> deserializeA64 -> blobToA64Mir
 
     // Malformed #3: Missing extern_sym -> null, 0 leaks.
     try testing.expect((try blobToA64Mir(gpa, &dec_blob, &nav_table2, &uavs2, &lazy2, &.{})) == null);
+}
+
+test "Wave H2 Neon R1: x86_64 func_cache round-trips pseudo_cfi_restore_r from cold-rejoining shrink-wrap" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const sysv_cc = @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
+
+    var f = ir.Func.init("h2_cache_cfi_restore_r", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    f.abi_cc = .sysv;
+    const bb0 = try f.addBlock(gpa);
+    const bb_cold = try f.addBlock(gpa);
+    const bb_hot = try f.addBlock(gpa);
+    const owner = try f.addBlockParam(gpa, bb0, .ptr);
+    const val = try f.addBlockParam(gpa, bb0, .i64);
+    const kind = try f.addBlockParam(gpa, bb0, .ptr);
+
+    const narr = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = owner, .off = 0x23, .flags = ir.MemFlags.fromAlign(1) } });
+    const c32 = try f.addIconst(gpa, bb0, .i8, 32);
+    const full = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = narr, .b = c32 } });
+    _ = try f.addBrIf(gpa, bb0, full, bb_cold, &.{}, bb_hot, &.{});
+    _ = try f.addCall(gpa, bb_cold, .void, .nav, 42, sysv_cc, &.{});
+    _ = try f.addJmp(gpa, bb_cold, bb_hot, &.{});
+    const narr2 = try f.appendInst(gpa, bb_hot, .load, .i8, .{ .load = .{ .ptr = owner, .off = 0x23, .flags = ir.MemFlags.fromAlign(1) } });
+    const idx = try f.appendInst(gpa, bb_hot, .zext, .i64, .{ .un = .{ .a = narr2 } });
+    const c4 = try f.addIconst(gpa, bb_hot, .i64, 4);
+    const off = try f.appendInst(gpa, bb_hot, .shl, .i64, .{ .bin = .{ .a = idx, .b = c4 } });
+    const base = try f.appendInst(gpa, bb_hot, .ptr_add, .ptr, .{ .bin = .{ .a = owner, .b = off } });
+    _ = try f.appendInst(gpa, bb_hot, .store, .void, .{ .store = .{ .ptr = base, .val = val, .off = 0x28, .flags = ir.MemFlags.fromAlign(8) } });
+    _ = try f.appendInst(gpa, bb_hot, .store, .void, .{ .store = .{ .ptr = base, .val = kind, .off = 0x30, .flags = ir.MemFlags.fromAlign(8) } });
+    const c1 = try f.addIconst(gpa, bb_hot, .i8, 1);
+    const narr_next = try f.appendInst(gpa, bb_hot, .add, .i8, .{ .bin = .{ .a = narr2, .b = c1 } });
+    _ = try f.appendInst(gpa, bb_hot, .store, .void, .{ .store = .{ .ptr = owner, .off = 0x23, .val = narr_next, .flags = ir.MemFlags.fromAlign(1) } });
+    _ = try f.addRet(gpa, bb_hot, &.{});
+
+    var c = try cfg.Cfg.compute(gpa, &f);
+    defer c.deinit(gpa);
+    var isel_res = try x86_64.isel.select(gpa, &f, &c, .{});
+    defer isel_res.deinit(gpa);
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    defer alloc.deinit(gpa);
+    var emit_res = try x86_64.emit_mir.emitMir(gpa, &f, &isel_res, &alloc, .{
+        .strip = true,
+        .omit_frame_pointer = true,
+    });
+    defer emit_res.mir.deinit(gpa);
+    try testing.expect(emit_res.shrink_wrapped);
+
+    // Ensure `.pseudo_cfi_restore_r` actually appeared in the cold-exit stub!
+    var saw_restore_r = false;
+    for (emit_res.mir.instructions.items(.ops)) |op| {
+        if (op == .pseudo_cfi_restore_r) saw_restore_r = true;
+    }
+    try testing.expect(saw_restore_r);
+
+    var nav_tbl: func_cache.NavTable = .{};
+    defer nav_tbl.deinit(gpa);
+    _ = try nav_tbl.intern(gpa, 42);
+
+    var blob = (try x86MirToBlob(gpa, &emit_res.mir, 0, &nav_tbl, &.{})) orelse
+        return error.TestExpectedSerialize;
+    defer {
+        freeTempMirBlob(gpa, blob.tags, blob.ops, blob.data, blob.extra, blob.table);
+        gpa.free(blob.patches);
+    }
+
+    var round_trip = (try blobToX86Mir(gpa, &blob, &nav_tbl, &.{})) orelse
+        return error.TestExpectedDeserialize;
+    defer round_trip.deinit(gpa);
+
+    try testing.expectEqual(emit_res.mir.instructions.len, round_trip.instructions.len);
+    for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), round_trip.instructions.items(.tag), round_trip.instructions.items(.ops)) |t1, o1, t2, o2| {
+        try testing.expectEqual(t1, t2);
+        try testing.expectEqual(o1, o2);
+    }
+}
+
+test "Wave X4 R1 Defect 7b: vecConfigForTarget requires avx512dq for 64-byte ZMM auto-vectorization" {
+    const testing = std.testing;
+    const x86 = std.Target.x86;
+
+    // +avx512f +avx512vl +avx512bw -avx512dq -prefer_256_bit -> MUST stay 32 bytes (not 64)!
+    var feats_no_dq = std.Target.Cpu.Feature.Set.empty;
+    inline for ([_]x86.Feature{ .sse2, .sse4_1, .avx, .avx2, .fma, .avx512f, .avx512vl, .avx512bw }) |feat| {
+        feats_no_dq.addFeature(@intFromEnum(feat));
+    }
+    var target_no_dq: std.Target = .{
+        .cpu = .{
+            .arch = .x86_64,
+            .model = &x86.cpu.x86_64,
+            .features = feats_no_dq,
+        },
+        .os = .{ .tag = .linux, .version_range = .{ .none = {} } },
+        .abi = .gnu,
+        .ofmt = .elf,
+        .dynamic_linker = .none,
+    };
+    const cfg_no_dq = vecConfigForTarget(target_no_dq);
+    try testing.expectEqual(@as(u8, 32), cfg_no_dq.vec_bytes);
+
+    // Adding +avx512dq unlocks 64-byte ZMM auto-vectorization when prefer_256_bit is unset.
+    target_no_dq.cpu.features.addFeature(@intFromEnum(x86.Feature.avx512dq));
+    const cfg_with_dq = vecConfigForTarget(target_no_dq);
+    try testing.expectEqual(@as(u8, 64), cfg_with_dq.vec_bytes);
 }
 
 test {

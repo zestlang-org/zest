@@ -1777,7 +1777,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         const link_libc = options.config.link_libc;
 
-        const libc_dirs = std.zig.LibCDirs.detect(
+        const libc_dirs = std.zig.LibCDirs.detectCached(
             arena,
             io,
             .{ .root_dir = options.dirs.zig_lib },
@@ -1786,6 +1786,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             link_libc,
             options.libc_installation,
             options.environ_map,
+            options.dirs.global_cache,
         ) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // Every other error is specifically related to finding the native installation
@@ -3725,7 +3726,7 @@ pub fn saveState(comp: *Compilation) !void {
         },
         .wasm => {
             const wasm = lf.cast(.wasm).?;
-            const is_obj = comp.config.output_mode == .Obj;
+            const is_obj = wasm.base.isRelocatable();
             try bufs.ensureUnusedCapacity(85);
             addBuf(&bufs, wasm.string_bytes.items);
             // TODO make it well-defined memory layout

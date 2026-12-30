@@ -6,10 +6,15 @@
     { "include": "#comments" },
     { "include": "#strings" },
     { "include": "#chars" },
+    { "include": "#escaped-identifiers" },
     { "include": "#builtins" },
     { "include": "#numbers" },
     { "include": "#keywords" },
+    { "include": "#self-type" },
+    { "include": "#zest-modules" },
     { "include": "#zest-types" },
+    { "include": "#zest-helpers" },
+    { "include": "#zest-gpu-intrinsics" },
     { "include": "#primitive-types" },
     { "include": "#constants" },
     { "include": "#functions" },
@@ -45,7 +50,7 @@
           "patterns": [
             {
               "name": "constant.character.escape.zest",
-              "match": "\\\\([nr\\\\t'\" ]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
+              "match": "\\\\([nr\\\\t'\"]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
             }
           ]
         }
@@ -56,6 +61,14 @@
         {
           "name": "string.quoted.single.zest",
           "match": "'(\\\\([nr\\\\t'\"]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})|[^'\\\\])'"
+        }
+      ]
+    },
+    "escaped-identifiers": {
+      "patterns": [
+        {
+          "name": "variable.other.escaped.zest",
+          "match": "@\"([^\"\\\\]|\\\\.)*\""
         }
       ]
     },
@@ -98,8 +111,12 @@
           "match": "\\b(if|else|switch|while|for|break|continue|return|defer|errdefer|try|catch|orelse|and|or|unreachable|resume|suspend|nosuspend|async|await)\\b"
         },
         {
+          "name": "keyword.declaration.interface.zest",
+          "match": "\\binterface\\b"
+        },
+        {
           "name": "keyword.declaration.zest",
-          "match": "\\b(fn|struct|enum|union|interface|opaque|error|test|var|const|comptime)\\b"
+          "match": "\\b(fn|struct|enum|union|opaque|error|test|var|const|comptime)\\b"
         },
         {
           "name": "storage.modifier.zest",
@@ -107,11 +124,43 @@
         }
       ]
     },
+    "self-type": {
+      "patterns": [
+        {
+          "name": "variable.language.self.zest",
+          "match": "\\bSelf\\b"
+        }
+      ]
+    },
+    "zest-modules": {
+      "patterns": [
+        {
+          "name": "support.module.zest",
+          "match": "\\bstd\\.zest(?:\\.gpu(?:\\.(?:kernel|layout|intrinsics|sim_gpu|vulkan|kfd|cuda|trace|schedule|graph|autotune|cpu_exec))?|\\.(?:uring|iocp|kqueue|pprof|pod))?\\b"
+        }
+      ]
+    },
     "zest-types": {
       "patterns": [
         {
           "name": "support.class.zest",
-          "match": "\\b(Box|Rc|Weak|Cell|RefCell|Identity|AllocBudget|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|GlobalSlice|ConstGlobalSlice|Allocator)\\b"
+          "match": "\\b(Box|Rc|Weak|Cell|RefCell|Identity|AllocBudget|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|ArenaStats|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|CpuProfile|AllocProfiler|Profile|Allocator|SafeAllocator|Io|GlobalSlice|ConstGlobalSlice|SharedBuf|PushRoot|Dispatch|Buffer|GpuBuffer|GpuArena|ArenaSlice|DevicePtr|Device|CmdBuf|Pipeline|PipelineDesc|DispatchDims|BarrierScope|TimelineTicket|Workgroup|SimGpu|LdMatrix2|LdMatrix4|MmaFragA|MmaFragB|MmaAcc4|Layout|Swizzle|Tile|DeviceCaps)\\b"
+        }
+      ]
+    },
+    "zest-helpers": {
+      "patterns": [
+        {
+          "name": "support.function.zest",
+          "match": "\\b(identityOf|interfaceEql|interfaceHash)\\b"
+        }
+      ]
+    },
+    "zest-gpu-intrinsics": {
+      "patterns": [
+        {
+          "name": "support.function.gpu.zest",
+          "match": "\\b(pkFmaF16|workgroupAtomicAdd|barrierWorkgroup|barrierSubgroup|subgroupAdd|subgroupMax|quadAdd|quadMax|mmaM16N8K16F16|mmaM16N8K16F16InPlace|cpAsync16FromGlobal|cpAsyncCommit|cpAsyncWaitGroup|globalIdX|groupIdX|groupIdY|groupIdZ|localIdX|localIdY|workgroupSizeX|workgroupSizeY|laneId|subgroupId|numSubgroups|subgroupSize|f16ToF32|f16ToF32U16|packF16x2)\\b"
         }
       ]
     },

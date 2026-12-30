@@ -666,6 +666,231 @@ pub const entries = [_]Entry{
         \\}
         ,
     },
+
+    // ========================================================================
+    // Static analyzer checks (`zest.vet.*`)
+    // ========================================================================
+    .{
+        .code = "zest.vet.copy_lock",
+        .title = "Copying a mutex, atomic, condition, or arena by value",
+        .summary = "A `Mutex`, `AsyncMutex`, `atomic.Value`, `ArenaAllocator`, or `Condition` was passed or copied by value instead of by pointer.",
+        .why = "Synchronization primitives and arenas hold internal lock state or linked allocation metadata that cannot safely be duplicated. Copying by value splits lock state across independent copies and can cause data races, deadlocks, or use-after-free.",
+        .fix_before =
+        \\pub fn increment(mu: std.Thread.Mutex, count: *u32) void {
+        \\    var copy = mu;
+        \\    copy.lock();
+        \\    defer copy.unlock();
+        \\    count.* += 1;
+        \\}
+        ,
+        .fix_after =
+        \\pub fn increment(mu: *std.Thread.Mutex, count: *u32) void {
+        \\    mu.lock();
+        \\    defer mu.unlock();
+        \\    count.* += 1;
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.dead_errdefer",
+        .title = "Unreachable errdefer with no following fallible path",
+        .summary = "An `errdefer` appears in a block with no subsequent `try` or fallible `return` statement.",
+        .why = "`errdefer` only runs when an error is returned out of its enclosing block after the `errdefer` executes. When no fallible statement follows it in the same block, the cleanup can never run and usually indicates misplaced ordering or forgotten error handling.",
+        .fix_before =
+        \\pub fn buildItem(alloc: std.mem.Allocator) !Item {
+        \\    var buf = try std.zest.OwnedSlice(u8).init(alloc, 64);
+        \\    errdefer buf.deinit(alloc);
+        \\    return .{ .buf = buf };
+        \\}
+        ,
+        .fix_after =
+        \\pub fn buildItem(alloc: std.mem.Allocator) !Item {
+        \\    var buf = try std.zest.OwnedSlice(u8).init(alloc, 64);
+        \\    errdefer buf.deinit(alloc);
+        \\    try populate(buf.slice());
+        \\    return .{ .buf = buf };
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.self_op",
+        .title = "Suspicious self-operation with identical operands",
+        .summary = "A pure expression was assigned to, compared with, or combined with itself (e.g. `x = x`, `a == a`, `a - a`, `a ^ a`, `a and a`).",
+        .why = "Operating on two identical pure expressions is almost always a typo for a similarly named variable or struct field, producing a constant result or a no-op. For floating-point NaN checks, prefer `std.math.isNan(x)`.",
+        .fix_before =
+        \\pub fn samePoint(a: Point, b: Point) bool {
+        \\    return a.x == b.x and a.y == a.y;
+        \\}
+        ,
+        .fix_after =
+        \\pub fn samePoint(a: Point, b: Point) bool {
+        \\    return a.x == b.x and a.y == b.y;
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.identical_branches",
+        .title = "Identical then and else branches in if/else",
+        .summary = "Both branches of an `if (...) ... else ...` expression have identical non-empty bodies.",
+        .why = "Duplicate `then` and `else` bodies typically come from a copy-paste mistake where one branch was never updated, making the condition completely ineffective.",
+        .fix_before =
+        \\pub fn clampFlag(enabled: bool) u32 {
+        \\    if (enabled) {
+        \\        return 1;
+        \\    } else {
+        \\        return 1;
+        \\    }
+        \\}
+        ,
+        .fix_after =
+        \\pub fn clampFlag(enabled: bool) u32 {
+        \\    if (enabled) {
+        \\        return 1;
+        \\    } else {
+        \\        return 0;
+        \\    }
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.gpu_divergent_barrier",
+        .title = "Divergent GPU barrier or oversized workgroup SharedBuf",
+        .summary = "A GPU kernel called `barrierWorkgroup()`/`barrierSubgroup()` inside thread-divergent control flow, or declared a `SharedBuf` larger than 48 KiB.",
+        .why = "Every active lane in a workgroup or subgroup must reach a barrier uniformly; gating a barrier on `localId()`/`globalId()`/`laneId()` deadlocks the GPU. Likewise, exceeding the 48 KiB workgroup shared-memory budget causes launch failure or severe occupancy collapse.",
+        .fix_before =
+        \\pub fn kernel(d: Dispatch) void {
+        \\    if (d.localId().x < 16) {
+        \\        d.barrierWorkgroup();
+        \\    }
+        \\}
+        ,
+        .fix_after =
+        \\pub fn kernel(d: Dispatch) void {
+        \\    if (d.localId().x < 16) {
+        \\        loadTile(d);
+        \\    }
+        \\    d.barrierWorkgroup();
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.empty_catch",
+        .title = "Empty catch block discarding an error silently",
+        .summary = "An error union was silenced with `catch {}` or `catch |_| {}` with no comment explaining why ignoring the error is safe.",
+        .why = "Silently swallowing errors hides I/O failures, allocation failures, and protocol bugs. Propagate the error with `try`, handle it explicitly, or document why ignoring it is intentional with a comment inside the block.",
+        .fix_before =
+        \\pub fn flushBestEffort(file: *File) void {
+        \\    file.sync() catch {};
+        \\}
+        ,
+        .fix_after =
+        \\pub fn flushBestEffort(file: *File) void {
+        \\    file.sync() catch {
+        \\        // Best-effort sync on shutdown; file is being closed regardless.
+        \\    };
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.suspicious_defer",
+        .title = "Loop-scoped defer or errdefer targeting an outer variable",
+        .summary = "A `defer` or `errdefer` inside a loop cleans up or mutates a resource declared outside the loop.",
+        .why = "In Zest/Zig, `defer` and `errdefer` are scoped to the enclosing block—not the function—so `defer outer.deinit()` inside a loop frees the outer resource at the end of iteration 0, leaving subsequent iterations with a dangling resource.",
+        .fix_before =
+        \\pub fn process(alloc: std.mem.Allocator, items: []const u32) !void {
+        \\    var buf = try std.zest.OwnedSlice(u8).init(alloc, 64);
+        \\    for (items) |item| {
+        \\        defer buf.deinit(alloc);
+        \\        try handle(buf.slice(), item);
+        \\    }
+        \\}
+        ,
+        .fix_after =
+        \\pub fn process(alloc: std.mem.Allocator, items: []const u32) !void {
+        \\    var buf = try std.zest.OwnedSlice(u8).init(alloc, 64);
+        \\    defer buf.deinit(alloc);
+        \\    for (items) |item| {
+        \\        try handle(buf.slice(), item);
+        \\    }
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.promote_to_zest",
+        .title = "Safe .zig file eligible for promotion to Core Zest (.zest)",
+        .summary = "A `.zig` source file uses zero raw or unsafe primitives (`@ptrCast`, `[*]`, `asm`, `extern`, `allowzero`, etc.) and can be renamed to `.zest`.",
+        .why = "Promoting safe `.zig` files to `.zest` enables Zest's compile-time borrow checker, leak detector, and uninitialized-memory verifier with zero runtime overhead.",
+        .fix_before =
+        \\// src/math.zig (compiled without Core Zest safety checks)
+        \\pub fn sum(xs: []const u32) u32 { ... }
+        ,
+        .fix_after =
+        \\// src/math.zest (verified by Core Zest borrow & leak analysis)
+        \\pub fn sum(xs: []const u32) u32 { ... }
+        ,
+    },
+    .{
+        .code = "zest.vet.loop_alloc",
+        .title = "Heap allocation inside a loop body (--perf)",
+        .summary = "Code allocates on the heap (`.alloc`, `.create`, `.dupe`, `.allocPrint`, or `.init(alloc, ...)`) inside a `for` or `while` loop.",
+        .why = "Per-iteration heap allocations fragment memory and dominate hot-loop latency. Hoist the buffer outside the loop and reuse its capacity across iterations or back it with a scratch arena.",
+        .fix_before =
+        \\pub fn formatAll(alloc: std.mem.Allocator, ids: []const u32) !void {
+        \\    for (ids) |id| {
+        \\        const msg = try std.fmt.allocPrint(alloc, "id={d}", .{id});
+        \\        defer alloc.free(msg);
+        \\        emit(msg);
+        \\    }
+        \\}
+        ,
+        .fix_after =
+        \\pub fn formatAll(ids: []const u32) void {
+        \\    var buf: [64]u8 = undefined;
+        \\    for (ids) |id| {
+        \\        const msg = std.fmt.bufPrint(&buf, "id={d}", .{id}) catch continue;
+        \\        emit(msg);
+        \\    }
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.large_value_param",
+        .title = "Large fixed array parameter (>128 bytes) passed by value (--perf)",
+        .summary = "A function parameter accepts a fixed array `[N]T` larger than 128 bytes by value instead of by pointer or slice.",
+        .why = "Passing large fixed arrays by value can force unnecessary stack copies and bloat call frames on hot paths. Accept `*const [N]T` or `[]const T` instead.",
+        .fix_before =
+        \\pub fn checksum(block: [512]u8) u32 {
+        \\    return crc32(&block);
+        \\}
+        ,
+        .fix_after =
+        \\pub fn checksum(block: *const [512]u8) u32 {
+        \\    return crc32(block);
+        \\}
+        ,
+    },
+    .{
+        .code = "zest.vet.unbounded_loop",
+        .title = "Unbounded while (true) loop without an upper-bound check (--strict)",
+        .summary = "A `while (true)` loop has no visible iteration counter and upper-bound exit check.",
+        .why = "Following TigerStyle safety rules, every loop should have a statically visible upper bound so unexpected inputs or stalled peripherals cannot hang a thread indefinitely.",
+        .fix_before =
+        \\pub fn waitReady() void {
+        \\    while (true) {
+        \\        if (pollHardware()) break;
+        \\    }
+        \\}
+        ,
+        .fix_after =
+        \\pub fn waitReady() !void {
+        \\    var iter: usize = 0;
+        \\    while (iter < 10_000) : (iter += 1) {
+        \\        if (pollHardware()) return;
+        \\    }
+        \\    return error.Timeout;
+        \\}
+        ,
+    },
 };
 
 // Comptime invariants: guarantee zero duplicate codes, zero duplicate short suffixes,
@@ -838,6 +1063,7 @@ pub fn writeList(writer: *Io.Writer) Io.Writer.Error!void {
         .{ .prefix = "zest.core.", .heading = "Core ownership, borrowing, and concurrency:" },
         .{ .prefix = "zest.uninit.", .heading = "Uninitialized memory:" },
         .{ .prefix = "zest.raw.", .heading = "Forbidden raw / unsafe primitives:" },
+        .{ .prefix = "zest.vet.", .heading = "Static analyzer checks (`zest vet`):" },
     };
 
     for (groups) |g| {
@@ -999,11 +1225,12 @@ test "catalog has zero duplicates and every documented code exists in compiler s
     }
 
     // Verify every catalog entry is a real diagnostic code emitted by src/zest_core.zig,
-    // src/zest_check.zig, or src/Sema.zig so stale/invented codes cannot drift in.
+    // src/zest_check.zig, src/Sema.zig, or src/zest_vet.zig so stale/invented codes cannot drift in.
     const source_files = [_][]const u8{
         "src/zest_core.zig",
         "src/zest_check.zig",
         "src/Sema.zig",
+        "src/zest_vet.zig",
     };
 
     var sources: [source_files.len][]u8 = undefined;
@@ -1016,7 +1243,10 @@ test "catalog has zero duplicates and every documented code exists in compiler s
     }
 
     for (entries) |entry| {
-        const needle = try std.fmt.allocPrint(gpa, "\"{s}:", .{entry.code});
+        const needle = if (mem.startsWith(u8, entry.code, "zest.vet."))
+            try std.fmt.allocPrint(gpa, "\"{s}\"", .{entry.code})
+        else
+            try std.fmt.allocPrint(gpa, "\"{s}:", .{entry.code});
         defer gpa.free(needle);
 
         var found = false;
@@ -1049,4 +1279,35 @@ test "catalog explanations cover v0.2 interfaces, I.Const, Box(I)/Rc(I), Cell/Re
 
     const dangling = lookup("zest.core.dangling_return").?;
     try std.testing.expect(mem.indexOf(u8, dangling.why, "*View") != null);
+}
+
+test "catalog documents all 11 zest vet diagnostic codes and lists them under zest.vet" {
+    const gpa = std.testing.allocator;
+    const vet_codes = [_][]const u8{
+        "zest.vet.copy_lock",
+        "zest.vet.dead_errdefer",
+        "zest.vet.self_op",
+        "zest.vet.identical_branches",
+        "zest.vet.gpu_divergent_barrier",
+        "zest.vet.empty_catch",
+        "zest.vet.suspicious_defer",
+        "zest.vet.promote_to_zest",
+        "zest.vet.loop_alloc",
+        "zest.vet.large_value_param",
+        "zest.vet.unbounded_loop",
+    };
+
+    var list_buf: Io.Writer.Allocating = .init(gpa);
+    defer list_buf.deinit();
+    try writeList(&list_buf.writer);
+
+    for (vet_codes) |code| {
+        const entry = lookup(code) orelse {
+            std.debug.print("Missing catalog entry for {s}\n", .{code});
+            return error.TestExpectedEntry;
+        };
+        try std.testing.expectEqualStrings(code, entry.code);
+        try std.testing.expectEqual(entry, lookup(shortName(code)).?);
+        try std.testing.expect(mem.indexOf(u8, list_buf.written(), code) != null);
+    }
 }

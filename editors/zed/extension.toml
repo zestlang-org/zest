@@ -1,0 +1,19 @@
+# Zed extension manifest for Zest 0.4 (.zest).
+# Registers the `Zest` language, Zig Tree-sitter grammar, and built-in `zest lsp`
+# language server (launched by `src/lib.rs`).
+
+id = "zest"
+name = "Zest"
+version = "0.4.0"
+schema_version = 1
+authors = ["Zest Contributors"]
+description = "Zest (.zest) language support with built-in zest lsp and Tree-sitter highlighting."
+repository = "https://github.com/zestlang-org/zest"
+
+[language_servers.zest-lsp]
+name = "zest-lsp"
+languages = ["Zest"]
+
+[grammars.zig]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-zig"
+rev = "6479aa13f32f701c383083d8b28360ebd682fb7d"

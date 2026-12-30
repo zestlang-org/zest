@@ -1,0 +1,6 @@
+.vscode/**
+.vscode-test/**
+test/**
+package_vsix.sh
+*.vsix
+.DS_Store

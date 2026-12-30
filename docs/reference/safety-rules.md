@@ -60,6 +60,7 @@ Emitted by `src/zest_check.zig` during Sema when raw unsafe syntax appears in Co
 | `zest.raw.inline_asm` | `asm` / inline assembly | Isolate in `.zig` substrate |
 | `zest.raw.int_from_ptr` | `@intFromPtr` | Isolate in `.zig` substrate |
 | `zest.raw.many_ptr` | `[*]T` unbounded many-item pointer | Bounded slice `[]T` / `[]const T` |
+| `zest.raw.provided_packet_leak` | A leased `std.zest.Uring.ProvidedPacket` exits scope without `release()` / `deinit()` | Add `defer pkt.release();` (supported by `zest lsp` quick-fix code action) |
 | `zest.raw.ptr_cast` | `@ptrCast`, `allowzero`, or non-POD/padded byte reinterpretation | `std.zest.pod` on padding-free POD types |
 | `zest.raw.ptr_from_int` | `@ptrFromInt` | Isolate in `.zig` substrate |
 | `zest.raw.runtime_safety_off` | `@setRuntimeSafety(false)` | Rely on `ZestSSA` range/BCE optimization |

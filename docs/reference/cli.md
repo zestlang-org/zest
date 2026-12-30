@@ -1,6 +1,6 @@
 # CLI & Environment Variable Reference
 
-The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source). Zest preserves the standard Zig `0.17.1` command-line interface and adds Core Zest checking (`-fzest` / `zest check`), project scaffolding (`zest init --zest`), a built-in language server (`zest lsp`), cache management (`zest cache`), diagnostics (`zest doctor`, `zest explain`), self-updates (`zest update`), `ZestSSA` CPU and GPU backend controls, static stack-budget reporting, and C/C++20 translation commands.
+The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source). Zest preserves the standard Zig `0.17.1` command-line interface and adds Core Zest checking (`-fzest` / `zest check`), project scaffolding (`zest init --zest`), a built-in language server (`zest lsp`), cache management (`zest cache`), diagnostics (`zest doctor`, `zest explain`), self-updates (`zest update`), `zest_doc`, `ZestSSA` CPU backend and external `zest-accel` plugin controls, static stack-budget reporting, and C/C++20 translation commands.
 
 ---
 
@@ -20,7 +20,12 @@ The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source)
 | `zest explain <code>` | Print an explanation and fix example for a Core Zest diagnostic code (e.g. `zest.core.double_free`). |
 | `zest update` | Download, SHA-256 verify, and install the latest Zest release in place. |
 | `zest lsp` | Start Zest's built-in Language Server (JSON-RPC 2.0 over stdio) for live Core Zest static safety diagnostics. |
-| `zest version` / `zest env` | Print Zest's release version (`0.3.0+zig.0.17.1`) and environment (`.version` stays `"0.17.1"` for ZLS/package compatibility; `.zest_version` shows Zest's release string). |
+| `zest doctor` | Check toolchain health, async I/O (`io_uring` kernel support), cache size, workspace `.zest` setup, and optional `zest-accel` plugin availability. |
+| `zest explain <code>` | Explain a Zest diagnostic code (e.g. `zest.core.alias_conflict`) with before/after fixes. |
+| `zest cache [status\|clean\|prune]` | Inspect, clean, or LRU-prune build caches (soft cap via `ZEST_CACHE_MAX_GB`). |
+| `zest update [--check\|--dry-run]` | Update the Zest toolchain from GitHub Releases with SHA-256 verification and atomic rollback. |
+| `zest_doc [flags] <query\|file>` | Go-inspired (`go doc` + `pkg.go.dev`) API documentation tool (`-all`, `-src`, `-short`, `-u`, `-c`, `--emit-md`, `--emit-html`, `--check`). Build via `zest build` inside `website/`. |
+| `zest version` / `zest env` | Print Zest's release version (`0.4.0+zig.0.17.1`) and environment (`.version` stays `"0.17.1"` for ZLS/package compatibility; `.zest_version` shows Zest's release string). |
 
 ---
 
@@ -78,13 +83,17 @@ Every environment variable inspected by the compiler (`src/`), runtime (`lib/std
 | `ZEST_SSA_PTX`, `ZEST_SSA_AMDGCN`, `ZEST_SSA_MSL`, `ZEST_SSA_SPIRV`, `ZEST_SSA_TPU` | `1` | Single-target shorthand aliases for `ZEST_ACCEL_TARGET` (mutually exclusive; require `zest-accel`). |
 | `ZEST_CACHE_MAX_GB` | `<GiB>` | Default soft cap in GiB for `zest cache` auto-pruning (default `8`, `0` disables). |
 | `ZEST_SSA_STATS` | `1` | Log per-function compilation stats (blocks, insts, loops, spills, cache hits) and fallback reasons to `stderr`. |
+| `ZEST_INLINE_STATS` | `1` | Print `ZestSSA` / AIR pre-pass inliner statistics to `stderr`. |
 | `ZEST_SSA_VERIFY` | `1` | Force SSA IR verification passes even in `ReleaseFast` compiler builds (always on in `Debug`/`ReleaseSafe`). |
 | `ZEST_SSA_ONLY_FN` | `<substring>` | Restrict `ZestSSA` to functions whose name contains `<substring>` (compiler debugging / bisecting). |
 | `ZEST_SSA_TRACE_FN` | `<substring>` | Dump SSA IR and lowering stages for functions matching `<substring>` (disables cache for matched functions). |
 | `ZEST_TRACE_FN` | `<substring>` | Dump Zig AIR pre-pass (`src/zest_opt/`) and AIR→MIR origin maps for functions matching `<substring>`. |
 | `ZEST_TRACE_PRE` | *(any value)* | Used with `ZEST_TRACE_FN` to dump AIR *before* `src/zest_opt/` pre-passes. |
 | `ZEST_STACK_BUDGET` | `summary` \| `1` | Compute exact transitive call-graph stack budgets via `ZestSSA`: `summary` prints sorted `ZEST_STACK_BUDGET_GRAPH:` lines at end of compile; `1` prints per-function lines plus the summary. Unset = zero overhead. |
-| `ZEST_CLANG_ZIG` | `<path>` | Path to an LLVM-enabled `zig` binary used by `zest translate-cpp` for `zig c++` Clang AST dumping when Zest was built with `-Duse-llvm=false`. |
+| `ZEST_CACHE_MAX_GB` | `<N>` | Default soft cap in GiB for `zest cache` / rate-limited automatic build cache pruning (default `8`; `0` disables auto-prune). |
+| `ZEST_GPU_CACHE_DIR` | `<dir>` | Override the disk cache directory used by `std.zest.gpu.autotune`. |
+| `ZEST_INSTALL_DIR` | `<dir>` | Override the target installation directory updated by `zest update`. |
+| `ZEST_RELEASE_BASE_URL` | `<https://...>` | Override the release download base URL for `zest update` (must use `https://` with a valid host). |
 | `ZEST_LSP_CACHE_DIR` | `<dir>` | Override the scratch/cache directory used by `zest lsp` for compiler diagnostics. |
 
 ### Static Stack Budget Example (`ZEST_STACK_BUDGET`)
@@ -100,7 +109,7 @@ ZEST_STACK_BUDGET_GRAPH: app.worker local=128B total=192B depth=2 rec_stack=8192
 
 ---
 
-## C and C++20 Translators
+## C Translator
 
 ### `zest translate-c -fidiomatic`
 
@@ -109,21 +118,6 @@ Translates C headers/sources into idiomatic Zig (slices, enums, packed bitfields
 ```bash
 zest translate-c -fidiomatic -lc path/to/file.c > out.zig
 ```
-
-### `zest translate-cpp`
-
-Translates C++20 sources into Zig using Clang 22's typed AST streamed in constant memory:
-
-```bash
-zest translate-cpp path/to/file.cpp -I path/to/include -o out.zig
-```
-
-Key options:
-- `-o <file.zig>` / `--out-dir <dir>` — single output or mirrored multi-file directory output.
-- `--project-root <dir>`, `--auto-imports`, `--follow-headers` — multi-file project translation.
-- `--std=<ver>` — C++ standard passed to `zig c++` (default `c++20`).
-- `--gtest-shim` — translate GoogleTest/GMock suites into `zest test` blocks.
-- `--zig-exe <path>` / `--clang-zig <path>` (or env `ZEST_CLANG_ZIG`) — path to an LLVM-enabled `zig` binary when Zest was built with `-Duse-llvm=false`.
 
 > **Note on compiling standalone `.c` files (`-Duse-llvm=false`):** Non-LLVM Zest builds compile `.zest`, `.zig`, and C headers (`@cImport`), while compiling standalone `.c` source files (`addCSourceFile`) requires an LLVM-enabled compiler or an external C compiler (`aro` does not yet emit C object files).
 

@@ -26,6 +26,7 @@ const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
 
+const air_rewrite = @import("air_rewrite.zig");
 const air_walk = @import("air_walk.zig");
 const fold = @import("fold.zig");
 
@@ -60,7 +61,7 @@ pub fn widenByteSwapLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
     const use_counts = try gpa.alloc(u32, orig_inst_count);
     defer gpa.free(use_counts);
     @memset(use_counts, 0);
-    countUsesBody(zcu, air, air.getMainBody(), use_counts);
+    air_rewrite.countUsesBody(zcu, air, air.getMainBody(), use_counts);
 
     var ctx: SwapCtx = .{
         .pt = pt,
@@ -78,52 +79,6 @@ pub fn widenByteSwapLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
     defer known_zero_allocs.deinit(gpa);
 
     try visitBody(&ctx, air.getMainBody(), &known_zero_allocs);
-}
-
-const UseCountCtx = struct {
-    use_counts: []u32,
-};
-
-fn countOperandUse(u: *UseCountCtx, ref: *Air.Inst.Ref) void {
-    if (ref.toIndexAllowNone()) |idx| {
-        const raw = @backingInt(idx);
-        if (raw < u.use_counts.len) {
-            u.use_counts[raw] += 1;
-        }
-    }
-}
-
-fn countUsesBody(zcu: *const Zcu, air: *Air, body: []const Air.Inst.Index, use_counts: []u32) void {
-    var u: UseCountCtx = .{ .use_counts = use_counts };
-    const tags = air.instructions.items(.tag);
-    for (body) |inst| {
-        air_walk.forEachOperandAir(zcu, air, inst, &u, countOperandUse);
-        switch (tags[@backingInt(inst)]) {
-            .block, .loop => countUsesBody(zcu, air, air.unwrapBlock(inst).body, use_counts),
-            .dbg_inline_block => countUsesBody(zcu, air, air.unwrapDbgBlock(inst).body, use_counts),
-            .@"try", .try_cold => countUsesBody(zcu, air, air.unwrapTry(inst).else_body, use_counts),
-            .try_ptr, .try_ptr_cold => countUsesBody(zcu, air, air.unwrapTryPtr(inst).else_body, use_counts),
-            .cond_br => {
-                const cb = air.unwrapCondBr(inst);
-                countUsesBody(zcu, air, cb.then_body, use_counts);
-                countUsesBody(zcu, air, cb.else_body, use_counts);
-            },
-            .switch_br, .loop_switch_br => {
-                const sw = air.unwrapSwitch(inst);
-                var it = sw.iterateCases();
-                while (it.next()) |case| {
-                    countUsesBody(zcu, air, case.body, use_counts);
-                }
-                countUsesBody(zcu, air, it.elseBody(), use_counts);
-            },
-            else => {},
-        }
-    }
-}
-
-fn isDbgNoop(tag: Air.Inst.Tag) bool {
-    return tag == .dbg_stmt or tag == .dbg_empty_stmt or
-        tag == .dbg_var_val or tag == .dbg_var_ptr or tag == .dbg_arg_inline;
 }
 
 fn visitBody(
@@ -288,7 +243,7 @@ fn extractByteBasePtr(
             }
         }
     }
-    const sp = try appendInst(ctx, .slice_ptr, .{ .ty_op = .{ .ty = ptr_ty, .operand = base_ref } });
+    const sp = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .slice_ptr, .{ .ty_op = .{ .ty = ptr_ty, .operand = base_ref } });
     try new_body.append(ctx.gpa, sp);
     return sp.toRef();
 }
@@ -350,7 +305,7 @@ fn tryWidenSwapBlock(
     var lp_opt: ?Air.Inst.Index = null;
     for (outer_body) |inst| {
         const t = tags[@backingInt(inst)];
-        if (isDbgNoop(t)) continue;
+        if (air_rewrite.isDbgNoop(t)) continue;
         if (lp_opt != null or t != .loop) return false;
         lp_opt = inst;
     }
@@ -371,7 +326,7 @@ fn tryWidenSwapBlock(
         var ri = lp_body.len;
         while (ri > 0) {
             ri -= 1;
-            if (!isDbgNoop(tags[@backingInt(lp_body[ri])])) {
+            if (!air_rewrite.isDbgNoop(tags[@backingInt(lp_body[ri])])) {
                 last_non_dbg = ri;
                 break;
             }
@@ -413,7 +368,7 @@ fn tryWidenSwapBlock(
         var found_exit = false;
         for (cb.else_body) |inst| {
             const t = tags[@backingInt(inst)];
-            if (isDbgNoop(t)) continue;
+            if (air_rewrite.isDbgNoop(t)) continue;
             if (found_exit or t != .br) return false;
             const br = datas[@backingInt(inst)].br;
             if (br.block_inst != outer_blk or br.operand != .void_value) return false;
@@ -445,7 +400,7 @@ fn tryWidenSwapBlock(
     // Verify header has no side effects (only dbg, ptr_cast, bit_cast, load(i_alloc), cmp_lt).
     for (header_buf.items) |h| {
         const ht = tags[@backingInt(h)];
-        if (isDbgNoop(ht)) continue;
+        if (air_rewrite.isDbgNoop(ht)) continue;
         if (h == cond_idx or h == i_val_idx) continue;
         if (ht == .bit_cast or ht == .ptr_cast) continue;
         return false;
@@ -467,14 +422,14 @@ fn tryWidenSwapBlock(
     var swap_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer swap_insts.deinit(ctx.gpa);
     for (cb.then_body[0 .. cb.then_body.len - 1]) |inst| {
-        if (!isDbgNoop(tags[@backingInt(inst)])) try swap_insts.append(ctx.gpa, inst);
+        if (!air_rewrite.isDbgNoop(tags[@backingInt(inst)])) try swap_insts.append(ctx.gpa, inst);
     }
 
     var inc_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer inc_insts.deinit(ctx.gpa);
     if (cond_blk_opt != null) {
         for (post_inc) |inst| {
-            if (!isDbgNoop(tags[@backingInt(inst)])) try inc_insts.append(ctx.gpa, inst);
+            if (!air_rewrite.isDbgNoop(tags[@backingInt(inst)])) try inc_insts.append(ctx.gpa, inst);
         }
     } else {
         // Direct form: last 2 non-dbg insts of `swap_insts` should be add + store.
@@ -669,40 +624,40 @@ fn tryWidenSwapBlock(
         const elem_idx_ref = try ctx.pt.intRef(Type.usize, ch.offset / ch.width);
 
         const wa_ref: Air.Inst.Ref = if (ch.width == 1) ptr_a else blk: {
-            const c = try appendInst(ctx, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = ptr_a } });
+            const c = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = ptr_a } });
             try new_body.append(ctx.gpa, c);
             break :blk c.toRef();
         };
         const wb_ref: Air.Inst.Ref = if (ch.width == 1) ptr_b else blk: {
-            const c = try appendInst(ctx, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = ptr_b } });
+            const c = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = ptr_b } });
             try new_body.append(ctx.gpa, c);
             break :blk c.toRef();
         };
 
         const p1_extra: u32 = @intCast(ctx.air.extra.items.len);
         try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(wa_ref), @backingInt(elem_idx_ref) });
-        const p1 = try appendInst(ctx, .ptr_elem_ptr, .{ .ty_pl = .{ .ty = one_word_ptr_ty, .payload = p1_extra } });
+        const p1 = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_elem_ptr, .{ .ty_pl = .{ .ty = one_word_ptr_ty, .payload = p1_extra } });
         try new_body.append(ctx.gpa, p1);
 
         const p2_extra: u32 = @intCast(ctx.air.extra.items.len);
         try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(wb_ref), @backingInt(elem_idx_ref) });
-        const p2 = try appendInst(ctx, .ptr_elem_ptr, .{ .ty_pl = .{ .ty = one_word_ptr_ty, .payload = p2_extra } });
+        const p2 = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_elem_ptr, .{ .ty_pl = .{ .ty = one_word_ptr_ty, .payload = p2_extra } });
         try new_body.append(ctx.gpa, p2);
 
-        const v1 = try appendInst(ctx, .load, .{ .ty_op = .{ .ty = word_ty, .operand = p1.toRef() } });
+        const v1 = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{ .ty = word_ty, .operand = p1.toRef() } });
         try new_body.append(ctx.gpa, v1);
 
-        const v2 = try appendInst(ctx, .load, .{ .ty_op = .{ .ty = word_ty, .operand = p2.toRef() } });
+        const v2 = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{ .ty = word_ty, .operand = p2.toRef() } });
         try new_body.append(ctx.gpa, v2);
 
-        const s1 = try appendInst(ctx, .store, .{ .bin_op = .{ .lhs = p1.toRef(), .rhs = v2.toRef() } });
+        const s1 = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = p1.toRef(), .rhs = v2.toRef() } });
         try new_body.append(ctx.gpa, s1);
 
-        const s2 = try appendInst(ctx, .store, .{ .bin_op = .{ .lhs = p2.toRef(), .rhs = v1.toRef() } });
+        const s2 = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = p2.toRef(), .rhs = v1.toRef() } });
         try new_body.append(ctx.gpa, s2);
     }
 
-    const exit_br = try appendInst(ctx, .br, .{ .br = .{ .block_inst = outer_blk, .operand = .void_value } });
+    const exit_br = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .br, .{ .br = .{ .block_inst = outer_blk, .operand = .void_value } });
     try new_body.append(ctx.gpa, exit_br);
 
     const new_payload: u32 = @intCast(ctx.air.extra.items.len);
@@ -713,11 +668,4 @@ fn tryWidenSwapBlock(
     ctx.air_instructions.items(.data)[@backingInt(outer_blk)].ty_pl.payload = new_payload;
     ctx.air.instructions = ctx.air_instructions.slice();
     return true;
-}
-
-fn appendInst(ctx: *SwapCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
-    const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
-    try ctx.air_instructions.append(ctx.gpa, .{ .tag = tag, .data = data });
-    ctx.air.instructions = ctx.air_instructions.slice();
-    return idx;
 }

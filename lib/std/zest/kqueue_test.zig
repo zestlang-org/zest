@@ -122,7 +122,9 @@ test "Kqueue: unaligned odd user_data and multi-threaded concurrent post()" {
                 sum_keys += ev.key;
                 thread_got += 1;
             }
-            if (n == 0) std.Thread.yield() catch {};
+            if (n == 0) std.Thread.yield() catch {
+                // Retry loop continues even if yielding fails.
+            };
         }
         try testing.expectEqual(@as(usize, 16), thread_got);
         var expected_sum: usize = 0;

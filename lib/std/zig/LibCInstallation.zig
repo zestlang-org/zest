@@ -42,6 +42,12 @@ pub const FindError = error{
 };
 
 pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const std.Target) !LibCInstallation {
+    const contents = try Io.Dir.cwd().readFileAlloc(io, libc_file, allocator, .limited(std.math.maxInt(usize)));
+    defer allocator.free(contents);
+    return parseContents(allocator, contents, target, true);
+}
+
+fn parseContents(allocator: Allocator, contents: []const u8, target: *const std.Target, log_errors: bool) !LibCInstallation {
     var self: LibCInstallation = .{};
 
     const field_names = @typeInfo(LibCInstallation).@"struct".field_names;
@@ -58,9 +64,6 @@ pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const
         }
     }
 
-    const contents = try Io.Dir.cwd().readFileAlloc(io, libc_file, allocator, .limited(std.math.maxInt(usize)));
-    defer allocator.free(contents);
-
     var it = std.mem.tokenizeAny(u8, contents, "\n\r");
     while (it.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
@@ -72,6 +75,10 @@ pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const
             if (std.mem.eql(u8, name, field_name) or
                 (std.mem.eql(u8, name, "gcc_dir") and std.mem.eql(u8, field_name, "cc_dir")))
             {
+                if (found_keys[i].allocated) |prev| {
+                    allocator.free(prev);
+                    found_keys[i].allocated = null;
+                }
                 found_keys[i].found = true;
                 if (value.len == 0) {
                     @field(self, field_name) = null;
@@ -85,45 +92,45 @@ pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const
     }
     inline for (field_names, 0..) |field_name, i| {
         if (!found_keys[i].found) {
-            log.err("missing field: {s}", .{field_name});
+            if (log_errors) log.err("missing field: {s}", .{field_name});
             return error.ParseError;
         }
     }
     if (self.include_dir == null) {
-        log.err("include_dir may not be empty", .{});
+        if (log_errors) log.err("include_dir may not be empty", .{});
         return error.ParseError;
     }
     if (self.sys_include_dir == null) {
-        log.err("sys_include_dir may not be empty", .{});
+        if (log_errors) log.err("sys_include_dir may not be empty", .{});
         return error.ParseError;
     }
     if (self.crt_dir == null) {
-        log.err("crt_dir may not be empty", .{});
+        if (log_errors) log.err("crt_dir may not be empty", .{});
         return error.ParseError;
     }
 
     const os_tag = target.os.tag;
 
     if (self.cc_dir == null and (os_tag == .haiku or os_tag == .serenity or os_tag == .linux)) {
-        log.err("cc_dir may not be empty for {s}", .{@tagName(os_tag)});
+        if (log_errors) log.err("cc_dir may not be empty for {s}", .{@tagName(os_tag)});
         return error.ParseError;
     }
     if (self.msvc_lib_dir == null and os_tag == .windows and (target.abi == .msvc or target.abi == .itanium)) {
-        log.err("msvc_lib_dir may not be empty for {s}-{s}", .{
+        if (log_errors) log.err("msvc_lib_dir may not be empty for {s}-{s}", .{
             @tagName(os_tag),
             @tagName(target.abi),
         });
         return error.ParseError;
     }
     if (self.kernel32_lib_dir == null and os_tag == .windows and (target.abi == .msvc or target.abi == .itanium)) {
-        log.err("kernel32_lib_dir may not be empty for {s}-{s}", .{
+        if (log_errors) log.err("kernel32_lib_dir may not be empty for {s}-{s}", .{
             @tagName(os_tag),
             @tagName(target.abi),
         });
         return error.ParseError;
     }
     if (self.darwin_sdk_dir == null and os_tag.isDarwin()) {
-        log.err("darwin_sdk_dir may not be empty for {t}", .{os_tag});
+        if (log_errors) log.err("darwin_sdk_dir may not be empty for {t}", .{os_tag});
         return error.ParseError;
     }
 
@@ -180,10 +187,257 @@ pub const FindNativeOptions = struct {
 
     /// If enabled, will print human-friendly errors to stderr.
     verbose: bool = false,
+
+    /// Optional cache directory (typically `global_cache`) used to cache native
+    /// libc discovery across compiler invocations so repeated builds avoid
+    /// spawning `cc` subprocesses.
+    cache_dir: ?Cache.Directory = null,
 };
 
-/// Finds the default, native libc.
+/// Finds the default, native libc, consulting and populating an optional on-disk
+/// cache in `args.cache_dir` when available.
 pub fn findNative(gpa: Allocator, io: Io, args: FindNativeOptions) FindError!LibCInstallation {
+    const use_cache = args.cache_dir != null and args.environ_map.get(inf_loop_env_key) == null;
+    var cache_name_buf: [64]u8 = undefined;
+    var cache_name: ?[]const u8 = null;
+
+    if (use_cache) {
+        const cache_dir = args.cache_dir.?;
+        if (computeNativeCacheKey(gpa, io, args)) |hex_digest| {
+            const name = std.fmt.bufPrint(&cache_name_buf, "libc-native-{s}.txt", .{&hex_digest}) catch unreachable;
+            cache_name = name;
+            if (tryLoadCachedNative(gpa, io, cache_dir, name, args.target)) |cached| {
+                return cached;
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        }
+    }
+
+    const result = try findNativeUncached(gpa, io, args);
+
+    if (use_cache) {
+        if (cache_name) |name| {
+            saveCachedNative(gpa, io, args.cache_dir.?, name, result);
+        }
+    }
+
+    return result;
+}
+
+/// Computes a content-addressed cache key for native libc discovery covering the
+/// host and target triples, compiler/search environment variables, and the resolved
+/// `cc` executable's path and stat metadata (mtime, size, inode).
+fn computeNativeCacheKey(gpa: Allocator, io: Io, args: FindNativeOptions) Allocator.Error!Cache.HexDigest {
+    var h: Cache.HashHelper = .{};
+    h.addBytes("zest-libc-native-v1");
+    h.add(builtin.target.cpu.arch);
+    h.add(builtin.target.os.tag);
+    h.add(builtin.target.abi);
+
+    const triple = try args.target.zigTriple(gpa);
+    defer gpa.free(triple);
+    h.addBytes(triple);
+
+    const env_keys = [_][]const u8{
+        "CC",
+        "C_INCLUDE_PATH",
+        "CPATH",
+        "LIBRARY_PATH",
+        "PATH",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+        "SYSROOT",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "INCLUDE",
+        "LIB",
+        "NIX_CFLAGS_COMPILE",
+        "NIX_LDFLAGS",
+        "NIX_ENFORCE_NO_NATIVE",
+        "PROGRAMDATA",
+        "LOCALAPPDATA",
+        "VS140COMNTOOLS",
+    };
+    for (env_keys) |key| {
+        h.addOptionalBytes(args.environ_map.get(key));
+    }
+
+    // On POSIX hosts where `findNative` invokes `cc`, hash every non-flag, non-assignment
+    // token in `CC` (e.g. `ccache -M 5G gcc`) or default `cc` so wrapper/compiler upgrades
+    // invalidate the cache even when flags precede the underlying compiler binary.
+    if (!is_darwin and !is_windows and builtin.target.os.tag != .illumos and std.process.can_spawn) {
+        if (std.zig.EnvVar.CC.get(args.environ_map)) |cc_env| {
+            var it = std.mem.tokenizeScalar(u8, cc_env, ' ');
+            while (it.next()) |tok| {
+                if (tok.len == 0 or tok[0] == '-') continue;
+                if (std.mem.indexOfScalar(u8, tok, '=') != null) continue;
+                try hashResolvedExecutable(gpa, io, &h, tok, args.environ_map);
+            }
+        } else {
+            try hashResolvedExecutable(gpa, io, &h, "cc", args.environ_map);
+        }
+    }
+
+    return h.final();
+}
+
+/// Resolves `exe_name` directly (when it contains a path separator) or via `PATH`
+/// (treating empty `PATH` segments as `"."` per POSIX and requiring execute permission
+/// so non-executable files do not shadow real compilers), then hashes the resolved path
+/// and stat metadata (`size`, `mtime`, `inode`) into `h`.
+fn hashResolvedExecutable(
+    gpa: Allocator,
+    io: Io,
+    h: *Cache.HashHelper,
+    exe_name: []const u8,
+    environ_map: *const Environ.Map,
+) Allocator.Error!void {
+    if (std.mem.indexOfScalar(u8, exe_name, fs.path.sep) != null) {
+        if (isExecutableFile(io, exe_name)) |stat| {
+            h.addBytes(exe_name);
+            h.add(stat.size);
+            h.add(stat.mtime.nanoseconds);
+            h.add(stat.inode);
+            return;
+        }
+        h.addBytes("<unresolved>");
+        return;
+    }
+
+    const path_env = environ_map.get("PATH") orelse {
+        h.addBytes("<no-path>");
+        return;
+    };
+    var it = std.mem.splitScalar(u8, path_env, fs.path.delimiter);
+    var path_buf: std.ArrayList(u8) = .empty;
+    defer path_buf.deinit(gpa);
+    while (it.next()) |raw_entry| {
+        const dir_entry = if (raw_entry.len == 0) "." else raw_entry;
+        path_buf.clearRetainingCapacity();
+        try path_buf.ensureUnusedCapacity(gpa, dir_entry.len + 1 + exe_name.len);
+        path_buf.appendSliceAssumeCapacity(dir_entry);
+        if (dir_entry[dir_entry.len - 1] != fs.path.sep) {
+            path_buf.appendAssumeCapacity(fs.path.sep);
+        }
+        path_buf.appendSliceAssumeCapacity(exe_name);
+        if (isExecutableFile(io, path_buf.items)) |stat| {
+            h.addBytes(path_buf.items);
+            h.add(stat.size);
+            h.add(stat.mtime.nanoseconds);
+            h.add(stat.inode);
+            return;
+        }
+    }
+    h.addBytes("<unresolved>");
+}
+
+fn isExecutableFile(io: Io, path: []const u8) ?Io.File.Stat {
+    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    if (stat.kind != .file and stat.kind != .sym_link) return null;
+    Io.Dir.cwd().access(io, path, .{ .execute = true }) catch return null;
+    return stat;
+}
+
+/// Attempts to load and validate a cached native `LibCInstallation` from `cache_dir`.
+/// Returns `null` silently (without logging parse errors) on cache miss, corrupt/truncated
+/// content, or failed sentinel validation so `findNative` seamlessly falls back to probing.
+fn tryLoadCachedNative(
+    gpa: Allocator,
+    io: Io,
+    cache_dir: Cache.Directory,
+    cache_name: []const u8,
+    target: *const std.Target,
+) ?LibCInstallation {
+    const contents = cache_dir.handle.readFileAlloc(io, cache_name, gpa, .limited(64 * 1024)) catch return null;
+    defer gpa.free(contents);
+
+    var parsed = parseContents(gpa, contents, target, false) catch return null;
+    if (!validateCachedNative(parsed, io, target)) {
+        parsed.deinit(gpa);
+        return null;
+    }
+    return parsed;
+}
+
+/// Verifies that the key directories and sentinel files recorded in a cached
+/// `LibCInstallation` still exist on disk before trusting the cache entry.
+fn validateCachedNative(self: LibCInstallation, io: Io, target: *const std.Target) bool {
+    const include_sentinel = if (target.os.tag == .haiku) "posix/stdlib.h" else "stdlib.h";
+    if (!dirContainsFile(io, self.include_dir, include_sentinel)) return false;
+
+    const sys_include_sentinel = if (target.os.tag == .windows)
+        "vcruntime.h"
+    else if (target.os.tag == .haiku or target.os.tag == .serenity)
+        "errno.h"
+    else
+        "sys/errno.h";
+    if (!dirContainsFile(io, self.sys_include_dir, sys_include_sentinel)) return false;
+
+    if (target.os.tag.isDarwin()) {
+        if (!dirContainsFile(io, self.darwin_sdk_dir, "SDKSettings.json")) return false;
+    } else if (target.os.tag == .linux) {
+        const crt_sentinel = if (target.abi.isAndroid()) "crtbegin_dynamic.o" else "crt1.o";
+        if (!dirContainsFile(io, self.crt_dir, crt_sentinel)) return false;
+        if (!dirContainsFile(io, self.cc_dir, "crtbeginS.o")) return false;
+    } else if (target.os.tag == .haiku or target.os.tag == .serenity) {
+        const crt_dir = self.crt_dir orelse return false;
+        var dir = Io.Dir.cwd().openDir(io, crt_dir, .{}) catch return false;
+        dir.close(io);
+        if (!dirContainsFile(io, self.cc_dir, "crtbeginS.o")) return false;
+    } else if (target.os.tag == .windows) {
+        if (!dirContainsFile(io, self.crt_dir, "ucrt.lib")) return false;
+        if (self.msvc_lib_dir != null and !dirContainsFile(io, self.msvc_lib_dir, "vcruntime.lib")) return false;
+        if (self.kernel32_lib_dir != null and !dirContainsFile(io, self.kernel32_lib_dir, "kernel32.lib")) return false;
+    } else {
+        const crt_dir = self.crt_dir orelse return false;
+        var dir = Io.Dir.cwd().openDir(io, crt_dir, .{}) catch return false;
+        dir.close(io);
+    }
+    return true;
+}
+
+fn dirContainsFile(io: Io, opt_dir: ?[]const u8, file_name: []const u8) bool {
+    const dir_path = opt_dir orelse return false;
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch return false;
+    defer dir.close(io);
+    dir.access(io, file_name, .{}) catch return false;
+    return true;
+}
+
+/// Atomically writes a rendered `LibCInstallation` cache file via temp-file + rename
+/// so concurrent compiler workers never observe partial writes. Errors are ignored
+/// so unwritable cache directories seamlessly fall back to uncached behavior.
+fn saveCachedNative(
+    gpa: Allocator,
+    io: Io,
+    cache_dir: Cache.Directory,
+    cache_name: []const u8,
+    self: LibCInstallation,
+) void {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    self.render(&aw.writer) catch return;
+
+    var rand_int: u64 = undefined;
+    io.random(@ptrCast(&rand_int));
+    var tmp_name_buf: [96]u8 = undefined;
+    const tmp_name = std.fmt.bufPrint(&tmp_name_buf, "{s}.tmp.{x}", .{ cache_name, rand_int }) catch return;
+
+    cache_dir.handle.writeFile(io, .{
+        .sub_path = tmp_name,
+        .data = aw.written(),
+    }) catch {
+        cache_dir.handle.deleteFile(io, tmp_name) catch {};
+        return;
+    };
+
+    Io.Dir.rename(cache_dir.handle, tmp_name, cache_dir.handle, cache_name, io) catch {
+        cache_dir.handle.deleteFile(io, tmp_name) catch {};
+    };
+}
+
+fn findNativeUncached(gpa: Allocator, io: Io, args: FindNativeOptions) FindError!LibCInstallation {
     var self: LibCInstallation = .{};
 
     if (is_darwin and args.target.os.tag.isDarwin()) {
@@ -1067,4 +1321,269 @@ pub fn addToHash(opt_lci: ?*const LibCInstallation, hh: *Cache.HashHelper, abi: 
         },
         else => {},
     }
+}
+
+test "parseContents duplicate key frees prior allocation without leaking" {
+    const testing = std.testing;
+    const linux_os: std.Target.Os = .{ .tag = .linux, .version_range = .default(.x86_64, .linux, .gnu) };
+    const linux_target: std.Target = .{
+        .cpu = std.Target.Cpu.baseline(.x86_64, linux_os),
+        .os = linux_os,
+        .abi = .gnu,
+        .ofmt = .elf,
+        .dynamic_linker = .none,
+    };
+    const dup_contents =
+        \\include_dir=/old/include
+        \\include_dir=/new/include
+        \\sys_include_dir=/sys/include
+        \\cc_dir=/cc
+        \\crt_dir=/crt
+        \\msvc_lib_dir=
+        \\kernel32_lib_dir=
+        \\darwin_sdk_dir=
+        \\
+    ;
+    var parsed = try parseContents(testing.allocator, dup_contents, &linux_target, false);
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqualStrings("/new/include", parsed.include_dir.?);
+}
+
+test "validateCachedNative checks Windows vcruntime.h and Haiku cc_dir" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base_path);
+
+    // Windows layout: ucrt (stdlib.h + ucrt.lib), msvc (vcruntime.h + vcruntime.lib), um (kernel32.lib)
+    try tmp.dir.createDirPath(io, "win/ucrt_inc");
+    try tmp.dir.createDirPath(io, "win/msvc_inc");
+    try tmp.dir.createDirPath(io, "win/ucrt_lib");
+    try tmp.dir.createDirPath(io, "win/msvc_lib");
+    try tmp.dir.createDirPath(io, "win/um_lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "win/ucrt_inc/stdlib.h", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "win/msvc_inc/vcruntime.h", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "win/ucrt_lib/ucrt.lib", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "win/msvc_lib/vcruntime.lib", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "win/um_lib/kernel32.lib", .data = "" });
+
+    const win_inc = try fs.path.join(testing.allocator, &.{ base_path, "win/ucrt_inc" });
+    defer testing.allocator.free(win_inc);
+    const win_sys = try fs.path.join(testing.allocator, &.{ base_path, "win/msvc_inc" });
+    defer testing.allocator.free(win_sys);
+    const win_crt = try fs.path.join(testing.allocator, &.{ base_path, "win/ucrt_lib" });
+    defer testing.allocator.free(win_crt);
+    const win_msvc = try fs.path.join(testing.allocator, &.{ base_path, "win/msvc_lib" });
+    defer testing.allocator.free(win_msvc);
+    const win_k32 = try fs.path.join(testing.allocator, &.{ base_path, "win/um_lib" });
+    defer testing.allocator.free(win_k32);
+
+    const win_os: std.Target.Os = .{ .tag = .windows, .version_range = .{ .windows = .{ .min = .win10, .max = .win10 } } };
+    const win_target: std.Target = .{
+        .cpu = std.Target.Cpu.baseline(.x86_64, win_os),
+        .os = win_os,
+        .abi = .msvc,
+        .ofmt = .coff,
+        .dynamic_linker = .none,
+    };
+    const win_lci: LibCInstallation = .{
+        .include_dir = win_inc,
+        .sys_include_dir = win_sys,
+        .crt_dir = win_crt,
+        .msvc_lib_dir = win_msvc,
+        .kernel32_lib_dir = win_k32,
+    };
+    try testing.expect(validateCachedNative(win_lci, io, &win_target));
+    // Deleting vcruntime.h must invalidate the cached Windows installation.
+    try tmp.dir.deleteFile(io, "win/msvc_inc/vcruntime.h");
+    try testing.expect(!validateCachedNative(win_lci, io, &win_target));
+
+    // Haiku layout: posix/stdlib.h, errno.h, crt_dir, and cc_dir/crtbeginS.o
+    try tmp.dir.createDirPath(io, "haiku/inc/posix");
+    try tmp.dir.createDirPath(io, "haiku/crt");
+    try tmp.dir.createDirPath(io, "haiku/cc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "haiku/inc/posix/stdlib.h", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "haiku/inc/errno.h", .data = "" });
+    const h_inc = try fs.path.join(testing.allocator, &.{ base_path, "haiku/inc" });
+    defer testing.allocator.free(h_inc);
+    const h_crt = try fs.path.join(testing.allocator, &.{ base_path, "haiku/crt" });
+    defer testing.allocator.free(h_crt);
+    const h_cc = try fs.path.join(testing.allocator, &.{ base_path, "haiku/cc" });
+    defer testing.allocator.free(h_cc);
+
+    const haiku_os: std.Target.Os = .{ .tag = .haiku, .version_range = .{ .none = {} } };
+    const haiku_target: std.Target = .{
+        .cpu = std.Target.Cpu.baseline(.x86_64, haiku_os),
+        .os = haiku_os,
+        .abi = .gnu,
+        .ofmt = .elf,
+        .dynamic_linker = .none,
+    };
+    const haiku_lci: LibCInstallation = .{
+        .include_dir = h_inc,
+        .sys_include_dir = h_inc,
+        .crt_dir = h_crt,
+        .cc_dir = h_cc,
+    };
+    // Missing crtbeginS.o in cc_dir must fail validation.
+    try testing.expect(!validateCachedNative(haiku_lci, io, &haiku_target));
+    try tmp.dir.writeFile(io, .{ .sub_path = "haiku/cc/crtbeginS.o", .data = "" });
+    try testing.expect(validateCachedNative(haiku_lci, io, &haiku_target));
+}
+
+test "computeNativeCacheKey invalidates on Nix env vars, multi-token CC, and non-executable PATH shadow" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base_path);
+
+    const linux_os: std.Target.Os = .{ .tag = .linux, .version_range = .default(.x86_64, .linux, .gnu) };
+    const linux_target: std.Target = .{
+        .cpu = std.Target.Cpu.baseline(.x86_64, linux_os),
+        .os = linux_os,
+        .abi = .gnu,
+        .ofmt = .elf,
+        .dynamic_linker = .none,
+    };
+
+    // 1. NIX_CFLAGS_COMPILE changes cache key.
+    var env1: Environ.Map = .init(testing.allocator);
+    defer env1.deinit();
+    const k1 = try computeNativeCacheKey(testing.allocator, io, .{ .target = &linux_target, .environ_map = &env1 });
+    try env1.put("NIX_CFLAGS_COMPILE", "-isystem /nix/store/foo/include");
+    const k2 = try computeNativeCacheKey(testing.allocator, io, .{ .target = &linux_target, .environ_map = &env1 });
+    try testing.expect(!std.mem.eql(u8, &k1, &k2));
+
+    // 2. Multi-token CC with flag before compiler: `ccache -M 5G <real_cc>` must hash `<real_cc>`.
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.createDirPath(io, "bin1");
+        try tmp.dir.createDirPath(io, "bin2");
+        {
+            const f = try tmp.dir.createFile(io, "bin1/fake_wrap", .{ .permissions = .fromMode(0o755) });
+            defer f.close(io);
+            try f.writePositionalAll(io, "#!/bin/sh\n", 0);
+        }
+        {
+            const f = try tmp.dir.createFile(io, "bin1/real_cc", .{ .permissions = .fromMode(0o755) });
+            defer f.close(io);
+            try f.writePositionalAll(io, "#!/bin/sh\n# v1\n", 0);
+        }
+        const wrap_path = try fs.path.join(testing.allocator, &.{ base_path, "bin1/fake_wrap" });
+        defer testing.allocator.free(wrap_path);
+        const cc_path = try fs.path.join(testing.allocator, &.{ base_path, "bin1/real_cc" });
+        defer testing.allocator.free(cc_path);
+        const cc_val = try std.fmt.allocPrint(testing.allocator, "{s} -M 5G {s}", .{ wrap_path, cc_path });
+        defer testing.allocator.free(cc_val);
+
+        var env_cc: Environ.Map = .init(testing.allocator);
+        defer env_cc.deinit();
+        try env_cc.put("CC", cc_val);
+        const kc1 = try computeNativeCacheKey(testing.allocator, io, .{ .target = &linux_target, .environ_map = &env_cc });
+
+        // Change size of real_cc -> must invalidate key even though it is token #3 after flags!
+        {
+            const f = try tmp.dir.createFile(io, "bin1/real_cc", .{ .truncate = true, .permissions = .fromMode(0o755) });
+            defer f.close(io);
+            try f.writePositionalAll(io, "#!/bin/sh\n# v2 with larger payload size\n", 0);
+        }
+        const kc2 = try computeNativeCacheKey(testing.allocator, io, .{ .target = &linux_target, .environ_map = &env_cc });
+        try testing.expect(!std.mem.eql(u8, &kc1, &kc2));
+
+        // 3. Non-executable file earlier in PATH must NOT shadow executable cc later in PATH.
+        {
+            const f = try tmp.dir.createFile(io, "bin1/cc", .{ .permissions = .fromMode(0o644) });
+            defer f.close(io);
+            try f.writePositionalAll(io, "not executable", 0);
+        }
+        {
+            const f = try tmp.dir.createFile(io, "bin2/cc", .{ .permissions = .fromMode(0o755) });
+            defer f.close(io);
+            try f.writePositionalAll(io, "#!/bin/sh\n# exec v1\n", 0);
+        }
+        const path_val = try std.fmt.allocPrint(testing.allocator, "{s}/bin1:{s}/bin2", .{ base_path, base_path });
+        defer testing.allocator.free(path_val);
+        var env_path: Environ.Map = .init(testing.allocator);
+        defer env_path.deinit();
+        try env_path.put("PATH", path_val);
+        const kp1 = try computeNativeCacheKey(testing.allocator, io, .{ .target = &linux_target, .environ_map = &env_path });
+
+        // Modifying bin2/cc must change key (proving bin1/cc did not shadow it).
+        {
+            const f = try tmp.dir.createFile(io, "bin2/cc", .{ .truncate = true, .permissions = .fromMode(0o755) });
+            defer f.close(io);
+            try f.writePositionalAll(io, "#!/bin/sh\n# exec v2 larger\n", 0);
+        }
+        const kp2 = try computeNativeCacheKey(testing.allocator, io, .{ .target = &linux_target, .environ_map = &env_path });
+        try testing.expect(!std.mem.eql(u8, &kp1, &kp2));
+    }
+}
+
+test "tryLoadCachedNative and saveCachedNative roundtrip, corrupt recovery, and sentinel invalidation" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base_path);
+
+    try tmp.dir.createDirPath(io, "inc/sys");
+    try tmp.dir.createDirPath(io, "crt");
+    try tmp.dir.createDirPath(io, "cc");
+    try tmp.dir.createDirPath(io, "cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/stdlib.h", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inc/sys/errno.h", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "crt/crt1.o", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cc/crtbeginS.o", .data = "" });
+
+    const inc_dir = try fs.path.join(testing.allocator, &.{ base_path, "inc" });
+    defer testing.allocator.free(inc_dir);
+    const crt_dir = try fs.path.join(testing.allocator, &.{ base_path, "crt" });
+    defer testing.allocator.free(crt_dir);
+    const cc_dir = try fs.path.join(testing.allocator, &.{ base_path, "cc" });
+    defer testing.allocator.free(cc_dir);
+
+    var cache_handle = try tmp.dir.openDir(io, "cache", .{});
+    defer cache_handle.close(io);
+    const cache_dir: Cache.Directory = .{ .path = null, .handle = cache_handle };
+
+    const linux_os: std.Target.Os = .{ .tag = .linux, .version_range = .default(.x86_64, .linux, .gnu) };
+    const linux_target: std.Target = .{
+        .cpu = std.Target.Cpu.baseline(.x86_64, linux_os),
+        .os = linux_os,
+        .abi = .gnu,
+        .ofmt = .elf,
+        .dynamic_linker = .none,
+    };
+
+    // Miss on empty cache.
+    try testing.expect(tryLoadCachedNative(testing.allocator, io, cache_dir, "entry.txt", &linux_target) == null);
+
+    // Save + roundtrip hit.
+    const lci: LibCInstallation = .{
+        .include_dir = inc_dir,
+        .sys_include_dir = inc_dir,
+        .crt_dir = crt_dir,
+        .cc_dir = cc_dir,
+    };
+    saveCachedNative(testing.allocator, io, cache_dir, "entry.txt", lci);
+    var loaded = tryLoadCachedNative(testing.allocator, io, cache_dir, "entry.txt", &linux_target) orelse return error.TestUnexpectedResult;
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqualStrings(inc_dir, loaded.include_dir.?);
+    try testing.expectEqualStrings(crt_dir, loaded.crt_dir.?);
+    try testing.expectEqualStrings(cc_dir, loaded.cc_dir.?);
+
+    // Corrupt cache file returns null with zero leak.
+    try cache_handle.writeFile(io, .{ .sub_path = "corrupt.txt", .data = "include_dir=/a\ninclude_dir=/b\ngarbage\n" });
+    try testing.expect(tryLoadCachedNative(testing.allocator, io, cache_dir, "corrupt.txt", &linux_target) == null);
+
+    // Deleting sentinel invalidates cached entry.
+    try tmp.dir.deleteFile(io, "cc/crtbeginS.o");
+    try testing.expect(tryLoadCachedNative(testing.allocator, io, cache_dir, "entry.txt", &linux_target) == null);
 }

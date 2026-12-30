@@ -156,14 +156,11 @@ const DebugInfo = struct {
 
     fn declAbbrevCode(debug_info: *DebugInfo, unit: Unit.Index, entry: Entry.Index) !AbbrevCode {
         const dwarf: *Dwarf = @fieldParentPtr("debug_info", debug_info);
-        const comp = dwarf.bin_file.comp;
-        const io = comp.io;
         const unit_ptr = debug_info.section.getUnit(unit);
         const entry_ptr = unit_ptr.getEntry(entry);
         if (entry_ptr.len < AbbrevCode.decl_bytes) return .null;
         var abbrev_code_buf: [AbbrevCode.decl_bytes]u8 = undefined;
-        if (try dwarf.getFile().?.readPositionalAll(
-            io,
+        if (try dwarf.readOutputPositionalAll(
             &abbrev_code_buf,
             debug_info.section.off(dwarf) + unit_ptr.off + unit_ptr.header_len + entry_ptr.off,
         ) != abbrev_code_buf.len) return error.InputOutput;
@@ -643,10 +640,7 @@ const Unit = struct {
 
     fn move(unit: *Unit, sec: *Section, dwarf: *Dwarf, new_off: u32) UpdateError!void {
         if (unit.off == new_off) return;
-        const comp = dwarf.bin_file.comp;
-        const io = comp.io;
-        const file = dwarf.getFile().?;
-        try link.File.copyRangeAll2(io, file, file, sec.off(dwarf) + unit.off, sec.off(dwarf) + new_off, unit.len);
+        try dwarf.copyOutputRange(sec.off(dwarf) + unit.off, sec.off(dwarf) + new_off, unit.len);
         unit.off = new_off;
     }
 
@@ -676,14 +670,10 @@ const Unit = struct {
 
     fn replaceHeader(unit: *Unit, sec: *Section, dwarf: *Dwarf, contents: []const u8) UpdateError!void {
         assert(contents.len == unit.header_len);
-        const comp = dwarf.bin_file.comp;
-        const io = comp.io;
-        try dwarf.getFile().?.writePositionalAll(io, contents, sec.off(dwarf) + unit.off);
+        try dwarf.writeOutputPositionalAll(contents, sec.off(dwarf) + unit.off);
     }
 
     fn writeTrailer(unit: *Unit, sec: *Section, dwarf: *Dwarf) UpdateError!void {
-        const comp = dwarf.bin_file.comp;
-        const io = comp.io;
         const start = unit.off + unit.header_len + if (unit.last.unwrap()) |last_entry| end: {
             const last_entry_ptr = unit.getEntry(last_entry);
             break :end last_entry_ptr.off + last_entry_ptr.len;
@@ -713,7 +703,7 @@ const Unit = struct {
             assert(fw.end == extended_op_bytes + op_len_bytes);
             fw.writeByte(DW.LNE.padding) catch unreachable;
             assert(fw.end >= unit.trailer_len and fw.end <= len);
-            return dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + start);
+            return dwarf.writeOutputPositionalAll(fw.buffered(), sec.off(dwarf) + start);
         }
         var trailer_aw: Writer.Allocating = try .initCapacity(dwarf.gpa, len);
         defer trailer_aw.deinit();
@@ -773,7 +763,7 @@ const Unit = struct {
         assert(tw.end == unit.trailer_len);
         tw.splatByteAll(fill_byte, len - unit.trailer_len) catch unreachable;
         assert(tw.end == len);
-        try dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
+        try dwarf.writeOutputPositionalAll(trailer_aw.written(), sec.off(dwarf) + start);
     }
 
     fn resolveRelocs(unit: *Unit, sec: *Section, dwarf: *Dwarf) RelocError!void {
@@ -859,8 +849,6 @@ const Entry = struct {
         dwarf: *Dwarf,
     ) (UpdateError || Writer.Error)!void {
         assert(entry.len > 0);
-        const comp = dwarf.bin_file.comp;
-        const io = comp.io;
         const start = entry.off + entry.len;
         if (sec == &dwarf.debug_frame.section) {
             const len = if (entry.next.unwrap()) |next_entry|
@@ -870,11 +858,11 @@ const Entry = struct {
             var unit_len_buf: [8]u8 = undefined;
             const unit_len_bytes = unit_len_buf[0..dwarf.sectionOffsetBytes()];
             dwarf.writeInt(unit_len_bytes, len - dwarf.unitLengthBytes());
-            try dwarf.getFile().?.writePositionalAll(io, unit_len_bytes, sec.off(dwarf) + unit.off + unit.header_len + entry.off);
+            try dwarf.writeOutputPositionalAll(unit_len_bytes, sec.off(dwarf) + unit.off + unit.header_len + entry.off);
             const buf = try dwarf.gpa.alloc(u8, len - entry.len);
             defer dwarf.gpa.free(buf);
             @memset(buf, DW.CFA.nop);
-            try dwarf.getFile().?.writePositionalAll(io, buf, sec.off(dwarf) + unit.off + unit.header_len + start);
+            try dwarf.writeOutputPositionalAll(buf, sec.off(dwarf) + unit.off + unit.header_len + start);
             return;
         }
         const len = unit.getEntry(entry.next.unwrap() orelse return).off - start;
@@ -933,7 +921,7 @@ const Entry = struct {
             },
         } else assert(!sec.pad_entries_to_ideal and len == 0);
         assert(fw.end <= len);
-        try dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + unit.off + unit.header_len + start);
+        try dwarf.writeOutputPositionalAll(fw.buffered(), sec.off(dwarf) + unit.off + unit.header_len + start);
     }
 
     fn resize(
@@ -976,13 +964,11 @@ const Entry = struct {
 
     fn replace(entry_ptr: *Entry, unit: *Unit, sec: *Section, dwarf: *Dwarf, contents: []const u8) UpdateError!void {
         assert(contents.len == entry_ptr.len);
-        const comp = dwarf.bin_file.comp;
-        const io = comp.io;
-        try dwarf.getFile().?.writePositionalAll(io, contents, sec.off(dwarf) + unit.off + unit.header_len + entry_ptr.off);
+        try dwarf.writeOutputPositionalAll(contents, sec.off(dwarf) + unit.off + unit.header_len + entry_ptr.off);
         if (false) {
             const buf = try dwarf.gpa.alloc(u8, sec.len);
             defer dwarf.gpa.free(buf);
-            _ = try dwarf.getFile().?.readPositionalAll(io, buf, sec.off(dwarf));
+            _ = try dwarf.readOutputPositionalAll(buf, sec.off(dwarf));
             log.info("Section{{ .first = {}, .last = {}, .off = 0x{x}, .len = 0x{x} }}", .{
                 @backingInt(sec.first),
                 @backingInt(sec.last),
@@ -1430,8 +1416,19 @@ pub const Cfa = union(enum) {
                 try dfw.writeByte(DW.CFA.same_value);
                 try dfw.writeUleb128(regs[0]);
             },
-            .remember_state => try dfw.writeByte(DW.CFA.remember_state),
-            .restore_state => try dfw.writeByte(DW.CFA.restore_state),
+            .remember_state => {
+                // Track `wip_nav.cfi.cfa` across `remember_state`/`restore_state` so sibling
+                // shrink-wrap stubs (`cold_entry_stub`/`cold_exit_stub`) reset CFA offset
+                // accurately instead of accumulating or underflowing below 0!
+                try wip_nav.cfi_cfa_stack.append(wip_nav.dwarf.gpa, wip_nav.cfi.cfa);
+                try dfw.writeByte(DW.CFA.remember_state);
+            },
+            .restore_state => {
+                if (wip_nav.cfi_cfa_stack.pop()) |saved_cfa| {
+                    wip_nav.cfi.cfa = saved_cfa;
+                }
+                try dfw.writeByte(DW.CFA.restore_state);
+            },
             .def_cfa, .def_cfa_register, .def_cfa_offset, .adjust_cfa_offset => {
                 const reg_off: RegOff = switch (cfa) {
                     else => unreachable,
@@ -1511,6 +1508,9 @@ pub const WipNav = struct {
         loc: u32,
         cfa: Cfa.RegOff,
     },
+    /// Saved `cfi.cfa` stack paired with `DW.CFA.remember_state`/`restore_state`
+    /// (kept on `WipNav` so all existing `.cfi = undefined` initializers remain clean).
+    cfi_cfa_stack: std.ArrayList(Cfa.RegOff) = .empty,
     debug_frame: Writer.Allocating,
     debug_info: Writer.Allocating,
     debug_line: Writer.Allocating,
@@ -1519,10 +1519,137 @@ pub const WipNav = struct {
     pub fn deinit(wip_nav: *WipNav) void {
         const gpa = wip_nav.dwarf.gpa;
         if (wip_nav.func != .none) wip_nav.blocks.deinit(gpa);
+        wip_nav.cfi_cfa_stack.deinit(gpa);
         wip_nav.debug_frame.deinit();
         wip_nav.debug_info.deinit();
         wip_nav.debug_line.deinit();
         wip_nav.debug_loclists.deinit();
+    }
+
+    pub const ColdCfiOp = struct {
+        loc: u32,
+        cfa: Cfa,
+    };
+
+    /// Emits a standalone `.eh_frame` / `.debug_frame` FDE for an out-of-line cold code
+    /// fragment (`<fn>.cold` in `.text.unlikely`) owned by this function.
+    ///
+    /// Why: When a function's cold tail is split into `.text.unlikely`, the primary FDE
+    /// covers only `[func_addr, func_addr + hot_code_len)`. Emitting a dedicated FDE for
+    /// `cold_sym_index` spanning `[cold_addr, cold_addr + cold_code_size)` with the exact
+    /// entry CFA state (default CIE state for shrink-wrapped cold-entry stubs; post-prologue
+    /// CFA for non-shrink-wrapped cold tails) plus all cold-relative CFI ops keeps DWARF
+    /// unwinding (`_Unwind_RaiseException`, `_Unwind_Backtrace`, `gdb`, `perf`) exact.
+    pub fn addColdFuncFde(
+        wip_nav: *WipNav,
+        cold_sym_index: link.File.SymbolId,
+        cold_code_size: u64,
+        cfi_ops: []const ColdCfiOp,
+    ) UpdateError!void {
+        return wip_nav.addColdFuncFdeWriterError(cold_sym_index, cold_code_size, cfi_ops) catch |err| switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => |e| e,
+        };
+    }
+
+    fn addColdFuncFdeWriterError(
+        wip_nav: *WipNav,
+        cold_sym_index: link.File.SymbolId,
+        cold_code_size: u64,
+        cfi_ops: []const ColdCfiOp,
+    ) (UpdateError || Writer.Error)!void {
+        const dwarf = wip_nav.dwarf;
+        const format = switch (dwarf.debug_frame.header.format) {
+            .none => return,
+            .debug_frame, .eh_frame => |f| f,
+        };
+        const cold_entry = try dwarf.addCommonEntry(wip_nav.unit);
+        var cold_wip: WipNav = .{
+            .dwarf = dwarf,
+            .pt = wip_nav.pt,
+            .unit = wip_nav.unit,
+            .entry = cold_entry,
+            .any_children = false,
+            .func = wip_nav.func,
+            .func_sym_index = cold_sym_index,
+            .func_high_pc = 0,
+            .blocks = .empty,
+            .cfi = .{
+                .loc = 0,
+                .cfa = dwarf.debug_frame.header.initial_instructions[0].def_cfa,
+            },
+            .cfi_cfa_stack = .empty,
+            .debug_frame = .init(dwarf.gpa),
+            .debug_info = .init(dwarf.gpa),
+            .debug_line = .init(dwarf.gpa),
+            .debug_loclists = .init(dwarf.gpa),
+        };
+        defer cold_wip.deinit();
+
+        const unit = dwarf.debug_frame.section.getUnit(cold_wip.unit);
+        const entry = unit.getEntry(cold_wip.entry);
+        const dfw = &cold_wip.debug_frame.writer;
+        switch (dwarf.format) {
+            .@"32" => try dfw.writeInt(u32, undefined, dwarf.endian),
+            .@"64" => {
+                try dfw.writeInt(u32, std.math.maxInt(u32), dwarf.endian);
+                try dfw.writeInt(u64, undefined, dwarf.endian);
+            },
+        }
+        switch (format) {
+            .none => unreachable,
+            .debug_frame => {
+                try entry.cross_entry_relocs.append(dwarf.gpa, .{
+                    .source_off = @intCast(dfw.end),
+                });
+                try dfw.splatByteAll(0, dwarf.sectionOffsetBytes());
+                try cold_wip.frameAddrSym(cold_sym_index, 0);
+                try dfw.splatByteAll(undefined, @backingInt(dwarf.address_size));
+            },
+            .eh_frame => {
+                try dfw.writeInt(u32, undefined, dwarf.endian);
+                try cold_wip.frameExternalReloc(.{
+                    .source_off = @intCast(dfw.end),
+                    .target_sym = cold_sym_index,
+                });
+                try dfw.writeInt(u32, 0, dwarf.endian);
+                try dfw.writeInt(u32, undefined, dwarf.endian);
+                try dfw.writeUleb128(0);
+            },
+        }
+
+        for (cfi_ops) |op| {
+            try cold_wip.genDebugFrameWriterError(op.loc, op.cfa);
+        }
+
+        try dfw.splatByteAll(
+            DW.CFA.nop,
+            @intCast(dwarf.debug_frame.section.alignment.forward(dfw.end) - dfw.end),
+        );
+        const contents = cold_wip.debug_frame.written();
+        try dwarf.debug_frame.section.resizeEntry(cold_wip.unit, cold_wip.entry, dwarf, @intCast(contents.len));
+        const unit_after = dwarf.debug_frame.section.getUnit(cold_wip.unit);
+        const entry_after = unit_after.getEntry(cold_wip.entry);
+        const unit_len = (if (entry_after.next.unwrap()) |next_entry|
+            unit_after.getEntry(next_entry).off - entry_after.off
+        else
+            entry_after.len) - dwarf.unitLengthBytes();
+        dwarf.writeInt(contents[dwarf.unitLengthBytes() - dwarf.sectionOffsetBytes() ..][0..dwarf.sectionOffsetBytes()], unit_len);
+        switch (format) {
+            .none => unreachable,
+            .debug_frame => dwarf.writeInt(contents[dwarf.unitLengthBytes() + dwarf.sectionOffsetBytes() +
+                @backingInt(dwarf.address_size) ..][0..@backingInt(dwarf.address_size)], cold_code_size),
+            .eh_frame => {
+                std.mem.writeInt(
+                    u32,
+                    contents[dwarf.unitLengthBytes()..][0..4],
+                    unit_after.header_len + entry_after.off + dwarf.unitLengthBytes(),
+                    dwarf.endian,
+                );
+                std.mem.writeInt(u32, contents[dwarf.unitLengthBytes() + 4 + 4 ..][0..4], @intCast(cold_code_size), dwarf.endian);
+            },
+        }
+        try entry_after.replace(unit_after, &dwarf.debug_frame.section, dwarf, contents);
     }
 
     pub fn genDebugFrame(wip_nav: *WipNav, loc: u32, cfa: Cfa) UpdateError!void {
@@ -2715,10 +2842,13 @@ fn initWipNavInner(
             wip_nav.func = nav_val.toIntern();
             wip_nav.func_sym_index = sym_index;
             wip_nav.blocks = .empty;
-            if (dwarf.debug_frame.header.format != .none) wip_nav.cfi = .{
-                .loc = 0,
-                .cfa = dwarf.debug_frame.header.initial_instructions[0].def_cfa,
-            };
+            if (dwarf.debug_frame.header.format != .none) {
+                wip_nav.cfi = .{
+                    .loc = 0,
+                    .cfa = dwarf.debug_frame.header.initial_instructions[0].def_cfa,
+                };
+                wip_nav.cfi_cfa_stack.clearRetainingCapacity();
+            }
 
             switch (dwarf.debug_frame.header.format) {
                 .none => {},
@@ -2771,8 +2901,13 @@ fn initWipNavInner(
             wip_nav.func_high_pc = @intCast(diw.end);
             try diw.writeInt(u32, 0, dwarf.endian);
             const target = &mod.resolved_target.result;
+            const is_whole_cold = func.analysisUnordered(ip).branch_hint == .cold or
+                Type.fromInterned(func_type.return_type).isNoReturn(zcu);
             try diw.writeUleb128(switch (nav.resolved.?.@"align") {
-                .none => target_info.defaultFunctionAlignment(target),
+                .none => if (nav.resolved.?.@"linksection" == .none and is_whole_cold and target.ofmt == .elf)
+                    target_info.minFunctionAlignment(target)
+                else
+                    target_info.functionAlignment(target, mod.optimize_mode),
                 else => |a| a.maxStrict(target_info.minFunctionAlignment(target)),
             }.toByteUnits().?);
             try diw.writeByte(@intFromBool(decl.linkage != .normal));
@@ -4648,8 +4783,6 @@ fn optRepr(opt_child_type: Type, zcu: *const Zcu) enum { unpacked, opv_null, err
 }
 
 pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, zir_index: InternPool.TrackedInst.Index, line: u32) UpdateError!void {
-    const comp = dwarf.bin_file.comp;
-    const io = comp.io;
     const ip = &zcu.intern_pool;
 
     const inst_info = zir_index.resolveFull(ip).?;
@@ -4661,7 +4794,7 @@ pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, zir_index: InternPool.TrackedI
 
     const unit = dwarf.debug_info.section.getUnit(dwarf.getUnitIfExists(file.mod.?) orelse return);
     const entry = unit.getEntry(dwarf.decls.get(zir_index) orelse return);
-    try dwarf.getFile().?.writePositionalAll(io, &line_buf, dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + entry.off + DebugInfo.declEntryLineOff(dwarf));
+    try dwarf.writeOutputPositionalAll(&line_buf, dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + entry.off + DebugInfo.declEntryLineOff(dwarf));
 }
 
 pub fn freeNav(dwarf: *Dwarf, nav_index: InternPool.Nav.Index) void {
@@ -4698,8 +4831,6 @@ pub fn flush(dwarf: *Dwarf, pt: Zcu.PerThread) UpdateError!void {
 fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Error)!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const comp = dwarf.bin_file.comp;
-    const io = comp.io;
 
     // Update `anyerror` based on the finished global error set.
     {
@@ -4920,7 +5051,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     if (dwarf.debug_str.section.dirty) {
         const contents = dwarf.debug_str.contents.items;
         try dwarf.debug_str.section.resize(dwarf, contents.len);
-        try dwarf.getFile().?.writePositionalAll(io, contents, dwarf.debug_str.section.off(dwarf));
+        try dwarf.writeOutputPositionalAll(contents, dwarf.debug_str.section.off(dwarf));
         dwarf.debug_str.section.dirty = false;
     }
     if (dwarf.debug_line.section.dirty) {
@@ -5032,7 +5163,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     if (dwarf.debug_line_str.section.dirty) {
         const contents = dwarf.debug_line_str.contents.items;
         try dwarf.debug_line_str.section.resize(dwarf, contents.len);
-        try dwarf.getFile().?.writePositionalAll(io, contents, dwarf.debug_line_str.section.off(dwarf));
+        try dwarf.writeOutputPositionalAll(contents, dwarf.debug_line_str.section.off(dwarf));
         dwarf.debug_line_str.section.dirty = false;
     }
     if (dwarf.debug_loclists.section.dirty) {
@@ -6308,6 +6439,35 @@ fn getFile(dwarf: *Dwarf) ?Io.File {
     return dwarf.bin_file.file;
 }
 
+fn writeOutputPositionalAll(dwarf: *Dwarf, bytes: []const u8, offset: u64) UpdateError!void {
+    if (dwarf.bin_file.cast(.elf)) |elf_file| {
+        if (elf_file.mem_buf != null) {
+            return elf_file.writeOutputPositionalAll(bytes, offset);
+        }
+    }
+    try dwarf.getFile().?.writePositionalAll(dwarf.bin_file.comp.io, bytes, offset);
+}
+
+fn readOutputPositionalAll(dwarf: *Dwarf, buffer: []u8, offset: u64) UpdateError!usize {
+    if (dwarf.bin_file.cast(.elf)) |elf_file| {
+        if (elf_file.mem_buf != null) {
+            return elf_file.readOutputPositionalAll(buffer, offset);
+        }
+    }
+    return dwarf.getFile().?.readPositionalAll(dwarf.bin_file.comp.io, buffer, offset);
+}
+
+fn copyOutputRange(dwarf: *Dwarf, old_offset: u64, new_offset: u64, size: u64) UpdateError!void {
+    if (dwarf.bin_file.cast(.elf)) |elf_file| {
+        if (elf_file.mem_buf != null) {
+            return elf_file.copyOutputRange(old_offset, new_offset, size);
+        }
+    }
+    const io = dwarf.bin_file.comp.io;
+    const file = dwarf.getFile().?;
+    try link.File.copyRangeAll2(io, file, file, old_offset, new_offset, size);
+}
+
 fn constPoolUser(dwarf: *Dwarf) link.ConstPool.User {
     return switch (dwarf.bin_file.tag) {
         else => unreachable,
@@ -6356,6 +6516,15 @@ fn resolveReloc(dwarf: *Dwarf, source: u64, target: u64, size: u32) RelocError!v
     const io = comp.io;
     var buf: [8]u8 = undefined;
     dwarf.writeInt(buf[0..size], target);
+    if (dwarf.bin_file.cast(.elf)) |elf_file| {
+        if (elf_file.mem_buf != null) {
+            elf_file.writeOutputPositionalAll(buf[0..size], source) catch |err| return switch (err) {
+                error.OutOfMemory, error.Overflow => error.InputOutput,
+                else => |e| e,
+            };
+            return;
+        }
+    }
     try dwarf.getFile().?.writePositionalAll(io, buf[0..size], source);
 }
 
@@ -6391,4 +6560,63 @@ fn sleb128Bytes(value: anytype) u32 {
 const force_incremental = false;
 inline fn incremental(dwarf: Dwarf) bool {
     return force_incremental or dwarf.bin_file.comp.config.incremental;
+}
+
+test "Dwarf CFI: remember_state/restore_state preserves cfa across multiple shrink-wrap stubs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var dwarf: Dwarf = undefined;
+    dwarf.gpa = gpa;
+    dwarf.format = .@"32";
+    dwarf.endian = .little;
+    dwarf.debug_frame.header = .{
+        .format = .eh_frame,
+        .code_alignment_factor = 1,
+        .data_alignment_factor = -8,
+        .initial_instructions = &.{},
+    };
+
+    var wip_nav: WipNav = .{
+        .dwarf = &dwarf,
+        .unit = undefined,
+        .entry = undefined,
+        .any_children = false,
+        .func = @fromBackingInt(1),
+        .func_sym_index = undefined,
+        .func_high_pc = 0,
+        .blocks = .empty,
+        .cfi = .{ .loc = 0, .cfa = .{ .reg = 7, .off = 8 } },
+        .debug_frame = .init(gpa),
+        .debug_info = .init(gpa),
+        .debug_line = .init(gpa),
+        .debug_loclists = .init(gpa),
+    };
+    defer wip_nav.deinit();
+
+    // Simulate 2 cold_entry_stubs (8 -> 24, restored to 8, then 8 -> 24).
+    try wip_nav.genDebugFrame(0, .remember_state);
+    try wip_nav.genDebugFrame(1, .{ .adjust_cfa_offset = 8 });
+    try wip_nav.genDebugFrame(2, .{ .adjust_cfa_offset = 8 });
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(3, .restore_state);
+    try testing.expectEqual(@as(i64, 8), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(4, .{ .adjust_cfa_offset = 8 });
+    try wip_nav.genDebugFrame(5, .{ .adjust_cfa_offset = 8 });
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+
+    // Simulate 2 cold_exit_stubs (24 -> 8, restored to 24, then 24 -> 8 — NEVER underflows to -8!).
+    try wip_nav.genDebugFrame(6, .remember_state);
+    try wip_nav.genDebugFrame(7, .{ .adjust_cfa_offset = -8 });
+    try wip_nav.genDebugFrame(8, .{ .adjust_cfa_offset = -8 });
+    try testing.expectEqual(@as(i64, 8), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(9, .restore_state);
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(10, .remember_state);
+    try wip_nav.genDebugFrame(11, .{ .adjust_cfa_offset = -8 });
+    try wip_nav.genDebugFrame(12, .{ .adjust_cfa_offset = -8 });
+    try testing.expectEqual(@as(i64, 8), wip_nav.cfi.cfa.off);
+    try wip_nav.genDebugFrame(13, .restore_state);
+    try testing.expectEqual(@as(i64, 24), wip_nav.cfi.cfa.off);
+    try testing.expectEqual(@as(usize, 0), wip_nav.cfi_cfa_stack.items.len);
 }

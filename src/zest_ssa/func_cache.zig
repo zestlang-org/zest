@@ -24,9 +24,9 @@
 //! exact symbol references back into the deserialized MIR.
 //!
 //! ## Wire formats (little-endian, ABI-independent across Debug/Release compiler builds)
-//! - x86_64 (`CACHE_MAGIC = "ZESTSSA1"`, 64-byte header):
+//! - x86_64 (`CACHE_MAGIC = "ZESTSSA1"`, 68-byte header):
 //!   ```
-//!   Header (64 bytes):
+//!   Header (68 bytes):
 //!     [0..8]   magic:             [8]u8 = "ZESTSSA1"
 //!     [8..12]  format_version:    u32   = CACHE_FORMAT_VERSION
 //!     [12..16] total_stack_bytes: u32
@@ -34,7 +34,8 @@
 //!     [20..24] extra_count:       u32
 //!     [24..28] table_count:       u32
 //!     [28..32] patch_count:       u32
-//!     [32..64] payload_blake3:    [32]u8  (BLAKE3 over header[0..32] ++ payload)
+//!     [32..36] cold_split_idx:    u32   (0xFFFF_FFFF when null)
+//!     [36..68] payload_blake3:    [32]u8  (BLAKE3 over header[0..36] ++ payload)
 //!   ```
 //! - AArch64 (`CACHE_A64_MAGIC = "ZESTSA64"`, 84-byte header):
 //!   ```
@@ -83,8 +84,8 @@ pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 pub const CACHE_A64_MAGIC: [8]u8 = "ZESTSA64".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 23;
-pub const HEADER_SIZE: usize = 64;
+pub const CACHE_FORMAT_VERSION: u32 = 66;
+pub const HEADER_SIZE: usize = 68;
 pub const A64_HEADER_SIZE: usize = 84;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
 pub const SYM_PATCH_WIRE_SIZE: usize = 12;
@@ -142,13 +143,53 @@ pub const IselFlags = struct {
     has_popcnt: bool,
     has_ssse3: bool,
     has_sse4_1: bool,
+    has_sse4_2: bool = false,
+    has_crc32: bool = false,
     has_avx: bool,
     has_avx2: bool,
     has_fma: bool,
+    has_f16c: bool = false,
+    has_pclmul: bool = false,
+    has_aes: bool = false,
+    has_vaes: bool = false,
+    has_sha: bool = false,
+    has_prfchw: bool = false,
+    has_avx512f: bool = false,
+    has_avx512vl: bool = false,
+    has_avx512bw: bool = false,
+    has_avx512dq: bool = false,
+    has_avx512vbmi: bool = false,
+    has_avx512vbmi2: bool = false,
+    has_avx512vnni: bool = false,
+    has_avx512vpopcntdq: bool = false,
+    has_avx512bitalg: bool = false,
     needs_stack_probe: bool,
+    allow_direct_sym_pc32: bool = false,
     allow_abs_sym_sib: bool = false,
     use_sysv_auto_regs: bool = false,
     has_sse2: bool = true,
+    c_abi_is_win64: bool = false,
+    omit_frame_pointer: bool = false,
+    has_movbe: bool = false,
+    has_fsrm: bool = false,
+    has_fast_shld_imm: bool = false,
+};
+
+/// AArch64-specific instruction-selection and emitter feature flags hashed into the BLAKE3 key.
+/// Mirrors `arch/aarch64/isel.zig:IselOptions` 1:1 while keeping `func_cache.zig` decoupled
+/// from backend modules so standalone unit tests compile in milliseconds.
+pub const A64IselFlags = struct {
+    any_error_tracing: bool = false,
+    has_neon: bool = true,
+    has_lse: bool = false,
+    has_rcpc: bool = false,
+    has_rcpc_immo: bool = false,
+    has_crc: bool = false,
+    has_dotprod: bool = false,
+    has_cssc: bool = false,
+    has_mops: bool = false,
+    has_sha3: bool = false,
+    has_fp16: bool = false,
 };
 
 /// All compilation and target parameters that influence ZestSSA passes after `lower_air`.
@@ -161,6 +202,7 @@ pub const CacheConfig = struct {
     optimize_mode: std.builtin.OptimizeMode,
     pic: bool,
     strip: bool,
+    omit_frame_pointer: bool = false,
     any_error_tracing: bool,
     allow_jump_table: bool,
     use_rethunk: bool = false,
@@ -178,12 +220,18 @@ pub const CacheConfig = struct {
     cpu_features: std.Target.Cpu.Feature.Set,
     vec_cfg: vec_loop.VecConfig,
     isel_opts: IselFlags,
+    /// AArch64-specific ISel/emitter feature flags (defaulted for x86_64 callers).
+    a64_isel_opts: A64IselFlags = .{},
+    /// Optional per-UAV immutable byte-array contents (parallel to `func.uavs`) so
+    /// constant-index UAV folding cannot collide two functions with differing literals.
+    uav_bytes: []const ?[]const u8 = &.{},
 };
 
 comptime {
-    // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
-    assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
-    assert(@typeInfo(IselFlags).@"struct".field_names.len == 14);
+    // Guard against silently omitting newly added VecConfig, IselFlags, or A64IselFlags fields from computeKey.
+    assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 24);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 37);
+    assert(@typeInfo(A64IselFlags).@"struct".field_names.len == 11);
 }
 
 /// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
@@ -240,6 +288,9 @@ pub const SymPatch = struct {
 /// padding bytes.
 pub const CachedMirBlob = struct {
     total_stack_bytes: u32,
+    /// Optional MIR instruction index starting a strictly cold tail suffix for ELF
+    /// `.text.unlikely` out-of-line splitting (`null` when unsplit).
+    cold_split_idx: ?u32 = null,
     tags: []u8,
     ops: []u8,
     /// Fixed 8-byte little-endian normalized `Mir.Inst.Data` per instruction.
@@ -310,6 +361,40 @@ pub const KeyResult = struct {
     }
 };
 
+/// Strips leading module prefixes (`foo.bar.`) and trailing compiler specialization suffixes
+/// (`__anon_...`, `__func_...`) to match `compiler_rt`'s `memcpy`/`memset` implementations so
+/// ISel never emits a recursive self-call and `computeKey` keys the guard accurately.
+fn matchSelfHelper(name: []const u8, targets: []const []const u8) bool {
+    const after_dot = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
+    const base = if (std.mem.indexOf(u8, after_dot, "__anon_")) |du|
+        after_dot[0..du]
+    else if (std.mem.indexOf(u8, after_dot, "__func_")) |du|
+        after_dot[0..du]
+    else
+        after_dot;
+    for (targets) |t| {
+        if (std.mem.eql(u8, base, t)) return true;
+    }
+    return false;
+}
+
+/// Returns true when `name` identifies `compiler_rt`'s own `memcpy` implementation.
+pub fn isMemcpySelfName(name: []const u8) bool {
+    return matchSelfHelper(name, &.{ "memcpy", "__memcpy", "memcpySmall", "memcpyFast" });
+}
+
+/// Returns true when `name` identifies `compiler_rt`'s own `memset` implementation.
+pub fn isMemsetSelfName(name: []const u8) bool {
+    return matchSelfHelper(name, &.{
+        "memset",
+        "__memset",
+        "fastMemset",
+        "smallMemset",
+        "shortMemset",
+        "memsetSmallPowerOf2",
+    });
+}
+
 /// Computes the deterministic BLAKE3 cache key for `(func, config)` and populates a
 /// `NavTable` mapping the current compilation's raw `Nav.Index` IDs to dense local IDs.
 ///
@@ -335,6 +420,7 @@ pub fn computeKey(
     hashU8(&h, @backingInt(config.optimize_mode));
     hashBool(&h, config.pic);
     hashBool(&h, config.strip);
+    hashBool(&h, config.omit_frame_pointer);
     hashBool(&h, config.any_error_tracing);
     hashBool(&h, config.allow_jump_table);
     hashBool(&h, config.use_rethunk);
@@ -351,13 +437,28 @@ pub fn computeKey(
     }
     hashU32(&h, config.vec_cfg.vec_bytes);
     hashU32(&h, config.vec_cfg.unroll_factor);
+    hashU32(&h, config.vec_cfg.store_map_max_unroll);
     hashBool(&h, config.vec_cfg.has_int_mul_i16);
     hashBool(&h, config.vec_cfg.has_int_mul_i32);
+    hashBool(&h, config.vec_cfg.has_int_mul_i64);
     hashBool(&h, config.vec_cfg.has_float_vec);
     hashBool(&h, config.vec_cfg.has_int_minmax);
+    hashBool(&h, config.vec_cfg.has_int_minmax_i64);
     hashBool(&h, config.vec_cfg.has_load_ext);
     hashBool(&h, config.vec_cfg.has_fma);
     hashBool(&h, config.vec_cfg.has_vselect);
+    hashBool(&h, config.vec_cfg.has_vshift);
+    hashBool(&h, config.vec_cfg.has_vshift_sra_i64);
+    hashBool(&h, config.vec_cfg.has_store_trunc);
+    hashBool(&h, config.vec_cfg.has_vrev);
+    hashBool(&h, config.vec_cfg.has_vinterleave);
+    hashBool(&h, config.vec_cfg.has_float_div_sqrt);
+    hashBool(&h, config.vec_cfg.has_vec_dsp);
+    hashBool(&h, config.vec_cfg.has_vec_popcnt_dq);
+    hashBool(&h, config.vec_cfg.has_vec_popcnt_bw);
+    hashBool(&h, config.vec_cfg.has_avx512vnni);
+    hashBool(&h, config.vec_cfg.has_dotprod);
+    hashBool(&h, config.vec_cfg.has_sat_arith);
     hashBool(&h, config.isel_opts.any_error_tracing);
     hashBool(&h, config.isel_opts.has_lzcnt);
     hashBool(&h, config.isel_opts.has_bmi);
@@ -365,21 +466,60 @@ pub fn computeKey(
     hashBool(&h, config.isel_opts.has_popcnt);
     hashBool(&h, config.isel_opts.has_ssse3);
     hashBool(&h, config.isel_opts.has_sse4_1);
+    hashBool(&h, config.isel_opts.has_sse4_2);
+    hashBool(&h, config.isel_opts.has_crc32);
     hashBool(&h, config.isel_opts.has_avx);
     hashBool(&h, config.isel_opts.has_avx2);
     hashBool(&h, config.isel_opts.has_fma);
+    hashBool(&h, config.isel_opts.has_f16c);
+    hashBool(&h, config.isel_opts.has_pclmul);
+    hashBool(&h, config.isel_opts.has_aes);
+    hashBool(&h, config.isel_opts.has_vaes);
+    hashBool(&h, config.isel_opts.has_sha);
+    hashBool(&h, config.isel_opts.has_prfchw);
+    hashBool(&h, config.isel_opts.has_avx512f);
+    hashBool(&h, config.isel_opts.has_avx512vl);
+    hashBool(&h, config.isel_opts.has_avx512bw);
+    hashBool(&h, config.isel_opts.has_avx512dq);
+    hashBool(&h, config.isel_opts.has_avx512vbmi);
+    hashBool(&h, config.isel_opts.has_avx512vbmi2);
+    hashBool(&h, config.isel_opts.has_avx512vnni);
+    hashBool(&h, config.isel_opts.has_avx512vpopcntdq);
+    hashBool(&h, config.isel_opts.has_avx512bitalg);
     hashBool(&h, config.isel_opts.needs_stack_probe);
+    hashBool(&h, config.isel_opts.allow_direct_sym_pc32);
     hashBool(&h, config.isel_opts.allow_abs_sym_sib);
     hashBool(&h, config.isel_opts.use_sysv_auto_regs);
     hashBool(&h, config.isel_opts.has_sse2);
+    hashBool(&h, config.isel_opts.c_abi_is_win64);
+    hashBool(&h, config.isel_opts.omit_frame_pointer);
+    hashBool(&h, config.isel_opts.has_movbe);
+    hashBool(&h, config.isel_opts.has_fsrm);
+    hashBool(&h, config.isel_opts.has_fast_shld_imm);
+    hashBool(&h, config.a64_isel_opts.any_error_tracing);
+    hashBool(&h, config.a64_isel_opts.has_neon);
+    hashBool(&h, config.a64_isel_opts.has_lse);
+    hashBool(&h, config.a64_isel_opts.has_rcpc);
+    hashBool(&h, config.a64_isel_opts.has_rcpc_immo);
+    hashBool(&h, config.a64_isel_opts.has_crc);
+    hashBool(&h, config.a64_isel_opts.has_dotprod);
+    hashBool(&h, config.a64_isel_opts.has_cssc);
+    hashBool(&h, config.a64_isel_opts.has_mops);
+    hashBool(&h, config.a64_isel_opts.has_sha3);
+    hashBool(&h, config.a64_isel_opts.has_fp16);
 
-    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed so
-    //    structurally identical monomorphized generics can share a cache entry).
+    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed in general
+    //    so structurally identical monomorphized generics can share a cache entry; only the
+    //    `compiler_rt` self-recursion guard bits are hashed so `memcpy`/`fastMemset` never
+    //    collide with ordinary user functions).
+    hashBool(&h, isMemcpySelfName(func.name));
+    hashBool(&h, isMemsetSelfName(func.name));
     hashU8(&h, func.target.ptr_bits);
     hashU8(&h, @backingInt(func.target.endian));
     hashU8(&h, @backingInt(func.abi_cc));
     hashBool(&h, func.zest_verified);
     hashBool(&h, func.a64_sret);
+    hashBool(&h, func.calls_returns_twice);
     hashU64(&h, func.param_const_ro_mask);
     hashU64(&h, func.param_mut_noalias_mask);
     for (func.param_deref) |pd| {
@@ -411,6 +551,16 @@ pub fn computeKey(
     // NOT hashed because they shift across compilations; only counts and `lazy_sym.kind`
     // affect emitted MIR, and cache hits re-materialize the current compilation's exact IDs.
     hashU32(&h, @intCast(func.uavs.items.len));
+    hashU32(&h, @intCast(config.uav_bytes.len));
+    for (config.uav_bytes) |opt_b| {
+        if (opt_b) |bytes| {
+            hashBool(&h, true);
+            hashU32(&h, @intCast(bytes.len));
+            h.update(bytes);
+        } else {
+            hashBool(&h, false);
+        }
+    }
     hashU32(&h, @intCast(func.lazy_syms.items.len));
     for (func.lazy_syms.items) |ls| {
         hashU8(&h, ls.kind);
@@ -423,9 +573,10 @@ pub fn computeKey(
     hashU32(&h, func.call_stack_bytes);
     hashU16(&h, func.call_stack_align);
 
-    // 4. Blocks (params + instruction order).
+    // 4. Blocks (coldness + params + instruction order).
     hashU32(&h, @intCast(func.blocks.items.len));
     for (func.blocks.items) |blk| {
+        hashBool(&h, blk.is_cold);
         hashU32(&h, @intCast(blk.params.items.len));
         for (blk.params.items) |pid| hashU32(&h, @backingInt(pid));
         hashU32(&h, @intCast(blk.insts.items.len));
@@ -446,7 +597,7 @@ pub fn computeKey(
         hashU32(&h, @backingInt(inst.block));
 
         switch (inst.op) {
-            .undef, .vzero, .trap, .unreach, .ret_addr, .a64_isb => {},
+            .undef, .vzero, .trap, .unreach, .ret_addr, .compiler_barrier, .a64_isb => {},
             .iconst, .fconst => hashU64(&h, inst.data.imm64),
             .block_param, .arg_addr, .call_arg_addr => hashU32(&h, inst.data.param_index),
             .stack_addr => {
@@ -511,6 +662,7 @@ pub fn computeKey(
             .fmin,
             .fmax,
             .gpu_pack_f16x2,
+            .x86_crc32,
             => {
                 hashU32(&h, @backingInt(inst.data.bin.a));
                 hashU32(&h, @backingInt(inst.data.bin.b));
@@ -546,13 +698,15 @@ pub fn computeKey(
             .float_to_int_u,
             .float_cast,
             .f16_to_f32,
+            .f32_to_f16,
+            .float_to_f16,
             .ptr_to_int,
             .int_to_ptr,
             .call_ret2,
             => {
                 hashU32(&h, @backingInt(inst.data.un.a));
             },
-            .fma, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
+            .fma, .gpu_pk_fma_f16, .a64_sha256su1, .a64_sha256h, .a64_sha256h2 => {
                 hashU32(&h, @backingInt(inst.data.fma.a));
                 hashU32(&h, @backingInt(inst.data.fma.b));
                 hashU32(&h, @backingInt(inst.data.fma.c));
@@ -566,6 +720,34 @@ pub fn computeKey(
                 hashU8(&h, @backingInt(inst.data.vbin.elem));
                 hashU32(&h, @backingInt(inst.data.vbin.a));
                 hashU32(&h, @backingInt(inst.data.vbin.b));
+            },
+            .vun => {
+                hashU8(&h, @backingInt(inst.data.vun.op));
+                hashU8(&h, @backingInt(inst.data.vun.elem));
+                hashU32(&h, @backingInt(inst.data.vun.a));
+            },
+            .valignr, .x86_pclmulqdq => {
+                hashU8(&h, inst.data.valignr.imm);
+                hashU32(&h, @backingInt(inst.data.valignr.a));
+                hashU32(&h, @backingInt(inst.data.valignr.b));
+            },
+            .x86_aes => {
+                hashU8(&h, @backingInt(inst.data.x86_aes.op));
+                hashU8(&h, inst.data.x86_aes.imm);
+                hashU32(&h, @backingInt(inst.data.x86_aes.a));
+                hashU32(&h, @backingInt(inst.data.x86_aes.b));
+            },
+            .x86_sha256 => {
+                hashU8(&h, @backingInt(inst.data.x86_sha256.op));
+                hashU32(&h, @backingInt(inst.data.x86_sha256.a));
+                hashU32(&h, @backingInt(inst.data.x86_sha256.b));
+                hashU32(&h, @backingInt(inst.data.x86_sha256.c));
+            },
+            .prefetch => {
+                hashU32(&h, @backingInt(inst.data.prefetch.ptr));
+                hashU8(&h, inst.data.prefetch.rw);
+                hashU8(&h, inst.data.prefetch.locality);
+                hashU8(&h, inst.data.prefetch.cache);
             },
             .vreduce => {
                 hashU8(&h, @backingInt(inst.data.vred.op));
@@ -591,11 +773,22 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.vload_ext.ptr));
                 hashI32(&h, inst.data.vload_ext.off);
             },
-            .vfma => {
+            .vfma, .vdp => {
                 hashU8(&h, @backingInt(inst.data.vfma.elem));
                 hashU32(&h, @backingInt(inst.data.vfma.a));
                 hashU32(&h, @backingInt(inst.data.vfma.b));
                 hashU32(&h, @backingInt(inst.data.vfma.c));
+            },
+            .vdot => {
+                hashBool(&h, inst.data.vdot.signed);
+                hashU32(&h, @backingInt(inst.data.vdot.a));
+                hashU32(&h, @backingInt(inst.data.vdot.b));
+                hashU32(&h, @backingInt(inst.data.vdot.acc));
+            },
+            .a64_crc32 => {
+                hashBool(&h, inst.data.crc32.castagnoli);
+                hashU32(&h, @backingInt(inst.data.crc32.a));
+                hashU32(&h, @backingInt(inst.data.crc32.b));
             },
             .vcmp => {
                 hashU8(&h, @backingInt(inst.data.vcmp.elem));
@@ -623,6 +816,32 @@ pub fn computeKey(
                 hashU8(&h, @backingInt(vs.elem));
                 hashU8(&h, vs.amt);
                 hashU32(&h, @backingInt(vs.a));
+            },
+            .vshift => {
+                const vs = inst.data.vshift;
+                hashU8(&h, @backingInt(vs.op));
+                hashU8(&h, @backingInt(vs.elem));
+                hashBool(&h, vs.per_lane);
+                hashU32(&h, @backingInt(vs.a));
+                hashU32(&h, @backingInt(vs.cnt));
+            },
+            .vstore_trunc => {
+                const vt = inst.data.vstore_trunc;
+                hashU8(&h, @backingInt(vt.src_elem));
+                hashU8(&h, @backingInt(vt.dst_elem));
+                hashU16(&h, @bitCast(vt.flags));
+                hashU32(&h, @backingInt(vt.ptr));
+                hashU32(&h, @backingInt(vt.val));
+                hashI32(&h, vt.off);
+            },
+            .vrev => {
+                hashU8(&h, @backingInt(inst.data.vrev.elem));
+                hashU32(&h, @backingInt(inst.data.vrev.a));
+            },
+            .vinterleave_lo, .vinterleave_hi => {
+                hashU8(&h, @backingInt(inst.data.vinterleave.elem));
+                hashU32(&h, @backingInt(inst.data.vinterleave.a));
+                hashU32(&h, @backingInt(inst.data.vinterleave.b));
             },
             .icmp => {
                 hashU8(&h, @backingInt(inst.data.icmp.cond));
@@ -707,8 +926,8 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
-                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
-                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
+                hashU8(&h, @bitCast(inst.data.call.flags));
+                hashU8(&h, @backingInt(inst.data.call.sysv_varargs_fp_count));
             },
             .call_indirect => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
@@ -717,8 +936,8 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
-                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
-                hashU8(&h, @intFromBool(inst.data.call.is_a64_sret));
+                hashU8(&h, @bitCast(inst.data.call.flags));
+                hashU8(&h, @backingInt(inst.data.call.sysv_varargs_fp_count));
             },
             .jmp => {
                 hashU32(&h, @backingInt(inst.data.jmp.target));
@@ -800,9 +1019,9 @@ pub fn serialize(gpa: Allocator, blob: *const CachedMirBlob) Allocator.Error![]u
     }
     assert(off == total_len);
 
-    // Write header fields [0..32] first so the BLAKE3 checksum covers BOTH header metadata
-    // (total_stack_bytes and all counts) and payload bytes, preventing header tampering or
-    // length-preserving count swaps.
+    // Write header fields [0..36] first so the BLAKE3 checksum covers BOTH header metadata
+    // (total_stack_bytes, all counts, and cold_split_idx) and payload bytes, preventing header
+    // tampering or length-preserving count swaps.
     @memcpy(buf[0..8], &CACHE_MAGIC);
     std.mem.writeInt(u32, buf[8..12], CACHE_FORMAT_VERSION, .little);
     std.mem.writeInt(u32, buf[12..16], blob.total_stack_bytes, .little);
@@ -810,13 +1029,14 @@ pub fn serialize(gpa: Allocator, blob: *const CachedMirBlob) Allocator.Error![]u
     std.mem.writeInt(u32, buf[20..24], @intCast(extra_count), .little);
     std.mem.writeInt(u32, buf[24..28], @intCast(table_count), .little);
     std.mem.writeInt(u32, buf[28..32], @intCast(patch_count), .little);
+    std.mem.writeInt(u32, buf[32..36], blob.cold_split_idx orelse std.math.maxInt(u32), .little);
 
     var integrity_hash: [32]u8 = undefined;
     var bh = Blake3.init(.{});
-    bh.update(buf[0..32]);
+    bh.update(buf[0..36]);
     bh.update(buf[HEADER_SIZE..]);
     bh.final(&integrity_hash);
-    @memcpy(buf[32..64], &integrity_hash);
+    @memcpy(buf[36..68], &integrity_hash);
 
     return buf;
 }
@@ -841,16 +1061,21 @@ pub fn deserialize(
     const extra_count: usize = std.mem.readInt(u32, bytes[20..24], .little);
     const table_count: usize = std.mem.readInt(u32, bytes[24..28], .little);
     const patch_count: usize = std.mem.readInt(u32, bytes[28..32], .little);
+    const raw_cold_split = std.mem.readInt(u32, bytes[32..36], .little);
+    const cold_split_idx: ?u32 = if (raw_cold_split == std.math.maxInt(u32)) null else blk: {
+        if (raw_cold_split == 0 or raw_cold_split >= inst_count) return null;
+        break :blk raw_cold_split;
+    };
 
     const expected_payload = checkedPayloadLen(inst_count, extra_count, table_count, patch_count) orelse return null;
     if (bytes.len - HEADER_SIZE != expected_payload) return null;
 
     var actual_hash: [32]u8 = undefined;
     var bh = Blake3.init(.{});
-    bh.update(bytes[0..32]);
+    bh.update(bytes[0..36]);
     bh.update(bytes[HEADER_SIZE..]);
     bh.final(&actual_hash);
-    if (!std.mem.eql(u8, &actual_hash, bytes[32..64])) return null;
+    if (!std.mem.eql(u8, &actual_hash, bytes[36..68])) return null;
 
     const tags = try gpa.alloc(u8, inst_count);
     errdefer gpa.free(tags);
@@ -923,6 +1148,7 @@ pub fn deserialize(
 
     return .{
         .total_stack_bytes = total_stack_bytes,
+        .cold_split_idx = cold_split_idx,
         .tags = tags,
         .ops = ops,
         .data = data,

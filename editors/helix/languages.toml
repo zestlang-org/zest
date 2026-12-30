@@ -1,9 +1,33 @@
-# Zest language configuration for Helix (~/.config/helix/languages.toml)
+# Zest 0.4 language configuration for Helix (~/.config/helix/languages.toml)
 #
-# Copy the sections below into your Helix `languages.toml` to enable:
-# - `.zest` file recognition with Zig Tree-sitter highlighting
-# - Built-in `zest lsp` diagnostics, completions (`interface`, `std.zest`), inlay hints, hover, go-to-definition, symbols, and quick-fixes
+# Setup:
+# 1. Copy the sections below into `~/.config/helix/languages.toml`.
+# 2. Copy `editors/helix/runtime/queries/zest/highlights.scm` into
+#    `~/.config/helix/runtime/queries/zest/highlights.scm` (uses `; inherits: zig`
+#    so Helix highlights `.zest` buffers with the Zig Tree-sitter grammar plus
+#    Zest's `interface` and `Self` rules — without this file, Helix reports
+#    missing highlight queries for the `zest` language).
+#
+# This enables:
+# - `.zest` file recognition with Zig Tree-sitter highlighting + Zest queries
+# - Built-in `zest lsp` (0.4.0) capabilities:
+#     * live diagnostics and quick-fixes (code actions)
+#     * completions (`interface`, `std.zest.*`, `std.zest.gpu.*`)
+#     * hover, go-to-definition, document symbols
+#     * references (`gr`) and workspace rename (`<space>r`)
+#     * signature-help (parameter hints while typing calls)
+#     * inlay-hints (Core `.zest` ownership badges: Owner, Linear, View)
+#     * semantic-tokens (`interface`, `owner`, `view`, `gpu`)
 # - Canonical formatting via `zest fmt --stdin`
+#
+# Recommended ~/.config/helix/config.toml snippet for Zest 0.4 inlay hints & signature help:
+#   [editor.lsp]
+#   display-inlay-hints = true
+#   display-signature-help-docs = true
+#
+# Tip: Inspect or generate API documentation from Helix with `zest doc`:
+#   :sh zest doc std.zest.SlotMap
+#   :sh zest doc --emit-md --out docs/reference/api
 
 [language-server.zest-lsp]
 command = "zest"

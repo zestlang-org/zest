@@ -17,7 +17,9 @@ const Air = @import("../Air.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
 
+const air_rewrite = @import("air_rewrite.zig");
 const air_walk = @import("air_walk.zig");
+const fold = @import("fold.zig");
 
 const ShortCircuitCtx = struct {
     pt: Zcu.PerThread,
@@ -88,7 +90,7 @@ pub fn lowerShortCircuitBranches(pt: Zcu.PerThread, air: *Air) Allocator.Error!v
     defer gpa.free(use_counts);
     @memset(use_counts, 0);
 
-    countUsesBody(zcu, air, air.getMainBody(), use_counts);
+    air_rewrite.countUsesBody(zcu, air, air.getMainBody(), use_counts);
 
     var ctx: ShortCircuitCtx = .{
         .pt = pt,
@@ -112,49 +114,8 @@ pub fn lowerShortCircuitBranches(pt: Zcu.PerThread, air: *Air) Allocator.Error!v
     try rewriteBody(&ctx, main_body_copy, &new_main);
 
     if (ctx.changed) {
-        const new_payload = try appendBlockExtra(&ctx, new_main.items);
+        const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, new_main.items);
         ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
-    }
-}
-
-const UseCountCtx = struct {
-    use_counts: []u32,
-};
-
-fn countOperandUse(u: *UseCountCtx, ref: *Air.Inst.Ref) void {
-    if (ref.toIndexAllowNone()) |idx| {
-        const raw = @backingInt(idx);
-        if (raw < u.use_counts.len) {
-            u.use_counts[raw] += 1;
-        }
-    }
-}
-
-fn countUsesBody(zcu: *const Zcu, air: *Air, body: []const Air.Inst.Index, use_counts: []u32) void {
-    var u: UseCountCtx = .{ .use_counts = use_counts };
-    const tags = air.instructions.items(.tag);
-    for (body) |inst| {
-        air_walk.forEachOperandAir(zcu, air, inst, &u, countOperandUse);
-        switch (tags[@backingInt(inst)]) {
-            .block, .loop => countUsesBody(zcu, air, air.unwrapBlock(inst).body, use_counts),
-            .dbg_inline_block => countUsesBody(zcu, air, air.unwrapDbgBlock(inst).body, use_counts),
-            .@"try", .try_cold => countUsesBody(zcu, air, air.unwrapTry(inst).else_body, use_counts),
-            .try_ptr, .try_ptr_cold => countUsesBody(zcu, air, air.unwrapTryPtr(inst).else_body, use_counts),
-            .cond_br => {
-                const cb = air.unwrapCondBr(inst);
-                countUsesBody(zcu, air, cb.then_body, use_counts);
-                countUsesBody(zcu, air, cb.else_body, use_counts);
-            },
-            .switch_br, .loop_switch_br => {
-                const sw = air.unwrapSwitch(inst);
-                var it = sw.iterateCases();
-                while (it.next()) |case| {
-                    countUsesBody(zcu, air, case.body, use_counts);
-                }
-                countUsesBody(zcu, air, it.elseBody(), use_counts);
-            },
-            else => {},
-        }
     }
 }
 
@@ -190,16 +151,12 @@ fn countBrsTargeting(air: *const Air, body: []const Air.Inst.Index, target: Air.
     return count;
 }
 
-fn isDbgOnly(tag: Air.Inst.Tag) bool {
-    return tag == .dbg_stmt or tag == .dbg_empty_stmt;
-}
-
 /// Returns the index of the last non-debug instruction in `slice`, or `null` if none.
 fn findLastNonDbg(tags: []const Air.Inst.Tag, slice: []const Air.Inst.Index) ?usize {
     var i = slice.len;
     while (i > 0) {
         i -= 1;
-        if (!isDbgOnly(tags[@backingInt(slice[i])])) return i;
+        if (!air_rewrite.isDbgOnly(tags[@backingInt(slice[i])])) return i;
     }
     return null;
 }
@@ -210,7 +167,7 @@ fn onlyTrailingInst(tags: []const Air.Inst.Tag, slice: []const Air.Inst.Index) ?
     if (slice.len == 0) return null;
     const last = slice[slice.len - 1];
     for (slice[0 .. slice.len - 1]) |inst| {
-        if (!isDbgOnly(tags[@backingInt(inst)])) return null;
+        if (!air_rewrite.isDbgOnly(tags[@backingInt(inst)])) return null;
     }
     return last;
 }
@@ -421,21 +378,6 @@ fn matchShortCircuitBlock(ctx: *ShortCircuitCtx, blk_idx: Air.Inst.Index) ?Short
     return null;
 }
 
-fn appendInst(ctx: *ShortCircuitCtx, inst: Air.Inst) Allocator.Error!Air.Inst.Index {
-    const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
-    try ctx.air_instructions.append(ctx.gpa, inst);
-    ctx.air.instructions = ctx.air_instructions.slice();
-    return idx;
-}
-
-fn appendBlockExtra(ctx: *ShortCircuitCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-    const start: u32 = @intCast(ctx.air.extra.items.len);
-    try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
-    ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
-    ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-    return start;
-}
-
 fn appendCondBrInst(
     ctx: *ShortCircuitCtx,
     cond_ref: Air.Inst.Ref,
@@ -449,23 +391,20 @@ fn appendCondBrInst(
     ctx.air.extra.appendAssumeCapacity(@bitCast(Air.CondBr.BranchHints{}));
     ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(then_body));
     ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(else_body));
-    return appendInst(ctx, .{
-        .tag = .cond_br,
-        .data = .{ .pl_op = .{ .operand = cond_ref, .payload = start } },
+    return air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .cond_br, .{
+        .pl_op = .{ .operand = cond_ref, .payload = start },
     });
 }
 
 fn appendBrVoidInst(ctx: *ShortCircuitCtx, target_blk: Air.Inst.Index) Allocator.Error!Air.Inst.Index {
-    return appendInst(ctx, .{
-        .tag = .br,
-        .data = .{ .br = .{ .block_inst = target_blk, .operand = .void_value } },
+    return air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .br, .{
+        .br = .{ .block_inst = target_blk, .operand = .void_value },
     });
 }
 
 fn appendVoidBlockPlaceholder(ctx: *ShortCircuitCtx) Allocator.Error!Air.Inst.Index {
-    return appendInst(ctx, .{
-        .tag = .block,
-        .data = .{ .ty_pl = .{ .ty = Type.void, .payload = 0 } },
+    return air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .block, .{
+        .ty_pl = .{ .ty = Type.void, .payload = 0 },
     });
 }
 
@@ -544,19 +483,6 @@ fn bitMask(bits: u16) u64 {
     return if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
 }
 
-fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
-    const ip = &zcu.intern_pool;
-    const ip_idx = ref.toInterned() orelse return null;
-    return switch (ip.indexToKey(ip_idx)) {
-        .int => |int| switch (int.storage) {
-            .u64 => |v| v,
-            .i64 => |v| if (v >= 0) @as(u64, @intCast(v)) else null,
-            else => null,
-        },
-        else => null,
-    };
-}
-
 fn getConstI64(zcu: *const Zcu, ref: Air.Inst.Ref) ?i64 {
     const ip = &zcu.intern_pool;
     const ip_idx = ref.toInterned() orelse return null;
@@ -613,7 +539,7 @@ fn matchIntBound(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?IntBound {
 
     const mask = bitMask(bits);
     if (!signed) {
-        const c = getConstU64(zcu, c_ref) orelse return null;
+        const c = fold.getConstU64(zcu, c_ref) orelse return null;
         if (c > mask) return null;
         return switch (norm_op) {
             .gte => .{ .x = x, .ty = ty, .bits = bits, .signed = false, .kind = .lower, .u_val = c, .s_val = 0 },
@@ -688,7 +614,7 @@ fn tryMatchRangeFromMatch(ctx: *ShortCircuitCtx, m: ShortCircuitMatch) ?RangeChe
 /// Checks that `slice` contains only debug instructions, plus optionally `allowed_inst` once.
 fn prefixOnlyDbgOrInst(tags: []const Air.Inst.Tag, slice: []const Air.Inst.Index, allowed_inst: ?Air.Inst.Index) bool {
     for (slice) |inst| {
-        if (isDbgOnly(tags[@backingInt(inst)])) continue;
+        if (air_rewrite.isDbgOnly(tags[@backingInt(inst)])) continue;
         if (allowed_inst) |a| {
             if (inst == a) continue;
         }
@@ -707,9 +633,8 @@ fn emitRangeCheck(
     const u_ty = if (rc.signed) try ctx.pt.intType(.unsigned, rc.bits) else rc.ty;
     var ux_ref = rc.x;
     if (rc.signed) {
-        const bc = try appendInst(ctx, .{
-            .tag = .bit_cast,
-            .data = .{ .ty_op = .{ .ty = u_ty, .operand = rc.x } },
+        const bc = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .bit_cast, .{
+            .ty_op = .{ .ty = u_ty, .operand = rc.x },
         });
         try out_body.append(ctx.gpa, bc);
         ux_ref = bc.toRef();
@@ -718,18 +643,16 @@ fn emitRangeCheck(
     var val_ref = ux_ref;
     if (rc.u_lo != 0) {
         const lo_ref = try ctx.pt.intRef(u_ty, rc.u_lo);
-        const sub = try appendInst(ctx, .{
-            .tag = .sub_wrap,
-            .data = .{ .bin_op = .{ .lhs = ux_ref, .rhs = lo_ref } },
+        const sub = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .sub_wrap, .{
+            .bin_op = .{ .lhs = ux_ref, .rhs = lo_ref },
         });
         try out_body.append(ctx.gpa, sub);
         val_ref = sub.toRef();
     }
 
     const span_ref = try ctx.pt.intRef(u_ty, rc.span);
-    const cmp = try appendInst(ctx, .{
-        .tag = .cmp_lte,
-        .data = .{ .bin_op = .{ .lhs = val_ref, .rhs = span_ref } },
+    const cmp = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .cmp_lte, .{
+        .bin_op = .{ .lhs = val_ref, .rhs = span_ref },
     });
     try out_body.append(ctx.gpa, cmp);
 
@@ -762,11 +685,11 @@ fn matchEqConstUnsignedAny(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?EqCo
     const mask = bitMask(info.bits);
 
     if (bin.lhs.toIndexAllowNone() != null) {
-        if (getConstU64(zcu, bin.rhs)) |c| {
+        if (fold.getConstU64(zcu, bin.rhs)) |c| {
             if (c <= mask) return .{ .x = bin.lhs, .ty = ty, .bits = info.bits, .c = c };
         }
     } else if (bin.rhs.toIndexAllowNone() != null) {
-        if (getConstU64(zcu, bin.lhs)) |c| {
+        if (fold.getConstU64(zcu, bin.lhs)) |c| {
             if (c <= mask) return .{ .x = bin.rhs, .ty = ty, .bits = info.bits, .c = c };
         }
     }
@@ -880,32 +803,27 @@ fn emitConstSetCheck(
     out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
 ) Allocator.Error!void {
     const max_ref = try ctx.pt.intRef(cs.ty, cs.max_c);
-    const in_range = try appendInst(ctx, .{
-        .tag = .cmp_lte,
-        .data = .{ .bin_op = .{ .lhs = cs.x, .rhs = max_ref } },
+    const in_range = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .cmp_lte, .{
+        .bin_op = .{ .lhs = cs.x, .rhs = max_ref },
     });
     try out_body.append(ctx.gpa, in_range);
 
     const u6_ty = try ctx.pt.intType(.unsigned, 6);
     const u64_ty = Type.u64;
-    const sh = try appendInst(ctx, .{
-        .tag = .trunc,
-        .data = .{ .ty_op = .{ .ty = u6_ty, .operand = cs.x } },
+    const sh = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .trunc, .{
+        .ty_op = .{ .ty = u6_ty, .operand = cs.x },
     });
     const one_u64 = try ctx.pt.intRef(u64_ty, 1);
-    const bit = try appendInst(ctx, .{
-        .tag = .shl,
-        .data = .{ .bin_op = .{ .lhs = one_u64, .rhs = sh.toRef() } },
+    const bit = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .shl, .{
+        .bin_op = .{ .lhs = one_u64, .rhs = sh.toRef() },
     });
     const mask_u64 = try ctx.pt.intRef(u64_ty, cs.mask);
-    const masked = try appendInst(ctx, .{
-        .tag = .bit_and,
-        .data = .{ .bin_op = .{ .lhs = bit.toRef(), .rhs = mask_u64 } },
+    const masked = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .bit_and, .{
+        .bin_op = .{ .lhs = bit.toRef(), .rhs = mask_u64 },
     });
     const zero_u64 = try ctx.pt.intRef(u64_ty, 0);
-    const nz = try appendInst(ctx, .{
-        .tag = .cmp_neq,
-        .data = .{ .bin_op = .{ .lhs = masked.toRef(), .rhs = zero_u64 } },
+    const nz = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .cmp_neq, .{
+        .bin_op = .{ .lhs = masked.toRef(), .rhs = zero_u64 },
     });
     const br_t = try appendBrVoidInst(ctx, true_blk);
     const br_f1 = try appendBrVoidInst(ctx, false_blk);
@@ -1040,9 +958,8 @@ fn buildShortCircuitBody(
                                                 }
                                                 const clear_mask = (~diff) & mask;
                                                 const mask_ref = try ctx.pt.intRef(rc1.ty, clear_mask);
-                                                const masked = try appendInst(ctx, .{
-                                                    .tag = .bit_and,
-                                                    .data = .{ .bin_op = .{ .lhs = rc1.x, .rhs = mask_ref } },
+                                                const masked = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .bit_and, .{
+                                                    .bin_op = .{ .lhs = rc1.x, .rhs = mask_ref },
                                                 });
                                                 try out_body.append(ctx.gpa, masked);
                                                 try emitRangeCheck(ctx, .{
@@ -1082,7 +999,7 @@ fn buildShortCircuitBody(
         } else {
             try rewritePrefixInsts(ctx, inner_outer, out_body);
         }
-        const lhs_payload = try appendBlockExtra(ctx, lhs_body.items);
+        const lhs_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, lhs_body.items);
         ctx.air_instructions.items(.data)[@backingInt(next_blk)].ty_pl.payload = lhs_payload;
         ctx.air.instructions = ctx.air_instructions.slice();
 
@@ -1195,7 +1112,7 @@ fn rewriteBody(
                         defer new_else.deinit(ctx.gpa);
                         try rewriteBody(ctx, else_copy, &new_else);
 
-                        const then_payload = try appendBlockExtra(ctx, cond_body.items);
+                        const then_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, cond_body.items);
                         ctx.air_instructions.items(.data)[@backingInt(then_blk)].ty_pl.payload = then_payload;
 
                         var else_blk_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
@@ -1204,7 +1121,7 @@ fn rewriteBody(
                         else_blk_body.appendAssumeCapacity(then_blk);
                         else_blk_body.appendSliceAssumeCapacity(new_then.items);
 
-                        const else_payload = try appendBlockExtra(ctx, else_blk_body.items);
+                        const else_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, else_blk_body.items);
                         ctx.air_instructions.items(.data)[@backingInt(else_blk)].ty_pl.payload = else_payload;
                         ctx.air.instructions = ctx.air_instructions.slice();
 
@@ -1238,7 +1155,7 @@ fn rewriteChildBodies(ctx: *ShortCircuitCtx, inst: Air.Inst.Index) Allocator.Err
             defer new_body.deinit(ctx.gpa);
             try rewriteBody(ctx, orig_copy, &new_body);
             if (ctx.changed) {
-                const new_payload = try appendBlockExtra(ctx, new_body.items);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, new_body.items);
                 ctx.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -1274,7 +1191,7 @@ fn rewriteChildBodies(ctx: *ShortCircuitCtx, inst: Air.Inst.Index) Allocator.Err
             defer new_body.deinit(ctx.gpa);
             try rewriteBody(ctx, orig_copy, &new_body);
             if (ctx.changed) {
-                const new_payload = try appendBlockExtra(ctx, new_body.items);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, new_body.items);
                 ctx.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }

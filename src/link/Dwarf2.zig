@@ -1456,10 +1456,16 @@ pub fn initUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.me
     });
 }
 pub fn updateUnits(dwarf: *Dwarf, zcu: *Zcu) std.mem.Allocator.Error!bool {
+    const comp = zcu.comp;
+    const io = comp.io;
     var units_changed = false;
     for (zcu.module_roots.values(), dwarf.units, 0..) |root, *unit, ui| {
         const root_zfi = root.unwrap() orelse continue; // non-zig
-        const alive = zcu.alive_files.contains(root_zfi);
+        const alive = a: {
+            comp.mutex.lockUncancelable(io);
+            defer comp.mutex.unlock(io);
+            break :a zcu.alive_files.contains(root_zfi);
+        };
         if (unit.alive == alive) continue; // unchanged
         unit.alive = alive;
         units_changed = true;
@@ -1982,8 +1988,11 @@ pub fn genDebugLineHeader(
     for (unit.files.keys()) |zfi| {
         const zf = zcu.fileByIndex(zfi);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, zf.sub_file_path);
-        const di =
-            if (zcu.alive_files.contains(zfi)) unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)).? else 0;
+        const di = d: {
+            comp.mutex.lockUncancelable(comp.io);
+            defer comp.mutex.unlock(comp.io);
+            break :d if (zcu.alive_files.contains(zfi)) unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)).? else 0;
+        };
         switch (directory_index_form) {
             else => unreachable,
             .data1 => try dlh_w.writeByte(@intCast(di)),

@@ -350,8 +350,19 @@ pub fn update(
             error.AnalysisFail => {},
         };
         if (zcu.llvm_object == null) {
-            try pt.flushDeferredZestCodegen();
+            const need_flush = comp.config.incremental or
+                zcu.zest_inline_cache.saw_partial_flush.load(.acquire) or
+                zcu.zest_inline_cache.deferred_air_bytes >= ZestOpt.MAX_DEFERRED_AIR_BYTES;
+            if (need_flush) {
+                if (!comp.config.incremental and zcu.zest_inline_cache.deferred_air_bytes >= ZestOpt.MAX_DEFERRED_AIR_BYTES) {
+                    zcu.zest_inline_cache.markPartialFlush(comp.io, zcu.gpa);
+                }
+                try pt.flushDeferredZestCodegen();
+            }
         }
+    }
+    if (zcu.llvm_object == null) {
+        try pt.flushDeferredZestCodegen();
     }
 }
 fn workerUpdateBuiltinFile(comp: *Compilation, file: *Zcu.File) void {
@@ -391,6 +402,12 @@ fn workerUpdateFile(
         .zig => {}, // continue to logic below
         .zon => return, // ZON can't import anything so we're done
     }
+
+    // Defer transitive AstGen/ZIR-cache discovery for standard library (`lib/std/`) files
+    // until Sema actually evaluates an `@import(...)` targeting them. Restricting deferral
+    // strictly to `zcu.std_mod.root` avoids opening ~1,100+ unused `std/` files while
+    // keeping other `zig_lib` modules (e.g. `aro`, `translate-c`, `resinator`) eager.
+    if (comp.zcu.?.isLazyStdFile(file.path)) return;
 
     // Discover all imports in the file. Imports of modules we ignore for now since we don't
     // know which module we're in, but imports of file paths might need us to queue up other
@@ -753,7 +770,7 @@ fn loadZirZoirCache(
         .zon => Zoir.Header,
     };
 
-    var buffer: [2000]u8 = undefined;
+    var buffer: [32 * 1024]u8 = undefined;
     var cache_fr = cache_file.reader(io, &buffer);
     cache_fr.size = stat.size;
     const cache_br = &cache_fr.interface;
@@ -2329,19 +2346,43 @@ fn analyzeFuncBody(
 
     if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
         if (zcu.llvm_object == null) {
-            const defer_for_zest = zcu.analysis_in_progress.count() != 0 and
-                if (zcu.fileByIndex(zcu.navFileScopeIndex(func.owner_nav)).mod) |m|
-                    m.optimize_mode != .debug
-                else
-                    false;
+            const is_non_debug_zest = if (zcu.fileByIndex(zcu.navFileScopeIndex(func.owner_nav)).mod) |m|
+                m.optimize_mode != .debug
+            else
+                false;
+            if (!is_non_debug_zest and !comp.config.incremental) {
+                // Mixed-mode builds with `.debug` callers cannot guarantee whole-TU
+                // visibility for single-caller promotion or late `@export` statements.
+                zcu.zest_inline_cache.markPartialFlush(comp.io, gpa);
+            }
+            // Buffer non-debug functions up to MAX_DEFERRED_AIR_BYTES on non-incremental
+            // builds so `flushDeferredZestCodegen` can run whole-TU single-caller analysis
+            // and populate the inline cache in order-independent fashion before codegen.
+            const buffer_for_tu_inline = is_non_debug_zest and
+                !comp.config.incremental and
+                !zcu.zest_inline_cache.saw_partial_flush.load(.acquire) and
+                zcu.zest_inline_cache.deferred_air_bytes < ZestOpt.MAX_DEFERRED_AIR_BYTES;
+            const defer_for_zest = is_non_debug_zest and (zcu.analysis_in_progress.count() != 0 or buffer_for_tu_inline);
             if (defer_for_zest) {
-                try ZestOpt.cacheFuncAir(pt, func_index, &air);
+                if (!comp.config.incremental and !buffer_for_tu_inline) {
+                    zcu.zest_inline_cache.markPartialFlush(comp.io, gpa);
+                }
+                // Step B in `flushDeferredZestCodegen` caches the full batch right before
+                // Step C prepares nocapture masks and Step D dispatches codegen, avoiding
+                // duplicate live AIR copies while buffering.
+                const est_bytes = air.instructions.len * (@sizeOf(Air.Inst.Tag) + @sizeOf(Air.Inst.Data)) +
+                    air.extra.items.len * @sizeOf(u32);
                 try zcu.zest_inline_cache.deferred_codegen.append(gpa, .{
                     .func_index = func_index,
                     .air = air,
                 });
+                zcu.zest_inline_cache.deferred_air_bytes +|= est_bytes;
                 air_owned = false;
                 return .{ .ies_outdated = ies_outdated };
+            }
+            if (is_non_debug_zest and !comp.config.incremental) {
+                // Bypassed the TU buffer (e.g. exceeded MAX_DEFERRED_AIR_BYTES).
+                zcu.zest_inline_cache.markPartialFlush(comp.io, gpa);
             }
             try ZestOpt.prepareInlineCache(pt, func_index, &air);
         }
@@ -2379,18 +2420,54 @@ fn flushDeferredZestCodegen(pt: Zcu.PerThread) error{ OutOfMemory, Canceled }!vo
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     assert(zcu.analysis_in_progress.count() == 0);
-    while (zcu.zest_inline_cache.deferred_codegen.items.len > 0) {
+    var batch_idx: usize = 0;
+    while (zcu.zest_inline_cache.deferred_codegen.items.len > 0) : (batch_idx += 1) {
+        if (batch_idx > 0 and !zcu.comp.config.incremental) {
+            // Step C discovered functions not present in the initial batch, so call
+            // counts from batch 0 are no longer guaranteed to cover the full TU.
+            zcu.zest_inline_cache.markPartialFlush(zcu.comp.io, gpa);
+        }
         const batch = zcu.zest_inline_cache.deferred_codegen.toOwnedSlice(gpa) catch return error.OutOfMemory;
+        zcu.zest_inline_cache.deferred_air_bytes = 0;
+        var dispatched: usize = 0;
+        errdefer for (batch[dispatched..]) |*rest| rest.air.deinit(gpa);
         defer gpa.free(batch);
-        for (batch, 0..) |entry, idx| {
-            var air = entry.air;
-            var air_owned = true;
-            defer if (air_owned) air.deinit(gpa);
-            errdefer for (batch[idx + 1 ..]) |*rest| rest.air.deinit(gpa);
-            ZestOpt.prepareInlineCache(pt, entry.func_index, &air) catch |err| switch (err) {
+
+        // Step A: Refresh exports and count direct calls across the full batch before
+        // starting any codegen workers so single-caller promotion sees every caller in the TU.
+        try ZestOpt.analyzeBatchForSingleCallers(zcu, batch);
+
+        // Step B: Populate the inline cache for every function in the batch first so
+        // declaration/analysis order never hides a callee from its caller.
+        for (batch) |entry| {
+            ZestOpt.cacheFuncAir(pt, entry.func_index, &entry.air) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |e| return e,
                 error.AlreadyReported => {},
             };
+        }
+
+        // Step C: Prepare `param_nocapture` masks and transitive callees across the ENTIRE
+        // batch BEFORE launching any background codegen workers. Running this in its own
+        // pass guarantees deterministic `getParamNoCapture` lookups across `batch[0..N]`
+        // and lets us detect any late-discovered functions before workers inspect
+        // `single_callers` or `exported_navs`.
+        for (batch) |entry| {
+            ZestOpt.prepareInlineCache(pt, entry.func_index, &entry.air) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                error.AlreadyReported => {},
+            };
+        }
+        if (zcu.zest_inline_cache.deferred_codegen.items.len > 0 and !zcu.comp.config.incremental) {
+            zcu.zest_inline_cache.markPartialFlush(zcu.comp.io, gpa);
+        }
+        try zcu.zest_inline_cache.syncExportedNavs(zcu);
+
+        // Step D: Dispatch background codegen workers for the prepared batch.
+        for (batch, 0..) |entry, idx| {
+            var air = entry.air;
+            var air_owned = true;
+            dispatched = idx + 1;
+            defer if (air_owned) air.deinit(gpa);
             try pt.dispatchFuncCodegen(entry.func_index, &air, &air_owned);
         }
     }
@@ -2518,6 +2595,14 @@ pub fn discoverImport(
     } };
 }
 
+/// Returns whether `import_string` names a relative source file (`.zig`, `.zest`, or `.zon`)
+/// rather than a named module dependency (`"std"`, `"root"`, `"builtin"`, or `mod.deps`).
+fn isFileImportString(import_string: []const u8) bool {
+    return mem.endsWith(u8, import_string, ".zig") or
+        mem.endsWith(u8, import_string, ".zest") or
+        mem.endsWith(u8, import_string, ".zon");
+}
+
 pub fn doImport(
     pt: Zcu.PerThread,
     /// This file must have its `mod` populated.
@@ -2565,6 +2650,253 @@ pub fn doImport(
         .file = zcu.import_table.getKeyAdapted(path, Zcu.ImportTableAdapter{ .zcu = zcu }).?,
         .module_root = null,
     };
+}
+
+/// Recovers the exact `Ast.TokenIndex` of an `@import` literal from `importer`'s
+/// ZIR import table without re-parsing `importer`'s AST. Called only on slow paths
+/// (first lazy activation or multi-module conflict reporting).
+fn findImportToken(importer: *const Zcu.File, import_name: Zir.NullTerminatedString) Ast.TokenIndex {
+    const zir = &(importer.zir orelse return 0);
+    const imports_index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
+    if (imports_index == 0) return 0;
+    const extra = zir.extraData(Zir.Inst.Imports, imports_index);
+    var extra_index = extra.end;
+    for (0..extra.data.imports_len) |_| {
+        const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
+        extra_index = item.end;
+        if (item.data.name == import_name) return item.data.token;
+    }
+    return 0;
+}
+
+/// Resolves an `@import(import_string)` evaluated during Sema. For named modules and
+/// already-loaded files (all user and non-std files), this is an O(1) lookup. For `std/`
+/// files whose transitive imports were deferred by `workerUpdateFile`, this lazily creates
+/// the `Zcu.File`, runs `updateFile` (ZIR cache load / AstGen) before marking the file
+/// alive (under `comp.mutex` to synchronize with DWARF unit reads), and registers it with
+/// file-system inputs and the whole-cache manifest.
+pub fn importFileOnDemand(
+    pt: Zcu.PerThread,
+    importer_idx: Zcu.File.Index,
+    import_name: Zir.NullTerminatedString,
+    import_string: []const u8,
+    load_err_out: *?anyerror,
+) (Allocator.Error || Io.Cancelable || error{
+    ModuleNotFound,
+    IllegalZigImport,
+    FileOutsideModuleRoot,
+    MultiModuleError,
+    AstGenFailure,
+    FileLoadFailed,
+})!struct {
+    file: Zcu.File.Index,
+    module_root: ?*Module,
+} {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const gpa = zcu.gpa;
+    const io = comp.io;
+    const importer = zcu.fileByIndex(importer_idx);
+
+    const imported_mod: ?*Module = m: {
+        if (mem.eql(u8, import_string, "std")) break :m zcu.std_mod;
+        if (mem.eql(u8, import_string, "root")) break :m zcu.root_mod;
+        if (mem.eql(u8, import_string, "builtin")) {
+            const opts = importer.mod.?.getBuiltinOptions(comp.config);
+            break :m zcu.builtin_modules.get(opts.hash()).?;
+        }
+        break :m importer.mod.?.deps.get(import_string);
+    };
+    if (imported_mod) |mod| {
+        if (zcu.module_roots.get(mod).?.unwrap()) |file_index| {
+            return .{
+                .file = file_index,
+                .module_root = mod,
+            };
+        }
+    }
+    if (!isFileImportString(import_string)) {
+        return error.ModuleNotFound;
+    }
+
+    const new_path = try importer.path.upJoin(gpa, comp.dirs, import_string);
+    var path_owned = true;
+    errdefer if (path_owned) new_path.deinit(gpa);
+
+    if (try new_path.isIllegalZigImport(gpa, comp.dirs)) {
+        return error.IllegalZigImport;
+    }
+
+    const importer_mod = importer.mod.?;
+
+    // Validate module containment BEFORE mutating `zcu.import_table` so an out-of-root
+    // import never inserts (or double-pops) a table entry.
+    const new_sub_path = switch (new_path.isNested(importer_mod.root)) {
+        .yes => |sp| sp,
+        .different_roots, .no => return error.FileOutsideModuleRoot,
+    };
+
+    const file_index: Zcu.File.Index = idx: {
+        comp.mutex.lockUncancelable(io);
+        defer comp.mutex.unlock(io);
+
+        const gop = try zcu.import_table.getOrPutAdapted(gpa, new_path, Zcu.ImportTableAdapter{ .zcu = zcu });
+        if (gop.found_existing) {
+            new_path.deinit(gpa);
+            path_owned = false;
+            break :idx gop.key_ptr.*;
+        }
+        errdefer _ = zcu.import_table.pop();
+
+        zcu.import_table.lockPointers();
+        defer zcu.import_table.unlockPointers();
+
+        const new_file = try gpa.create(Zcu.File);
+        errdefer gpa.destroy(new_file);
+
+        const new_file_index = try zcu.intern_pool.createFile(gpa, io, pt.tid, .{
+            .bin_digest = new_path.digest(),
+            .file = new_file,
+            .root_type = .none,
+        });
+        errdefer comptime unreachable;
+
+        gop.key_ptr.* = new_file_index;
+        new_file.* = .{
+            .status = .never_loaded,
+            .path = new_path,
+            .stat = undefined,
+            .is_builtin = false,
+            .source = null,
+            .tree = null,
+            .zir = null,
+            .zoir = null,
+            .mod = importer_mod,
+            .sub_file_path = new_sub_path,
+            .module_changed = false,
+            .prev_zir = null,
+            .zoir_invalidated = false,
+        };
+        path_owned = false;
+        break :idx new_file_index;
+    };
+
+    const file = zcu.fileByIndex(file_index);
+
+    // Only flag a multi-module error when another module has ALREADY claimed `file_index`
+    // as alive during *this* update. A stale `file.mod` from a prior incremental update
+    // is updated to `importer_mod` with `module_changed = true` rather than failing.
+    {
+        comp.mutex.lockUncancelable(io);
+        defer comp.mutex.unlock(io);
+        if (zcu.alive_files.get(file_index)) |existing_ref| {
+            const existing_mod = file.mod.?;
+            if (existing_mod != importer_mod) {
+                if (zcu.multi_module_err == null) {
+                    zcu.multi_module_err = .{
+                        .file = file_index,
+                        .modules = .{ existing_mod, importer_mod },
+                        .refs = .{ existing_ref, .{ .import = .{
+                            .importer = importer_idx,
+                            .tok = findImportToken(importer, import_name),
+                            .module = null,
+                        } } },
+                    };
+                }
+                return error.MultiModuleError;
+            }
+        } else if (file.mod != importer_mod) {
+            switch (file.path.isNested(importer_mod.root)) {
+                .yes => |sub_path| {
+                    if (file.mod != null) file.module_changed = true;
+                    file.mod = importer_mod;
+                    file.sub_file_path = sub_path;
+                },
+                .different_roots, .no => return error.FileOutsideModuleRoot,
+            }
+        }
+    }
+
+    // Load `file` BEFORE inserting it into `zcu.alive_files` so OOM or cancellation during
+    // `updateFile` never leaves a `.never_loaded` entry in `alive_files`.
+    if (file.status == .never_loaded) {
+        pt.updateFile(file_index, file) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {
+                file.status = .retryable_failure;
+                load_err_out.* = err;
+                const newly_alive_err = alive: {
+                    comp.mutex.lockUncancelable(io);
+                    defer comp.mutex.unlock(io);
+                    const gop = try zcu.alive_files.getOrPut(gpa, file_index);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{ .import = .{
+                            .importer = importer_idx,
+                            .tok = findImportToken(importer, import_name),
+                            .module = null,
+                        } };
+                        if (zcu.isLazyStdFile(file.path)) zcu.has_lazy_std_files = true;
+                        break :alive true;
+                    }
+                    break :alive false;
+                };
+                if (newly_alive_err) {
+                    try comp.appendFileSystemInput(file.path);
+                }
+                return error.FileLoadFailed;
+            },
+        };
+    }
+
+    const newly_alive = alive: {
+        comp.mutex.lockUncancelable(io);
+        defer comp.mutex.unlock(io);
+        const gop = try zcu.alive_files.getOrPut(gpa, file_index);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{ .import = .{
+                .importer = importer_idx,
+                .tok = findImportToken(importer, import_name),
+                .module = null,
+            } };
+            if (comp.time_report) |*tr| tr.stats.n_reachable_files += 1;
+            if (zcu.isLazyStdFile(file.path)) zcu.has_lazy_std_files = true;
+            break :alive true;
+        }
+        break :alive false;
+    };
+
+    if (newly_alive) {
+        try comp.appendFileSystemInput(file.path);
+        switch (comp.cache_use) {
+            .whole => |whole| if (whole.cache_manifest) |man| {
+                if (file.status != .retryable_failure) {
+                    try whole.cache_manifest_mutex.lock(io);
+                    defer whole.cache_manifest_mutex.unlock(io);
+                    file.path.addToCacheManifestAsDiscovered(
+                        man,
+                        &comp.dirs,
+                        file.source,
+                        if (file.source != null) file.stat else null,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        else => {
+                            load_err_out.* = err;
+                            return error.FileLoadFailed;
+                        },
+                    };
+                }
+            },
+            .none, .incremental => {},
+        }
+    }
+
+    switch (file.status) {
+        .success => return .{ .file = file_index, .module_root = null },
+        .astgen_failure => return error.AstGenFailure,
+        .retryable_failure => return error.FileLoadFailed,
+        .never_loaded => unreachable,
+    }
 }
 /// This is called once during `Compilation.create` and never again. "builtin" modules don't yet
 /// exist, so are not added to `module_roots` here. They must be added when they are created.
@@ -2692,9 +3024,12 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
     // its behavior (in terms of which multi module errors are discovered) entirely consistent in a
     // multi-threaded environment (where things like file indices could differ between compiler runs).
 
-    // The roots of our file liveness analysis will be the analysis roots.
+    // The roots of our file liveness analysis will be the analysis roots plus `zcu.root_mod`.
+    // Because `std/` imports are discovered lazily during Sema, `std/start.zig` is not
+    // eagerly crawled here to reach `@import("root")`, so seeding `zcu.root_mod` ensures
+    // all user files and their transitive imports are marked alive before Sema starts.
     const analysis_roots = zcu.analysisRoots();
-    try zcu.alive_files.ensureTotalCapacity(gpa, analysis_roots.len);
+    try zcu.alive_files.ensureTotalCapacity(gpa, analysis_roots.len + 1);
     for (analysis_roots) |mod| {
         const file_index = zcu.module_roots.get(mod).?.unwrap() orelse continue;
         const file = zcu.fileByIndex(file_index);
@@ -2703,6 +3038,15 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
         file.sub_file_path = mod.root_src_path;
 
         zcu.alive_files.putAssumeCapacityNoClobber(file_index, .{ .analysis_root = mod });
+    }
+    if (zcu.module_roots.get(zcu.root_mod).?.unwrap()) |root_file_index| {
+        const gop = zcu.alive_files.getOrPutAssumeCapacity(root_file_index);
+        if (!gop.found_existing) {
+            const root_file = zcu.fileByIndex(root_file_index);
+            root_file.mod = zcu.root_mod;
+            root_file.sub_file_path = zcu.root_mod.root_src_path;
+            gop.value_ptr.* = .{ .analysis_root = zcu.root_mod };
+        }
     }
 
     var live_check_idx: usize = 0;
@@ -2725,6 +3069,19 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
         }
 
         if (file.status != .success) continue; // ZIR not valid if there was a file failure
+
+        // Pre-register the `builtin` module for alive `std/` modules before `.files_ready`
+        // so lazy `std/` imports during Sema never need to mutate `zcu.module_roots` while
+        // the linker thread reads it in `Dwarf2.updateUnits`.
+        if (zcu.isLazyStdFile(file.path)) {
+            const opts = file.mod.?.getBuiltinOptions(comp.config);
+            if (!zcu.builtin_modules.contains(opts.hash())) {
+                const res = try pt.updateBuiltinModule(opts);
+                try zcu.alive_files.ensureUnusedCapacity(gpa, 1);
+                const gop = zcu.alive_files.getOrPutAssumeCapacity(res.file);
+                if (!gop.found_existing) gop.value_ptr.* = .{ .analysis_root = res.module_root };
+            }
+        }
 
         const zir = &file.zir.?;
         const imports_index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
@@ -2749,6 +3106,20 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                     .module = res.module_root,
                 } };
                 continue;
+            }
+
+            if (zcu.isLazyStdFile(file.path) and isFileImportString(import_path)) {
+                // Relative `std/` imports are loaded lazily on demand during Sema.
+                // Skip `import_table` lookups on the first update (when no lazy `std/`
+                // files exist yet); on subsequent updates (`-fincremental` or `--watch`),
+                // traverse already-loaded `std/` files so `alive_files`, cache manifests,
+                // and `updateZirRefs` stay complete.
+                if (!zcu.has_lazy_std_files) continue;
+                const path = try file.path.upJoin(gpa, zcu.comp.dirs, import_path);
+                defer path.deinit(gpa);
+                if (zcu.import_table.getKeyAdapted(path, Zcu.ImportTableAdapter{ .zcu = zcu }) == null) {
+                    continue;
+                }
             }
 
             const res = pt.doImport(file, import_path) catch |err| switch (err) {

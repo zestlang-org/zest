@@ -187,3 +187,11 @@ test "slot_map core: Handle bit layout, SlotMeta transitions, retirement, and cu
     assert(canAllocateIndex(max_slot_index));
     assert(!canAllocateIndex(max_slot_index + 1));
 }
+
+test "example: Handle Compare generational handles" {
+    const H = Handle(u32);
+    const invalid = H.invalid;
+    const valid: H = .{ .index = 3, .gen = 1 };
+    assert(!invalid.eql(valid));
+    assert(valid.eql(.{ .index = 3, .gen = 1 }));
+}

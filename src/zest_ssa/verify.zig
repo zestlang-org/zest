@@ -327,22 +327,95 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.vbin.b).ty != inst.ty) return error.TypeMismatch;
             if (inst.data.vbin.elem == .f32 or inst.data.vbin.elem == .f64) {
                 switch (inst.data.vbin.op) {
-                    .add, .sub, .mul => {},
+                    .add, .sub, .mul, .div => {},
                     else => return error.TypeMismatch,
+                }
+            } else {
+                switch (inst.data.vbin.op) {
+                    .div => return error.TypeMismatch,
+                    .uavg => if (inst.data.vbin.elem != .i8 and inst.data.vbin.elem != .i16) return error.TypeMismatch,
+                    .maddwd => if (inst.data.vbin.elem != .i16) return error.TypeMismatch,
+                    else => {},
                 }
             }
         },
+        .vun => {
+            const vu = inst.data.vun;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vu.a).ty != inst.ty) return error.TypeMismatch;
+            switch (vu.op) {
+                .abs => if (vu.elem != .i8 and vu.elem != .i16 and vu.elem != .i32 and vu.elem != .i64) return error.TypeMismatch,
+                .fsqrt, .ffloor, .fceil, .ftrunc, .fround_even => if (vu.elem != .f32 and vu.elem != .f64) return error.TypeMismatch,
+                .i32_to_f32 => if (vu.elem != .i32) return error.TypeMismatch,
+                .f32_to_i32 => if (vu.elem != .f32) return error.TypeMismatch,
+                .popcnt => if (vu.elem == .f32 or vu.elem == .f64) return error.TypeMismatch,
+                .i64_to_f64, .u64_to_f64 => if (vu.elem != .i64) return error.TypeMismatch,
+                .f64_to_i64, .f64_to_u64 => if (vu.elem != .f64) return error.TypeMismatch,
+            }
+        },
+        .valignr, .x86_pclmulqdq => {
+            const va = inst.data.valignr;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(va.a).ty != inst.ty or func.instConst(va.b).ty != inst.ty) return error.TypeMismatch;
+        },
+        .x86_crc32 => {
+            if (inst.ty != .i32 and inst.ty != .i64) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
+            const bty = func.instConst(inst.data.bin.b).ty;
+            switch (bty) {
+                .i8, .i16, .i32 => {},
+                .i64 => if (inst.ty != .i64) return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            }
+        },
+        .x86_aes => {
+            const ae = inst.data.x86_aes;
+            switch (ae.op) {
+                .enc, .enclast, .dec, .declast => {
+                    if (inst.ty != .v128 and inst.ty != .v256) return error.TypeMismatch;
+                    if (ae.b == .none) return error.InvalidInstRef;
+                    if (func.instConst(ae.a).ty != inst.ty or func.instConst(ae.b).ty != inst.ty) return error.TypeMismatch;
+                },
+                .imc, .keygenassist => {
+                    if (inst.ty != .v128) return error.TypeMismatch;
+                    if (ae.b != .none) return error.InvalidInstRef;
+                    if (func.instConst(ae.a).ty != .v128) return error.TypeMismatch;
+                },
+            }
+        },
+        .x86_sha256 => {
+            const sh = inst.data.x86_sha256;
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(sh.a).ty != .v128 or func.instConst(sh.b).ty != .v128) return error.TypeMismatch;
+            switch (sh.op) {
+                .msg1, .msg2 => if (sh.c != .none) return error.InvalidInstRef,
+                .rnds2 => {
+                    if (sh.c == .none) return error.InvalidInstRef;
+                    if (func.instConst(sh.c).ty != .v128) return error.TypeMismatch;
+                },
+            }
+        },
+        .prefetch => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.prefetch.ptr).ty != .ptr) return error.TypeMismatch;
+        },
         .vreduce => {
-            const src_ty = func.instConst(inst.data.vred.a).ty;
+            const vr = inst.data.vred;
+            const src_ty = func.instConst(vr.a).ty;
             if (!src_ty.isVector()) return error.TypeMismatch;
-            if (inst.data.vred.elem == .f32 or inst.data.vred.elem == .f64) return error.TypeMismatch;
-            if (inst.ty != inst.data.vred.elem.scalarType()) return error.TypeMismatch;
+            if (inst.ty != vr.elem.scalarType()) return error.TypeMismatch;
+            const is_fp = (vr.elem == .f32 or vr.elem == .f64);
+            switch (vr.op) {
+                .add => {},
+                .fmin, .fmax => if (!is_fp) return error.TypeMismatch,
+                .bit_and, .bit_or, .bit_xor, .smin, .smax, .umin, .umax => if (is_fp) return error.TypeMismatch,
+            }
         },
         .vextract => {
             const vx = inst.data.vextract;
             const src_ty = func.instConst(vx.a).ty;
             if (!src_ty.isVector()) return error.TypeMismatch;
-            const lanes: u32 = (if (src_ty == .v256) @as(u32, 32) else @as(u32, 16)) / vx.elem.byteSize();
+            const lanes: u32 = src_ty.byteSize(func.target) / vx.elem.byteSize();
             if (vx.lane >= lanes) return error.InvalidImmediate;
             if (inst.ty != vx.elem.scalarType()) return error.TypeMismatch;
         },
@@ -351,7 +424,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (!inst.ty.isVector()) return error.TypeMismatch;
             if (func.instConst(vi.vec).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(vi.val).ty != vi.elem.scalarType()) return error.TypeMismatch;
-            const lanes: u32 = (if (inst.ty == .v256) @as(u32, 32) else @as(u32, 16)) / vi.elem.byteSize();
+            const lanes: u32 = inst.ty.byteSize(func.target) / vi.elem.byteSize();
             if (vi.lane >= lanes) return error.InvalidImmediate;
         },
         .vload_ext => {
@@ -365,6 +438,14 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             const vf = inst.data.vfma;
             if (!inst.ty.isVector()) return error.TypeMismatch;
             if (vf.elem != .f32 and vf.elem != .f64) return error.TypeMismatch;
+            if (func.instConst(vf.a).ty != inst.ty or func.instConst(vf.b).ty != inst.ty or func.instConst(vf.c).ty != inst.ty) {
+                return error.TypeMismatch;
+            }
+        },
+        .vdp => {
+            const vf = inst.data.vfma;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (vf.elem != .i8 and vf.elem != .i16) return error.TypeMismatch;
             if (func.instConst(vf.a).ty != inst.ty or func.instConst(vf.b).ty != inst.ty or func.instConst(vf.c).ty != inst.ty) {
                 return error.TypeMismatch;
             }
@@ -398,10 +479,48 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (!inst.ty.isVector()) return error.TypeMismatch;
             if (func.instConst(vs.a).ty != inst.ty) return error.TypeMismatch;
             switch (vs.elem) {
-                .i16, .i32, .i64 => {},
+                .i8, .i16, .i32, .i64 => {},
                 else => return error.TypeMismatch,
             }
             if (vs.amt >= vs.elem.bitWidth()) return error.InvalidImmediate;
+        },
+        .vshift => {
+            const vs = inst.data.vshift;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vs.a).ty != inst.ty) return error.TypeMismatch;
+            if (vs.per_lane) {
+                if (func.instConst(vs.cnt).ty != inst.ty) return error.TypeMismatch;
+                switch (vs.elem) {
+                    .i16, .i32, .i64 => {},
+                    else => return error.TypeMismatch,
+                }
+            } else {
+                if (func.instConst(vs.cnt).ty != .v128) return error.TypeMismatch;
+                switch (vs.elem) {
+                    .i8, .i16, .i32, .i64 => {},
+                    else => return error.TypeMismatch,
+                }
+            }
+        },
+        .vstore_trunc => {
+            const vt = inst.data.vstore_trunc;
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(vt.ptr).ty != .ptr) return error.TypeMismatch;
+            if (!func.instConst(vt.val).ty.isVector()) return error.TypeMismatch;
+            const valid_pair = (vt.src_elem == .i32 and (vt.dst_elem == .i8 or vt.dst_elem == .i16)) or
+                (vt.src_elem == .i16 and vt.dst_elem == .i8) or
+                (vt.src_elem == .i64 and vt.dst_elem == .i32);
+            if (!valid_pair) return error.TypeMismatch;
+        },
+        .vrev => {
+            const vr = inst.data.vrev;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vr.a).ty != inst.ty) return error.TypeMismatch;
+        },
+        .vinterleave_lo, .vinterleave_hi => {
+            const vi = inst.data.vinterleave;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vi.a).ty != inst.ty or func.instConst(vi.b).ty != inst.ty) return error.TypeMismatch;
         },
         .undef => {
             if (inst.ty == .void) return error.TypeMismatch;
@@ -430,7 +549,7 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .arg_addr, .call_arg_addr, .ret_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;
         },
-        .a64_isb => {
+        .compiler_barrier, .a64_isb => {
             if (inst.ty != .void) return error.TypeMismatch;
         },
         .asm_barrier => {
@@ -451,6 +570,11 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.data.load.flags.is_atomic) {
                 if (inst.ty == .i1 or inst.ty.isVector()) return error.TypeMismatch;
                 if (inst.data.load.flags.alignment() < inst.ty.byteSize(target)) return error.TypeMismatch;
+                if (inst.data.load.flags.ordering == .release or inst.data.load.flags.ordering == .acq_rel) {
+                    return error.TypeMismatch;
+                }
+            } else if (inst.data.load.flags.ordering != .unordered) {
+                return error.TypeMismatch;
             }
         },
         .store => {
@@ -461,18 +585,23 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.data.store.flags.is_atomic) {
                 if (val_ty == .i1 or val_ty.isVector()) return error.TypeMismatch;
                 if (inst.data.store.flags.alignment() < val_ty.byteSize(target)) return error.TypeMismatch;
+                if (inst.data.store.flags.ordering == .acquire or inst.data.store.flags.ordering == .acq_rel) {
+                    return error.TypeMismatch;
+                }
+            } else if (inst.data.store.flags.ordering != .unordered) {
+                return error.TypeMismatch;
             }
         },
         .memcpy, .memmove => {
             if (inst.ty != .void) return error.TypeMismatch;
-            if (inst.data.mem_op.flags.is_atomic) return error.TypeMismatch;
+            if (inst.data.mem_op.flags.is_atomic or inst.data.mem_op.flags.ordering != .unordered) return error.TypeMismatch;
             if (func.instConst(inst.data.mem_op.dst).ty != .ptr) return error.TypeMismatch;
             if (func.instConst(inst.data.mem_op.src_or_byte).ty != .ptr) return error.TypeMismatch;
             if (func.instConst(inst.data.mem_op.len).ty != target.ptrIntType()) return error.TypeMismatch;
         },
         .memset => {
             if (inst.ty != .void) return error.TypeMismatch;
-            if (inst.data.mem_op.flags.is_atomic) return error.TypeMismatch;
+            if (inst.data.mem_op.flags.is_atomic or inst.data.mem_op.flags.ordering != .unordered) return error.TypeMismatch;
             if (func.instConst(inst.data.mem_op.dst).ty != .ptr) return error.TypeMismatch;
             if (func.instConst(inst.data.mem_op.src_or_byte).ty != .i8) return error.TypeMismatch;
             if (func.instConst(inst.data.mem_op.len).ty != target.ptrIntType()) return error.TypeMismatch;
@@ -522,10 +651,40 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             const aty = func.instConst(inst.data.un.a).ty;
             if (aty != .i16 and aty != .i32) return error.TypeMismatch;
         },
+        .f32_to_f16 => {
+            if (inst.ty != .i16) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != .f32) return error.TypeMismatch;
+        },
+        .float_to_f16 => {
+            if (inst.ty != .i16) return error.TypeMismatch;
+            const aty = func.instConst(inst.data.un.a).ty;
+            if (aty != .f32 and aty != .f64) return error.TypeMismatch;
+        },
+        .a64_crc32 => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.crc32.a).ty != .i32) return error.TypeMismatch;
+            const bty = func.instConst(inst.data.crc32.b).ty;
+            if (bty != .i8 and bty != .i16 and bty != .i32 and bty != .i64) return error.TypeMismatch;
+        },
+        .vdot => {
+            if (inst.ty != .v128) return error.TypeMismatch;
+            if (func.instConst(inst.data.vdot.a).ty != .v128 or
+                func.instConst(inst.data.vdot.b).ty != .v128 or
+                func.instConst(inst.data.vdot.acc).ty != .v128)
+            {
+                return error.TypeMismatch;
+            }
+        },
         .gpu_pack_f16x2 => {
             if (inst.ty != .i32) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.a).ty != .f32) return error.TypeMismatch;
             if (func.instConst(inst.data.bin.b).ty != .f32) return error.TypeMismatch;
+        },
+        .gpu_pk_fma_f16 => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.a).ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.b).ty != .i32) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.c).ty != .i32) return error.TypeMismatch;
         },
         .icmp => {
             if (inst.ty != .i1) return error.TypeMismatch;
@@ -709,11 +868,14 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (!cx.flags.is_atomic) return error.TypeMismatch;
             if (cx.flags.alignment() < inst.ty.byteSize(func.target)) return error.TypeMismatch;
         },
-        .call => {},
+        .call => {
+            try verifySysVVarArgs(func, inst, false);
+        },
         .call_indirect => {
             const args = func.extraInsts(inst.data.call.args);
             if (args.len == 0) return error.TypeMismatch;
             if (func.instConst(args[0]).ty != .ptr) return error.TypeMismatch;
+            try verifySysVVarArgs(func, inst, true);
         },
         .call_ret2 => {
             if (inst.ty == .void) return error.TypeMismatch;
@@ -767,4 +929,26 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.ty != .void) return error.TypeMismatch;
         },
     }
+}
+
+/// Validates x86_64 System V AMD64 C variadic call metadata (`sysv_varargs_fp_count`).
+///
+/// Why: Under SysV AMD64 ABI §3.5.7, `%al` must be an upper bound (`fp_reg_args <= fp_n <= 8`)
+/// on the number of SSE vector register arguments passed in `xmm0..xmm7`, and is only valid on
+/// `.x86_64_sysv` calls. Under-counting silently drops variadic FP arguments in the callee.
+fn verifySysVVarArgs(func: *const Func, inst: *const Inst, is_indirect: bool) VerifyError!void {
+    const fp_n = inst.data.call.sysv_varargs_fp_count.count() orelse return;
+    if (fp_n > 8) return error.InvalidImmediate;
+    if (inst.data.call.cc != @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv)) {
+        return error.InvalidImmediate;
+    }
+    const raw_args = func.extraInsts(inst.data.call.args);
+    const call_args = if (is_indirect) raw_args[1..] else raw_args;
+    var fp_reg_args: u8 = 0;
+    for (call_args) |arg_id| {
+        if (func.instConst(arg_id).ty.isFloat()) {
+            fp_reg_args +|= 1;
+        }
+    }
+    if (fp_n < fp_reg_args) return error.InvalidImmediate;
 }

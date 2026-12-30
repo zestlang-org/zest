@@ -176,9 +176,28 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
     };
 
     const pic = b: {
+        // Explicit `-fno-PIC` on `output_mode == .Obj` for `x86_64-linux-gnu` is safe
+        // in non-medium/large code models because the self-hosted x86_64 ELF emitter uses
+        // PIE-safe `R_X86_64_PC32` for direct symbol accesses (loads/stores/cmps/leas),
+        // while `R_X86_64_32S` indexed SIBs and absolute jump tables remain gated off for
+        // glibc `.Obj` builds so outputs link cleanly into both PIE and non-PIE executables
+        // (matching `gcc -fPIE`). Default stays `pic = true`.
+        const eff_code_model: std.lang.CodeModel = options.inherited.code_model orelse
+            (if (options.parent) |p| p.code_model else .default);
+        const allow_nopic_obj_pc32 = zig_backend == .stage2_x86_64 and
+            options.global.output_mode == .Obj and
+            !options.global.pie and
+            eff_code_model != .medium and
+            eff_code_model != .large and
+            !(options.global.link_mode == .dynamic and target_util.requiresPicForDynamicLink(target)) and
+            target.cpu.arch == .x86_64 and
+            target.os.tag == .linux and
+            target.abi.isGnu();
         if (target_util.requiresPic(target, options.global.link_libc)) {
-            if (options.inherited.pic == false)
+            if (options.inherited.pic == false) {
+                if (allow_nopic_obj_pc32) break :b false;
                 return error.TargetRequiresPic;
+            }
             break :b true;
         }
         if (options.global.pie) {
@@ -219,6 +238,12 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
             // This has to do with how instructions for memory access via the stack base pointer register (when keeping the frame pointer)
             // are smaller than instructions for memory access via the stack pointer register (when omitting the frame pointer).
             break :b !target.cpu.arch.isX86();
+        }
+        // In ReleaseFast on x86_64, omit the frame pointer by default (matching GCC/Clang -O2/-O3).
+        // ZestSSA emits exact `.eh_frame` CFI updates for `[rsp + off]` frames and forces
+        // `has_frame = true` whenever dynamic stack alignment, stack probes, or transient pushes apply.
+        if (optimize_mode == .fast and target.cpu.arch == .x86_64) {
+            break :b true;
         }
         break :b false;
     };

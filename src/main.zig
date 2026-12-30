@@ -38,6 +38,7 @@ const Module = @import("Module.zig");
 test {
     _ = @import("codegen.zig");
     _ = link.MappedFile;
+    _ = @import("link/Wasm/Archive.zig");
     _ = @import("zest_version.zig");
 }
 
@@ -96,9 +97,12 @@ const normal_usage =
     \\  fmt              Reformat Zest/Zig source into canonical form
     \\  lsp              Start Zest Language Server (JSON-RPC 2.0 over stdio)
     \\  reduce           Minimize a bug report
+    \\  tool             Run built-in developer tools (pprof, nm, objdump)
     \\  translate-c      Convert C code to Zest/Zig code
-    \\  translate-cpp    Convert C++ code to Zest/Zig code
+    \\  vet              Run static analysis to catch subtle bugs and hazards
     \\
+    \\
+++ (if (build_options.have_llvm)
     \\  ar               Combine object files into static archive
     \\  cc               Use Zest as a drop-in C compiler
     \\  c++              Use Zest as a drop-in C++ compiler
@@ -109,6 +113,14 @@ const normal_usage =
     \\  ranlib           Use Zest as a drop-in ranlib
     \\  rc               Use Zest as a drop-in rc.exe
     \\
+    \\
+else
+    \\  objcopy          Manipulate executables and relocatables
+    \\  objdump          Print information about executables and relocatables
+    \\  rc               Use Zest as a drop-in rc.exe
+    \\
+    \\
+) ++
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
     \\  cache-cat        Print a cache manifest file as zon
@@ -265,17 +277,18 @@ const Cmd = enum {
     cc,
     @"c++",
     @"translate-c",
-    @"translate-cpp",
     rc,
     cache,
     doctor,
     explain,
     fmt,
+    vet,
     lsp,
     objcopy,
     objdump,
     std,
     targets,
+    tool,
     update,
     version,
     env,
@@ -310,11 +323,11 @@ fn mainArgs(
         const inf_loop_env_key: EnvVar = .ZIG_IS_AVOIDING_CALLING_ITSELF;
         if (inf_loop_env_key.isSet(environ_map)) {
             fatal("{s}", .{
-                "The compilation links against libc, but Zig is unable to provide a libc " ++
+                "The compilation links against libc, but Zest is unable to provide a libc " ++
                     "for this operating system, and no --libc " ++
-                    "parameter was provided, so Zig attempted to invoke the system C compiler " ++
+                    "parameter was provided, so Zest attempted to invoke the system C compiler " ++
                     "in order to determine where libc is installed. However the system C " ++
-                    "compiler is `zig cc`, so no libc installation was found.",
+                    "compiler is `zest cc`, so no libc installation was found.",
             });
         }
         try environ_map.put(@tagName(inf_loop_env_key), "1");
@@ -401,13 +414,6 @@ fn mainArgs(
             dev.check(.translate_c_command);
             return buildOutputType(gpa, arena, io, args, .translate_c, environ_map);
         },
-        .@"translate-cpp" => {
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "translate-cpp",
-                .root_src_path = "translate-cpp/main.zig",
-                .prepend_zig_exe_path = true,
-            });
-        },
         .rc => {
             const use_server = cmd_args.len > 0 and std.mem.eql(u8, cmd_args[0], "--zig-integration");
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
@@ -434,9 +440,17 @@ fn mainArgs(
             dev.check(.fmt_command);
             return @import("fmt.zig").run(gpa, arena, io, cmd_args);
         },
+        .vet => {
+            dev.check(.vet_command);
+            return @import("zest_vet.zig").run(gpa, arena, io, cmd_args);
+        },
         .lsp => {
             dev.check(.lsp_command);
-            return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map);
+            return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
+        },
+        .tool => {
+            dev.check(.tool_command);
+            return @import("zest_tool.zig").run(gpa, arena, io, cmd_args, environ_map);
         },
         .update => {
             dev.check(.update_command);
@@ -847,7 +861,7 @@ const compile_usage =
     \\  --test-runner [path]           Specify a custom test runner
     \\  --test-execve                  Runs the test binary with execve if available instead of as a child process
     \\
-    \\Debug Options (Zig Compiler Development):
+    \\Debug Options (Zest Compiler Development):
     \\  -fopt-bisect-limit=[limit]   Only run [limit] first LLVM optimization passes
     \\  -fstack-report               Print stack size diagnostics
     \\  --verbose-link               Display linker invocations
@@ -886,7 +900,7 @@ const Emit = union(enum) {
     yes_default_path,
     yes: []const u8,
 
-    const OutputToCacheReason = enum { listen, @"zig run", @"zig test" };
+    const OutputToCacheReason = enum { listen, @"zest run", @"zest test" };
     fn resolve(emit: Emit, io: Io, default_basename: []const u8, output_to_cache: ?OutputToCacheReason) Compilation.CreateOptions.Emit {
         return switch (emit) {
             .no => .no,
@@ -894,7 +908,7 @@ const Emit = union(enum) {
             .yes => |path| if (output_to_cache) |reason| {
                 switch (reason) {
                     .listen => fatal("--listen incompatible with explicit output path {q}", .{path}),
-                    .@"zig run", .@"zig test" => fatal(
+                    .@"zest run", .@"zest test" => fatal(
                         "{q} with explicit output path {q} requires explicit '-femit-bin=path' or '-fno-emit-bin'",
                         .{ @tagName(reason), path },
                     ),
@@ -1558,7 +1572,7 @@ fn buildOutputType(
                         listen = .stdio;
                     } else if (mem.eql(u8, arg, "--debug-link-snapshot")) {
                         if (!build_options.enable_debug_extensions) {
-                            warn("Zig was compiled without debug extensions. --debug-link-snapshot has no effect.", .{});
+                            warn("Zest was compiled without debug extensions. --debug-link-snapshot has no effect.", .{});
                         } else {
                             enable_link_snapshots = true;
                         }
@@ -1570,7 +1584,7 @@ fn buildOutputType(
                         if (build_options.enable_debug_extensions) {
                             debug_incremental = true;
                         } else {
-                            warn("Zig was compiled without debug extensions. --debug-incremental has no effect.", .{});
+                            warn("Zest was compiled without debug extensions. --debug-incremental has no effect.", .{});
                         }
                     } else if (mem.eql(u8, arg, "-fincremental")) {
                         dev.check(.incremental);
@@ -1907,7 +1921,7 @@ fn buildOutputType(
                         if (build_options.enable_debug_extensions) {
                             debug_compile_errors = true;
                         } else {
-                            warn("Zig was compiled without debug extensions. --debug-compile-errors has no effect.", .{});
+                            warn("Zest was compiled without debug extensions. --debug-compile-errors has no effect.", .{});
                         }
                     } else if (mem.eql(u8, arg, "--verbose-link")) {
                         verbose_link = true;
@@ -3291,7 +3305,7 @@ fn buildOutputType(
             emit_h != .no or
             emit_implib != .no)
         {
-            fatal("`zig check` does not support -femit-* flags", .{});
+            fatal("`zest check` does not support -femit-* flags", .{});
         }
     }
 
@@ -3349,7 +3363,7 @@ fn buildOutputType(
                 break :b create_module.rc_source_files.items[0].src_path;
 
             if (arg_mode == .run)
-                fatal("`zig run` expects at least one positional argument", .{});
+                fatal("`zest run` expects at least one positional argument", .{});
 
             fatal("expected a positional argument, -femit-bin=[path], --show-builtin, or --name [name]", .{});
 
@@ -3408,7 +3422,7 @@ fn buildOutputType(
     }
 
     if (!create_module.opts.have_zcu and create_module.opts.is_test) {
-        fatal("`zig test` expects a zig source file argument", .{});
+        fatal("`zest test` expects a source file argument", .{});
     }
 
     if (c_source_files_owner_index != create_module.c_source_files.items.len) {
@@ -3561,14 +3575,14 @@ fn buildOutputType(
     var cleanup_emit_bin_dir: ?Io.Dir = null;
     defer if (cleanup_emit_bin_dir) |*dir| dir.close(io);
 
-    // For `zig run` and `zig test`, we don't want to put the binary in the cwd by default. So, if
+    // For `zest run` and `zest test`, we don't want to put the binary in the cwd by default. So, if
     // the binary is requested with no explicit path (as is the default), we emit to the cache.
     const output_to_cache: ?Emit.OutputToCacheReason = switch (listen) {
         .stdio, .ip4 => .listen,
         .none => if (arg_mode == .run and emit_bin == .yes_default_path)
-            .@"zig run"
+            .@"zest run"
         else if (arg_mode == .zig_test and emit_bin == .yes_default_path)
-            .@"zig test"
+            .@"zest test"
         else
             null,
     };
@@ -3902,15 +3916,15 @@ fn buildOutputType(
                     if (t.arch == target.cpu.arch and t.os == target.os.tag) {
                         // If there's a `glibc_min`, there's also an `os_ver`.
                         if (t.glibc_min) |glibc_min| {
-                            std.log.info("zig can provide libc for related target {t}-{t}.{f}-{t}.{d}.{d}", .{
+                            std.log.info("Zest can provide libc for related target {t}-{t}.{f}-{t}.{d}.{d}", .{
                                 t.arch, t.os, t.os_ver.?, t.abi, glibc_min.major, glibc_min.minor,
                             });
                         } else if (t.os_ver) |os_ver| {
-                            std.log.info("zig can provide libc for related target {t}-{t}.{f}-{t}", .{
+                            std.log.info("Zest can provide libc for related target {t}-{t}.{f}-{t}", .{
                                 t.arch, t.os, os_ver, t.abi,
                             });
                         } else {
-                            std.log.info("zig can provide libc for related target {t}-{t}-{t}", .{
+                            std.log.info("Zest can provide libc for related target {t}-{t}-{t}", .{
                                 t.arch, t.os, t.abi,
                             });
                         }
@@ -4455,9 +4469,9 @@ fn createModule(
             error.SanitizeThreadRequiresPie => fatal("thread sanitization requires position independent executables", .{}),
             error.SanitizeThreadRequiresLlvmBackend => fatal("thread sanitization requires the LLVM backend", .{}),
             error.BackendLacksErrorTracing => fatal("the selected backend has not yet implemented error return tracing", .{}),
-            error.LlvmLibraryUnavailable => fatal("zig was compiled without LLVM libraries", .{}),
-            error.LldUnavailable => fatal("zig was compiled without LLD libraries", .{}),
-            error.ClangUnavailable => fatal("zig was compiled without Clang libraries", .{}),
+            error.LlvmLibraryUnavailable => fatal("Zest was compiled without LLVM libraries", .{}),
+            error.LldUnavailable => fatal("Zest was compiled without LLD libraries", .{}),
+            error.ClangUnavailable => fatal("Zest was compiled without Clang libraries", .{}),
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
             error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
@@ -5414,7 +5428,7 @@ fn argsCopyZ(alloc: Allocator, args: []const []const u8) ![:null]?[*:0]u8 {
 
 pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig cc` and `zig c++` unavailable: compiler built without LLVM extensions", .{});
+        fatal("`zest cc` and `zest c++` unavailable: Zest was built without LLVM extensions", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
@@ -5428,7 +5442,7 @@ pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!
 
 pub fn llvmArMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig ar`, `zig dlltool`, `zig ranlib', and `zig lib` unavailable: compiler built without LLVM extensions", .{});
+        fatal("`zest ar`, `zest dlltool`, `zest ranlib`, and `zest lib` unavailable: Zest was built without LLVM extensions", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
@@ -5451,7 +5465,7 @@ pub fn lldMain(
     can_exit_early: bool,
 ) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig {s}` unavailable: compiler built without LLVM extensions", .{args[0]});
+        fatal("`zest {s}` unavailable: Zest was built without LLVM extensions", .{if (args.len > 1) args[1] else if (args.len == 1) args[0] else "lld"});
 
     // Print a warning if lld is called multiple times in the same process,
     // since it may misbehave
@@ -5813,7 +5827,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
                 }
             }
             if (!build_options.enable_debug_extensions) {
-                fatal("-t option only available in builds of zig with debug extensions", .{});
+                fatal("-t option only available in builds of Zest with debug extensions", .{});
             }
 
             {
@@ -5878,7 +5892,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
             }
 
             if (!build_options.enable_debug_extensions) {
-                fatal("-t option only available in builds of zig with debug extensions", .{});
+                fatal("-t option only available in builds of Zest with debug extensions", .{});
             }
 
             try @import("print_zoir.zig").renderToWriter(zoir, arena, stdout_bw);
@@ -6391,7 +6405,7 @@ fn randInt(io: Io, comptime T: type) T {
 
 fn addDebugLog(arena: Allocator, scope_name: []const u8) error{OutOfMemory}!void {
     if (!build_options.enable_logging) {
-        warn("Zig was compiled without logging enabled (-Dlog). --debug-log has no effect.", .{});
+        warn("Zest was compiled without logging enabled (-Dlog). --debug-log has no effect.", .{});
     } else {
         try log_scopes.append(arena, scope_name);
     }

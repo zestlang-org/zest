@@ -3,6 +3,7 @@
 
 const Flush = @This();
 const Wasm = @import("../Wasm.zig");
+const Archive = @import("Archive.zig");
 const Object = @import("Object.zig");
 const Zcu = @import("../../Zcu.zig");
 const Alignment = Wasm.Alignment;
@@ -247,7 +248,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         .wasm64 => true,
         else => unreachable,
     };
-    const is_obj = comp.config.output_mode == .Obj;
+    const is_obj = wasm.base.isRelocatable();
     const allow_undefined = is_obj or wasm.import_symbols;
     const zcu_references = if (comp.zcu) |zcu| try zcu.resolveReferences() else null;
 
@@ -1716,22 +1717,113 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             },
         }
 
-        var debug_bytes = std.array_list.Managed(u8).init(gpa);
-        defer debug_bytes.deinit();
-
         try emitProducerSection(gpa, binary_bytes);
-        try emitFeaturesSection(gpa, binary_bytes, target);
     }
+
+    // Relocatable objects (including static library members) always require a
+    // `target_features` custom section even when debug info is stripped, because
+    // `Wasm/Object.zig` validates feature compatibility from it during linking.
+    if (is_obj or comp.config.debug_format != .strip) {
+        try emitFeaturesSection(gpa, binary_bytes, target, is_obj);
+    }
+
+    // For static libraries (`lib*.a`), wrap the emitted relocatable wasm object
+    // in a GNU/SysV `ar` archive with a `/` symbol table indexing every defined
+    // non-local symbol so downstream Wasm links (and `ar`/`llvm-ar`) can load it.
+    var archive_bytes: ArrayList(u8) = .empty;
+    defer archive_bytes.deinit(gpa);
+
+    const output_bytes: []const u8 = if (wasm.base.isStaticLib()) blk: {
+        try wrapRelocatableArchive(f, wasm, binary_bytes.items, &archive_bytes);
+        break :blk archive_bytes.items;
+    } else binary_bytes.items;
 
     // Finally, write the entire binary into the file.
     var file_writer = wasm.base.file.?.writer(io, &.{});
-    file_writer.interface.writeAll(binary_bytes.items) catch |err| switch (err) {
+    file_writer.interface.writeAll(output_bytes) catch |err| switch (err) {
         error.WriteFailed => return file_writer.err.?,
     };
     file_writer.end() catch |err| switch (err) {
         error.WriteFailed => return file_writer.err.?,
         else => |e| return e,
     };
+}
+
+/// Collects every defined non-local symbol emitted into `WASM_SYMBOL_TABLE` and
+/// wraps `object_bytes` into a deterministic GNU/SysV `ar` archive.
+fn wrapRelocatableArchive(
+    f: *const Flush,
+    wasm: *Wasm,
+    object_bytes: []const u8,
+    archive_bytes: *ArrayList(u8),
+) (Allocator.Error || error{FileTooBig})!void {
+    const gpa = wasm.base.comp.gpa;
+
+    var sym_set: std.array_hash_map.String(void) = .empty;
+    defer sym_set.deinit(gpa);
+
+    for (wasm.functions.keys()) |resolution| {
+        const flags = resolution.flags(wasm);
+        if (!flags.undefined and flags.binding != .local) {
+            try sym_set.put(gpa, resolution.name(wasm).?, {});
+        }
+    }
+    for (f.function_export_symbols.keys(), f.function_export_symbols.values()) |name_string, symbol| {
+        if (!symbol.flags.undefined and symbol.flags.binding != .local) {
+            try sym_set.put(gpa, name_string.slice(wasm), {});
+        }
+    }
+    for (wasm.datas.keys()) |resolution| {
+        const flags = resolution.flags(wasm);
+        if (!flags.undefined and flags.binding != .local) {
+            var buf: [32]u8 = undefined;
+            const name = resolution.name(wasm, &buf);
+            assert(@intFromPtr(name.ptr) < @intFromPtr(&buf) or
+                @intFromPtr(name.ptr) >= @intFromPtr(&buf) + buf.len);
+            try sym_set.put(gpa, name, {});
+        }
+    }
+    for (f.data_exports.keys(), f.data_exports.values()) |name_string, symbol| {
+        if (!symbol.flags.undefined and symbol.flags.binding != .local) {
+            try sym_set.put(gpa, name_string.slice(wasm), {});
+        }
+    }
+    for (wasm.globals.keys()) |resolution| {
+        const flags = resolution.flags(wasm);
+        if (!flags.undefined and flags.binding != .local) {
+            var buf: [32]u8 = undefined;
+            const name = resolution.name(wasm, &buf).?;
+            assert(@intFromPtr(name.ptr) < @intFromPtr(&buf) or
+                @intFromPtr(name.ptr) >= @intFromPtr(&buf) + buf.len);
+            try sym_set.put(gpa, name, {});
+        }
+    }
+    for (wasm.tables.keys()) |resolution| {
+        const flags = resolution.flags(wasm);
+        if (!flags.undefined and flags.binding != .local) {
+            try sym_set.put(gpa, resolution.name(wasm).?, {});
+        }
+    }
+
+    const sym_names = try gpa.dupe([]const u8, sym_set.keys());
+    defer gpa.free(sym_names);
+    mem.sortUnstable([]const u8, sym_names, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.lessThan);
+
+    const base = std.fs.path.basename(wasm.name);
+    const stem = if (mem.endsWith(u8, base, ".a")) base[0 .. base.len - 2] else base;
+    // Guard against ar header/strtab delimiters (`/\n\x00`) arriving via
+    // unusual `-femit-bin=` filenames on POSIX filesystems.
+    const member_name = if (stem.len > 0 and mem.findAny(u8, stem, "/\n\x00") == null)
+        try std.fmt.allocPrint(gpa, "{s}.o", .{stem})
+    else
+        try gpa.dupe(u8, "object.o");
+    defer gpa.free(member_name);
+
+    try Archive.writeSingleMember(gpa, archive_bytes, member_name, object_bytes, sym_names);
 }
 
 const VirtualAddrs = struct {
@@ -1837,9 +1929,10 @@ fn emitFeaturesSection(
     gpa: Allocator,
     binary_bytes: *ArrayList(u8),
     target: *const std.Target,
+    is_obj: bool,
 ) Allocator.Error!void {
     const feature_count = target.cpu.features.count();
-    if (feature_count == 0) return;
+    if (feature_count == 0 and !is_obj) return;
 
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);

@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const codegen = @import("../../codegen.zig");
 const link = @import("../../link.zig");
+const target_util = @import("../../target.zig");
 const log = std.log.scoped(.codegen);
 const tracking_log = std.log.scoped(.tracking);
 const verbose_tracking_log = std.log.scoped(.verbose_tracking);
@@ -177593,7 +177594,10 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!cg.mod.pic and cg.target.ofmt == .elf) table: {
+    const allow_abs_jump_table = !cg.mod.pic and cg.target.ofmt == .elf and
+        !(cg.pt.zcu.comp.config.output_mode == .Obj and
+            target_util.requiresPic(cg.target, cg.pt.zcu.comp.config.link_libc));
+    if (allow_abs_jump_table) table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;

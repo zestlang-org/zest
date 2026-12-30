@@ -2600,7 +2600,7 @@ pub fn addCliTests(b: *std.Build) *Step {
             "info: created build.zig.zon\n" ++
             "info: created src" ++ s ++ "main.zig\n" ++
             "info: created src" ++ s ++ "root.zig\n" ++
-            "info: see `zig build --help` for a menu of options\n");
+            "info: see `zest build --help` for a menu of options\n");
 
         // Test missing output path.
         const bad_out_arg = "-femit-bin=does" ++ s ++ "not" ++ s ++ "exist" ++ s ++ "foo.exe";

@@ -1,0 +1,321 @@
+const std = @import("std");
+
+// ============================================================================
+// 1. CLBG spectralnorm (N = 5500) — exact port of Blood's spectralnorm.blood
+// ============================================================================
+fn matrixA(i: usize, j: usize) f64 {
+    const sum = i + j;
+    const denom = (sum * (sum + 1)) / 2 + i + 1;
+    return 1.0 / @as(f64, @floatFromInt(denom));
+}
+
+noinline fn av(n: usize, v: []const f64, out: []f64) void {
+    for (0..n) |i| {
+        var sum: f64 = 0.0;
+        for (0..n) |j| {
+            sum += matrixA(i, j) * v[j];
+        }
+        out[i] = sum;
+    }
+}
+
+noinline fn atv(n: usize, v: []const f64, out: []f64) void {
+    for (0..n) |i| {
+        var sum: f64 = 0.0;
+        for (0..n) |j| {
+            sum += matrixA(j, i) * v[j];
+        }
+        out[i] = sum;
+    }
+}
+
+fn atav(n: usize, v: []const f64, out: []f64, tmp: []f64) void {
+    av(n, v, tmp);
+    atv(n, tmp, out);
+}
+
+pub noinline fn runSpectralNorm(u: []f64, v: []f64, tmp: []f64) f64 {
+    const n = u.len;
+    @memset(u, 1.0);
+    for (0..10) |_| {
+        atav(n, u, v, tmp);
+        atav(n, v, u, tmp);
+    }
+    var vbv: f64 = 0.0;
+    var vv: f64 = 0.0;
+    for (0..n) |i| {
+        vbv += u[i] * v[i];
+        vv += v[i] * v[i];
+    }
+    return @sqrt(vbv / vv);
+}
+
+// ============================================================================
+// 2. CLBG nbody (50,000,000 iterations) — exact port of Blood's nbody.blood
+// ============================================================================
+const PI: f64 = 3.141592653589793;
+const SOLAR_MASS: f64 = 4.0 * PI * PI;
+const DAYS_PER_YEAR: f64 = 365.24;
+
+const Body = struct {
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    mass: f64,
+};
+
+fn initBodies() [5]Body {
+    return .{
+        .{ .x = 0, .y = 0, .z = 0, .vx = 0, .vy = 0, .vz = 0, .mass = SOLAR_MASS },
+        .{
+            .x = 4.84143144246472090e+00,
+            .y = -1.16032004402742839e+00,
+            .z = -1.03622044471123109e-01,
+            .vx = 1.66007664274403694e-03 * DAYS_PER_YEAR,
+            .vy = 7.69901118419740425e-03 * DAYS_PER_YEAR,
+            .vz = -6.90460016972063023e-05 * DAYS_PER_YEAR,
+            .mass = 9.54791938424326609e-04 * SOLAR_MASS,
+        },
+        .{
+            .x = 8.34336671824457987e+00,
+            .y = 4.12479856412430479e+00,
+            .z = -4.03523417114321381e-01,
+            .vx = -2.76742510726862411e-03 * DAYS_PER_YEAR,
+            .vy = 4.99852801234917238e-03 * DAYS_PER_YEAR,
+            .vz = 2.30417297573763929e-05 * DAYS_PER_YEAR,
+            .mass = 2.85885980666130812e-04 * SOLAR_MASS,
+        },
+        .{
+            .x = 1.28943695621391310e+01,
+            .y = -1.51111514016986312e+01,
+            .z = -2.23307578892655734e-01,
+            .vx = 2.96460137564761618e-03 * DAYS_PER_YEAR,
+            .vy = 2.37847173959480950e-03 * DAYS_PER_YEAR,
+            .vz = -2.96589568540237556e-05 * DAYS_PER_YEAR,
+            .mass = 4.36624404335156298e-05 * SOLAR_MASS,
+        },
+        .{
+            .x = 1.53796971148509165e+01,
+            .y = -2.59193146099879641e+01,
+            .z = 1.79258772950371181e-01,
+            .vx = 2.68067772490389322e-03 * DAYS_PER_YEAR,
+            .vy = 1.62824170038242295e-03 * DAYS_PER_YEAR,
+            .vz = -9.51592254519715870e-05 * DAYS_PER_YEAR,
+            .mass = 5.15138902046611451e-05 * SOLAR_MASS,
+        },
+    };
+}
+
+fn offsetMomentum(bodies: *[5]Body) void {
+    var px: f64 = 0;
+    var py: f64 = 0;
+    var pz: f64 = 0;
+    for (0..5) |i| {
+        px += bodies[i].vx * bodies[i].mass;
+        py += bodies[i].vy * bodies[i].mass;
+        pz += bodies[i].vz * bodies[i].mass;
+    }
+    bodies[0].vx = -px / SOLAR_MASS;
+    bodies[0].vy = -py / SOLAR_MASS;
+    bodies[0].vz = -pz / SOLAR_MASS;
+}
+
+fn advance(bodies: *[5]Body, dt: f64) void {
+    for (0..5) |i| {
+        for ((i + 1)..5) |j| {
+            const dx = bodies[i].x - bodies[j].x;
+            const dy = bodies[i].y - bodies[j].y;
+            const dz = bodies[i].z - bodies[j].z;
+            const dist = @sqrt(dx * dx + dy * dy + dz * dz);
+            const mag = dt / (dist * dist * dist);
+            bodies[i].vx -= dx * bodies[j].mass * mag;
+            bodies[i].vy -= dy * bodies[j].mass * mag;
+            bodies[i].vz -= dz * bodies[j].mass * mag;
+            bodies[j].vx += dx * bodies[i].mass * mag;
+            bodies[j].vy += dy * bodies[i].mass * mag;
+            bodies[j].vz += dz * bodies[i].mass * mag;
+        }
+    }
+    for (0..5) |i| {
+        bodies[i].x += dt * bodies[i].vx;
+        bodies[i].y += dt * bodies[i].vy;
+        bodies[i].z += dt * bodies[i].vz;
+    }
+}
+
+fn energy(bodies: *const [5]Body) f64 {
+    var e: f64 = 0.0;
+    for (0..5) |i| {
+        e += 0.5 * bodies[i].mass *
+            (bodies[i].vx * bodies[i].vx + bodies[i].vy * bodies[i].vy + bodies[i].vz * bodies[i].vz);
+        for ((i + 1)..5) |j| {
+            const dx = bodies[i].x - bodies[j].x;
+            const dy = bodies[i].y - bodies[j].y;
+            const dz = bodies[i].z - bodies[j].z;
+            const dist = @sqrt(dx * dx + dy * dy + dz * dz);
+            e -= (bodies[i].mass * bodies[j].mass) / dist;
+        }
+    }
+    return e;
+}
+
+pub const NbodyResult = struct { e0: f64, e1: f64 };
+
+pub noinline fn runNbody() NbodyResult {
+    var bodies: [5]Body = initBodies();
+    offsetMomentum(&bodies);
+    const e0 = energy(&bodies);
+    var i: usize = 0;
+    while (i < 50_000_000) : (i += 1) {
+        advance(&bodies, 0.01);
+    }
+    const e1 = energy(&bodies);
+    return .{ .e0 = e0, .e1 = e1 };
+}
+
+// ============================================================================
+// 3. CLBG fannkuchredux (N = 12) — exact port of Blood's fannkuchredux.blood
+// ============================================================================
+pub const FannkuchResult = struct { checksum: i32, max_flips: i32 };
+
+pub noinline fn runFannkuchRedux() FannkuchResult {
+    const n: usize = 12;
+    var perm: [12]i32 = @splat(0);
+    var perm1: [12]i32 = @splat(0);
+    var count: [12]i32 = @splat(0);
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        perm1[i] = @intCast(i);
+    }
+
+    var max_flips: i32 = 0;
+    var checksum: i32 = 0;
+    var r: usize = n;
+    var nperm: u64 = 0;
+
+    while (true) {
+        while (r != 1) {
+            count[r - 1] = @intCast(r);
+            r -= 1;
+        }
+
+        i = 0;
+        while (i < n) : (i += 1) {
+            perm[i] = perm1[i];
+        }
+
+        var flips: i32 = 0;
+        var k: usize = @intCast(perm[0]);
+        while (k != 0) {
+            const k2: usize = (k + 1) / 2;
+            i = 0;
+            while (i < k2) : (i += 1) {
+                const tmp = perm[i];
+                perm[i] = perm[k - i];
+                perm[k - i] = tmp;
+            }
+            flips += 1;
+            k = @intCast(perm[0]);
+        }
+
+        if (flips > max_flips) max_flips = flips;
+        if ((nperm & 1) == 0) {
+            checksum += flips;
+        } else {
+            checksum -= flips;
+        }
+        nperm += 1;
+
+        while (true) {
+            if (r == n) return .{ .checksum = checksum, .max_flips = max_flips };
+            const perm0 = perm1[0];
+            i = 0;
+            while (i < r) : (i += 1) {
+                perm1[i] = perm1[i + 1];
+            }
+            perm1[r] = perm0;
+            count[r] -= 1;
+            if (count[r] > 0) break;
+            r += 1;
+        }
+    }
+}
+
+// ============================================================================
+// 4. CLBG binarytrees (N = 21) — Core .zest safe per-node std.zest.Box(TreeNode)
+// ============================================================================
+pub const TreeNode = struct {
+    left: ?std.zest.Box(TreeNode),
+    right: ?std.zest.Box(TreeNode),
+};
+
+pub const BinaryTreesResult = struct {
+    stretch_check: i64,
+    total_check: i64,
+    long_lived_check: i64,
+};
+
+fn bottomUpTreeSafe(alloc: std.mem.Allocator, depth: i32) !std.zest.Box(TreeNode) {
+    if (depth > 0) {
+        var box = try std.zest.Box(TreeNode).init(alloc, .{ .left = null, .right = null });
+        errdefer box.deinit(alloc);
+        var left = try bottomUpTreeSafe(alloc, depth - 1);
+        const right = bottomUpTreeSafe(alloc, depth - 1) catch |err| {
+            left.deinit(alloc);
+            return err;
+        };
+        var prev = box.replace(.{ .left = left, .right = right });
+        std.zest.deinitOwned(TreeNode, &prev, alloc);
+        return box;
+    }
+    return std.zest.Box(TreeNode).init(alloc, .{ .left = null, .right = null });
+}
+
+fn itemCheckSafe(tree: *const std.zest.Box(TreeNode)) i64 {
+    const node = tree.get();
+    if (node.left) |*l| {
+        if (node.right) |*r| {
+            return 1 + itemCheckSafe(l) + itemCheckSafe(r);
+        }
+    }
+    return 1;
+}
+
+pub noinline fn runBinaryTreesSafe(alloc: std.mem.Allocator, n: i32) !BinaryTreesResult {
+    const min_depth: i32 = 4;
+    const max_depth: i32 = if (min_depth + 2 > n) min_depth + 2 else n;
+
+    const stretch_depth = max_depth + 1;
+    var stretch_tree = try bottomUpTreeSafe(alloc, stretch_depth);
+    const stretch_check = itemCheckSafe(&stretch_tree);
+    stretch_tree.deinit(alloc);
+
+    var long_lived_tree = try bottomUpTreeSafe(alloc, max_depth);
+    defer long_lived_tree.deinit(alloc);
+
+    var total_check: i64 = 0;
+    var depth: i32 = min_depth;
+    while (depth <= max_depth) : (depth += 2) {
+        const shift: u5 = @intCast(max_depth - depth + min_depth);
+        const iterations: i32 = @as(i32, 1) << shift;
+        var check: i64 = 0;
+        var i: i32 = 0;
+        while (i < iterations) : (i += 1) {
+            var temp_tree = try bottomUpTreeSafe(alloc, depth);
+            check += itemCheckSafe(&temp_tree);
+            temp_tree.deinit(alloc);
+        }
+        total_check += check;
+    }
+
+    const long_lived_check = itemCheckSafe(&long_lived_tree);
+    return .{
+        .stretch_check = stretch_check,
+        .total_check = total_check,
+        .long_lived_check = long_lived_check,
+    };
+}

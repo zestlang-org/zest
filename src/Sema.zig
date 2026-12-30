@@ -13014,12 +13014,20 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     const operand_src = block.tokenOffset(inst_data.src_tok);
     const operand = sema.code.nullTerminatedString(extra.path);
 
-    const result = pt.doImport(block.getFileScope(zcu), operand) catch |err| switch (err) {
+    var load_err: ?anyerror = null;
+    const result = pt.importFileOnDemand(block.getFileScopeIndex(zcu), extra.path, operand, &load_err) catch |err| switch (err) {
         error.ModuleNotFound => return sema.fail(block, operand_src, "no module named '{s}' available within module '{s}'", .{
             operand, block.getFileScope(zcu).mod.?.fully_qualified_name,
         }),
-        error.IllegalZigImport => unreachable, // caught before semantic analysis
-        error.OutOfMemory => |e| return e,
+        error.IllegalZigImport => return sema.fail(block, operand_src, "this compiler implementation does not allow importing files from this directory", .{}),
+        error.FileOutsideModuleRoot => return sema.fail(block, operand_src, "import of file outside module path", .{}),
+        error.MultiModuleError => return sema.fail(block, operand_src, "file exists in multiple modules", .{}),
+        error.AstGenFailure => return sema.fail(block, operand_src, "unable to import '{s}' due to previous errors", .{operand}),
+        error.FileLoadFailed => if (load_err) |e|
+            return sema.fail(block, operand_src, "unable to load '{s}': {t}", .{ operand, e })
+        else
+            return sema.fail(block, operand_src, "unable to load '{s}'", .{operand}),
+        error.OutOfMemory, error.Canceled => |e| return e,
     };
     const file_index = result.file;
     const file = zcu.fileByIndex(file_index);
@@ -35455,6 +35463,7 @@ pub fn flushExports(sema: *Sema) !void {
             .len = @intCast(sema.exports.items.len),
         });
     }
+    zcu.exports_gen +%= 1;
 }
 
 pub const castMemory = @import("Sema/reinterpret.zig").castMemory;

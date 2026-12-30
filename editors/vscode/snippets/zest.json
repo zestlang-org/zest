@@ -107,5 +107,88 @@
       "$0"
     ],
     "description": "Reference-counted shared polymorphic Rc(I) with defer deinit"
+  },
+  "GPU Compute Kernel": {
+    "prefix": "gpu_kernel",
+    "body": [
+      "const gk = @import(\"std\").zest.gpu.kernel;",
+      "",
+      "const ${1:KernelPush} = extern struct {",
+      "    input: gk.ConstGlobalSlice(${2:f32}),",
+      "    output: gk.GlobalSlice(${2:f32}),",
+      "    len: u32,",
+      "    _pad: u32 = 0,",
+      "};",
+      "",
+      "const pc = gk.PushRoot(${1:KernelPush}, \"${3:pc}\");",
+      "",
+      "export fn ${4:main}() callconv(.{ .spirv_kernel = .{ .x = ${5:64}, .y = 1, .z = 1 } }) void {",
+      "    const idx = gk.Dispatch.globalIdX();",
+      "    const len = pc.field(\"len\");",
+      "    const input = pc.field(\"input\");",
+      "    const output = pc.field(\"output\");",
+      "    if ((@intFromBool(idx >= len) | @intFromBool(len > input.len()) | @intFromBool(len > output.len())) != 0) return;",
+      "    output.store(idx, input.load(idx));",
+      "    $0",
+      "}"
+    ],
+    "description": "Core .zest GPU compute kernel using std.zest.gpu.kernel (zero raw pointers)"
+  },
+  "Arena": {
+    "prefix": "arena",
+    "body": [
+      "var ${1:arena} = std.zest.Arena.init(${2:alloc});",
+      "defer ${1:arena}.deinit();",
+      "const ${3:buf} = try ${1:arena}.alloc(${4:u8}, ${5:256});",
+      "$0"
+    ],
+    "description": "Chunked bump std.zest.Arena with scope-bound borrows and defer deinit"
+  },
+  "Uring Runtime": {
+    "prefix": "uring",
+    "body": [
+      "var ${1:rt}: std.zest.Uring = .uninit;",
+      "try ${1:rt}.init(${2:alloc}, .{});",
+      "defer ${1:rt}.deinit();",
+      "const ${3:io} = ${1:rt}.io();",
+      "_ = ${3:io};",
+      "$0"
+    ],
+    "description": "Initialize an M:N Linux io_uring async runtime (std.zest.Uring)"
+  },
+  "CPU Profiler (pprof)": {
+    "prefix": "pprof",
+    "body": [
+      "var ${1:cpu} = try std.zest.pprof.CpuProfile.start(${2:alloc}, .{ .hz = ${3:100} });",
+      "errdefer if (${1:cpu}.stop()) |ignored| {",
+      "    var p = ignored;",
+      "    p.deinit();",
+      "} else |_| {};",
+      "$0",
+      "var ${4:profile} = try ${1:cpu}.stop();",
+      "defer ${4:profile}.deinit();"
+    ],
+    "description": "Capture a zero-privilege SIGPROF CPU profile via std.zest.pprof.CpuProfile"
+  },
+  "Cell": {
+    "prefix": "cell",
+    "body": [
+      "var ${1:cell} = std.zest.Cell(${2:u32}).init(${3:0});",
+      "${1:cell}.set(${1:cell}.get() + 1);",
+      "$0"
+    ],
+    "description": "Single-threaded interior-mutable value cell (std.zest.Cell)"
+  },
+  "AllocBudget": {
+    "prefix": "allocbudget",
+    "body": [
+      "var ${1:budget} = std.zest.AllocBudget.init(${2:std.testing.allocator}, .{ .max_allocs = ${3:0} });",
+      "const ${4:alloc} = ${1:budget}.allocator();",
+      "_ = ${4:alloc};",
+      "$0",
+      "try ${1:budget}.expectZeroAllocs();",
+      "try ${1:budget}.expectZeroLeaks();"
+    ],
+    "description": "Zero-overhead allocation budget and leak assertion wrapper (std.zest.AllocBudget)"
   }
 }

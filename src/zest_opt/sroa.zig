@@ -17,104 +17,15 @@ const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
 
+const air_rewrite = @import("air_rewrite.zig");
 const air_walk = @import("air_walk.zig");
 const fold = @import("fold.zig");
 
 pub const max_sroa_fields: usize = 8;
 const max_sroa_rounds: u32 = 4;
 
-/// Offset/length descriptor for a slice inside `air.extra.items`.
-/// Because `air.extra` is append-only during rewrite passes, `(start, len)` pairs
-/// remain valid across reallocations of `air.extra.items`, avoiding per-body and
-/// per-switch-case `gpa.dupe` allocations.
-const ExtraRange = struct {
-    start: u32,
-    len: u32,
-};
-
-const SwitchCaseRange = struct {
-    items: ExtraRange,
-    ranges: ExtraRange, // `len` is in `[2]Air.Inst.Ref` units (`2 * len` u32 words).
-    body: ExtraRange,
-    /// Offset/length inside the caller's contiguous `case_insts_buf` when `body_changed` is true.
-    new_body: ExtraRange = .{ .start = 0, .len = 0 },
-    body_changed: bool = false,
-};
-
-fn collectSwitchCaseRanges(
-    air: *const Air,
-    gpa: Allocator,
-    sw: Air.UnwrappedSwitch,
-    out: *std.ArrayListUnmanaged(SwitchCaseRange),
-) Allocator.Error!ExtraRange {
-    try out.ensureTotalCapacity(gpa, sw.cases_len);
-    var cursor: u32 = sw.cases_start;
-    var case_i: u32 = 0;
-    while (case_i < sw.cases_len) : (case_i += 1) {
-        const extra = air.extraData(Air.SwitchBr.Case, cursor);
-        var idx: u32 = @intCast(extra.end);
-        const items_start = idx;
-        const items_len = extra.data.items_len;
-        idx += items_len;
-        const ranges_start = idx;
-        const ranges_len = extra.data.ranges_len;
-        idx += ranges_len * 2;
-        const body_start = idx;
-        const body_len = extra.data.body_len;
-        idx += body_len;
-        out.appendAssumeCapacity(.{
-            .items = .{ .start = items_start, .len = items_len },
-            .ranges = .{ .start = ranges_start, .len = ranges_len },
-            .body = .{ .start = body_start, .len = body_len },
-        });
-        cursor = idx;
-    }
-    return .{ .start = cursor, .len = sw.else_body_len };
-}
-
-fn emitRewrittenSwitchExtra(
-    air: *Air,
-    gpa: Allocator,
-    hints: ExtraRange,
-    cases: []const SwitchCaseRange,
-    case_insts_buf: []const Air.Inst.Index,
-    else_orig: ExtraRange,
-    else_new: []const Air.Inst.Index,
-    else_changed: bool,
-) Allocator.Error!u32 {
-    const final_else_len: u32 = if (else_changed) @intCast(else_new.len) else else_orig.len;
-    var total_words: usize = 2 + hints.len + final_else_len;
-    for (cases) |c| {
-        const blen: usize = if (c.body_changed) c.new_body.len else c.body.len;
-        total_words += 3 + c.items.len + @as(usize, c.ranges.len) * 2 + blen;
-    }
-    // Pre-allocate once so reading existing slices from `air.extra.items` below cannot
-    // be invalidated by reallocation; all source ranges lie strictly below `start`.
-    try air.extra.ensureUnusedCapacity(gpa, total_words);
-    const start: u32 = @intCast(air.extra.items.len);
-    air.extra.appendAssumeCapacity(@intCast(cases.len));
-    air.extra.appendAssumeCapacity(final_else_len);
-    air.extra.appendSliceAssumeCapacity(air.extra.items[hints.start..][0..hints.len]);
-    for (cases) |c| {
-        const blen: u32 = if (c.body_changed) c.new_body.len else c.body.len;
-        air.extra.appendAssumeCapacity(c.items.len);
-        air.extra.appendAssumeCapacity(c.ranges.len);
-        air.extra.appendAssumeCapacity(blen);
-        air.extra.appendSliceAssumeCapacity(air.extra.items[c.items.start..][0..c.items.len]);
-        air.extra.appendSliceAssumeCapacity(air.extra.items[c.ranges.start..][0 .. @as(usize, c.ranges.len) * 2]);
-        if (c.body_changed) {
-            air.extra.appendSliceAssumeCapacity(@ptrCast(case_insts_buf[c.new_body.start..][0..c.new_body.len]));
-        } else {
-            air.extra.appendSliceAssumeCapacity(air.extra.items[c.body.start..][0..c.body.len]);
-        }
-    }
-    if (else_changed) {
-        air.extra.appendSliceAssumeCapacity(@ptrCast(else_new));
-    } else {
-        air.extra.appendSliceAssumeCapacity(air.extra.items[else_orig.start..][0..else_orig.len]);
-    }
-    return start;
-}
+const ExtraRange = air_rewrite.ExtraRange;
+const SwitchCaseRange = air_rewrite.SwitchCaseRange;
 
 const FieldPtrInfo = struct {
     alloc: Air.Inst.Index,
@@ -215,21 +126,6 @@ const SroaCtx = struct {
             cur = next;
         }
         return cur;
-    }
-
-    fn appendInst(ctx: *SroaCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
-        const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
-        try ctx.air_instructions.append(ctx.gpa, .{ .tag = tag, .data = data });
-        ctx.air.instructions = ctx.air_instructions.slice();
-        return idx;
-    }
-
-    fn appendBlockExtra(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-        const start: u32 = @intCast(ctx.air.extra.items.len);
-        try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
-        ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
-        ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-        return start;
     }
 };
 
@@ -341,7 +237,7 @@ fn runSroaRound(
                     .child = field_ty.toIntern(),
                     .flags = .{ .size = .one, .alignment = ptr_align },
                 });
-                const fa = try ctx.appendInst(.alloc, .{ .ty = field_ptr_ty });
+                const fa = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .alloc, .{ .ty = field_ptr_ty });
                 info.field_allocs[fi] = fa;
                 info.field_ptr_tys[fi] = field_ptr_ty;
             }
@@ -815,7 +711,7 @@ fn rewriteMainBody(ctx: *SroaCtx) Allocator.Error!void {
     defer ctx.body_scratch.shrinkRetainingCapacity(saved);
     const list_changed = try rewriteBody(ctx, body_start, body_len);
     if (list_changed) {
-        const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+        const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
         ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
     }
 }
@@ -903,7 +799,7 @@ fn rewriteBody(
                 for (0..info.field_count) |fi| {
                     if (info.field_has_bits[fi]) {
                         const fa = info.field_allocs[fi].?;
-                        const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                        const lv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{
                             .ty = info.field_tys[fi],
                             .operand = fa.toRef(),
                         } });
@@ -918,7 +814,7 @@ fn rewriteBody(
                 for (0..info.field_count) |fi| {
                     ctx.air.extra.appendAssumeCapacity(@backingInt(elem_refs[fi]));
                 }
-                const agg = try ctx.appendInst(.aggregate_init, .{ .ty_pl = .{
+                const agg = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .aggregate_init, .{ .ty_pl = .{
                     .ty = info.struct_ty,
                     .payload = payload,
                 } });
@@ -976,7 +872,7 @@ fn emitSplitStructStore(
             for (0..info.field_count) |fi| {
                 if (!info.field_has_bits[fi]) continue;
                 const fa = info.field_allocs[fi] orelse continue;
-                const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
+                const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, store_tag, .{ .bin_op = .{
                     .lhs = fa.toRef(),
                     .rhs = elems[fi],
                 } });
@@ -993,7 +889,7 @@ fn emitSplitStructStore(
                 if (!info.field_has_bits[fi]) continue;
                 const fa = info.field_allocs[fi] orelse continue;
                 const undef_ref = try pt.undefRef(info.field_tys[fi]);
-                const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
+                const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, store_tag, .{ .bin_op = .{
                     .lhs = fa.toRef(),
                     .rhs = undef_ref,
                 } });
@@ -1007,7 +903,7 @@ fn emitSplitStructStore(
                     for (0..info.field_count) |fi| {
                         if (!info.field_has_bits[fi]) continue;
                         const fa = info.field_allocs[fi] orelse continue;
-                        const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, store_tag, .{ .bin_op = .{
                             .lhs = fa.toRef(),
                             .rhs = Air.internedToRef(elems[fi]),
                         } });
@@ -1019,7 +915,7 @@ fn emitSplitStructStore(
                     for (0..info.field_count) |fi| {
                         if (!info.field_has_bits[fi]) continue;
                         const fa = info.field_allocs[fi] orelse continue;
-                        const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, store_tag, .{ .bin_op = .{
                             .lhs = fa.toRef(),
                             .rhs = Air.internedToRef(elem_ip),
                         } });
@@ -1039,20 +935,20 @@ fn emitSplitStructStore(
         const fa = info.field_allocs[fi] orelse continue;
         const fv = if (info.is_array) blk: {
             const idx_val = try pt.intValue(.usize, fi);
-            break :blk try ctx.appendInst(.array_elem_val, .{ .bin_op = .{
+            break :blk try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .array_elem_val, .{ .bin_op = .{
                 .lhs = rhs,
                 .rhs = Air.internedToRef(idx_val.toIntern()),
             } });
         } else blk: {
             const payload: u32 = @intCast(ctx.air.extra.items.len);
             try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(rhs), @intCast(fi) });
-            break :blk try ctx.appendInst(.agg_field_val, .{ .ty_pl = .{
+            break :blk try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .agg_field_val, .{ .ty_pl = .{
                 .ty = info.field_tys[fi],
                 .payload = payload,
             } });
         };
         try out.append(ctx.gpa, fv);
-        const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
+        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, store_tag, .{ .bin_op = .{
             .lhs = fa.toRef(),
             .rhs = fv.toRef(),
         } });
@@ -1072,7 +968,7 @@ fn rewriteChildBodies(ctx: *SroaCtx, inst: Air.Inst.Index) Allocator.Error!void 
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -1102,7 +998,7 @@ fn rewriteChildBodies(ctx: *SroaCtx, inst: Air.Inst.Index) Allocator.Error!void 
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].pl_op.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -1170,7 +1066,7 @@ fn rewriteChildBodies(ctx: *SroaCtx, inst: Air.Inst.Index) Allocator.Error!void 
             };
             var case_ranges: std.ArrayListUnmanaged(SwitchCaseRange) = .empty;
             defer case_ranges.deinit(ctx.gpa);
-            const else_orig = try collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
+            const else_orig = try air_rewrite.collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
 
             var case_insts_buf: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer case_insts_buf.deinit(ctx.gpa);
@@ -1194,7 +1090,7 @@ fn rewriteChildBodies(ctx: *SroaCtx, inst: Air.Inst.Index) Allocator.Error!void 
             ctx.body_scratch.shrinkRetainingCapacity(saved);
             const else_changed = if (else_orig.len > 0) try rewriteBody(ctx, else_orig.start, else_orig.len) else false;
             if (any_case_changed or else_changed) {
-                const start = try emitRewrittenSwitchExtra(
+                const start = try air_rewrite.emitRewrittenSwitchExtra(
                     ctx.air,
                     ctx.gpa,
                     hints,
@@ -1278,21 +1174,6 @@ const FieldLoadCtx = struct {
         }
         return cur;
     }
-
-    fn appendInst(ctx: *FieldLoadCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
-        const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
-        try ctx.air_instructions.append(ctx.gpa, .{ .tag = tag, .data = data });
-        ctx.air.instructions = ctx.air_instructions.slice();
-        return idx;
-    }
-
-    fn appendBlockExtra(ctx: *FieldLoadCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-        const start: u32 = @intCast(ctx.air.extra.items.len);
-        try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
-        ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
-        ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-        return start;
-    }
 };
 
 fn lowerStructFieldLoads(
@@ -1375,7 +1256,7 @@ fn lowerStructFieldLoads(
     const saved = ctx.body_scratch.items.len;
     defer ctx.body_scratch.shrinkRetainingCapacity(saved);
     if (try rewriteFieldLoadsBody(&ctx, @intCast(main_extra.end), main_extra.data.body_len)) {
-        const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+        const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
         ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
     }
     return true;
@@ -1670,18 +1551,18 @@ fn emitFieldLoad(
         .flags = .{ .size = .one, .is_const = is_const, .alignment = align_flag },
     });
     const fp = switch (fi) {
-        0 => try ctx.appendInst(.struct_field_ptr_index_0, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-        1 => try ctx.appendInst(.struct_field_ptr_index_1, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-        2 => try ctx.appendInst(.struct_field_ptr_index_2, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-        3 => try ctx.appendInst(.struct_field_ptr_index_3, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        0 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_0, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        1 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_1, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        2 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_2, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        3 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_3, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
         else => blk: {
             const payload: u32 = @intCast(ctx.air.extra.items.len);
             try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(ptr_ref), @as(u32, fi) });
-            break :blk try ctx.appendInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } });
+            break :blk try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr, .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } });
         },
     };
     try out.append(ctx.gpa, fp);
-    const fv = try ctx.appendInst(.load, .{ .ty_op = .{ .ty = field_ty, .operand = fp.toRef() } });
+    const fv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{ .ty = field_ty, .operand = fp.toRef() } });
     try out.append(ctx.gpa, fv);
     return fv.toRef();
 }
@@ -1763,7 +1644,7 @@ fn rewriteFieldLoadChildBodies(ctx: *FieldLoadCtx, inst: Air.Inst.Index) Allocat
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteFieldLoadsBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -1793,7 +1674,7 @@ fn rewriteFieldLoadChildBodies(ctx: *FieldLoadCtx, inst: Air.Inst.Index) Allocat
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteFieldLoadsBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].pl_op.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -1861,7 +1742,7 @@ fn rewriteFieldLoadChildBodies(ctx: *FieldLoadCtx, inst: Air.Inst.Index) Allocat
             };
             var case_ranges: std.ArrayListUnmanaged(SwitchCaseRange) = .empty;
             defer case_ranges.deinit(ctx.gpa);
-            const else_orig = try collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
+            const else_orig = try air_rewrite.collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
 
             var case_insts_buf: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer case_insts_buf.deinit(ctx.gpa);
@@ -1885,7 +1766,7 @@ fn rewriteFieldLoadChildBodies(ctx: *FieldLoadCtx, inst: Air.Inst.Index) Allocat
             ctx.body_scratch.shrinkRetainingCapacity(saved);
             const else_changed = if (else_orig.len > 0) try rewriteFieldLoadsBody(ctx, else_orig.start, else_orig.len) else false;
             if (any_case_changed or else_changed) {
-                const start = try emitRewrittenSwitchExtra(
+                const start = try air_rewrite.emitRewrittenSwitchExtra(
                     ctx.air,
                     ctx.gpa,
                     hints,
@@ -1978,21 +1859,6 @@ const UnionLoadCtx = struct {
             cur = next;
         }
         return cur;
-    }
-
-    fn appendInst(ctx: *UnionLoadCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
-        const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
-        try ctx.air_instructions.append(ctx.gpa, .{ .tag = tag, .data = data });
-        ctx.air.instructions = ctx.air_instructions.slice();
-        return idx;
-    }
-
-    fn appendBlockExtra(ctx: *UnionLoadCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-        const start: u32 = @intCast(ctx.air.extra.items.len);
-        try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
-        ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
-        ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-        return start;
     }
 };
 
@@ -2089,7 +1955,7 @@ fn lowerUnionFieldLoads(
     const saved = ctx.body_scratch.items.len;
     defer ctx.body_scratch.shrinkRetainingCapacity(saved);
     if (try rewriteUnionLoadsBody(&ctx, @intCast(main_extra.end), main_extra.data.body_len)) {
-        const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+        const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
         ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
     }
     return true;
@@ -2316,13 +2182,13 @@ fn rewriteUnionLoadsBody(
                         .flags = .{ .size = .one, .is_const = is_const, .alignment = align_flag },
                     });
                     const tag_ptr = if (tag_off == 0)
-                        try ctx.appendInst(.ptr_cast, .{ .ty_op = .{ .ty = tag_ptr_ty, .operand = ptr_ref } })
+                        try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_cast, .{ .ty_op = .{ .ty = tag_ptr_ty, .operand = ptr_ref } })
                     else blk: {
                         const byte_ptr_ty = try pt.ptrType(.{
                             .child = .u8_type,
                             .flags = .{ .size = .many, .is_const = is_const, .alignment = .none },
                         });
-                        const bp = try ctx.appendInst(.ptr_cast, .{ .ty_op = .{ .ty = byte_ptr_ty, .operand = ptr_ref } });
+                        const bp = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_cast, .{ .ty_op = .{ .ty = byte_ptr_ty, .operand = ptr_ref } });
                         try ctx.body_scratch.append(ctx.gpa, bp);
                         const off_val = try pt.intValue(.usize, tag_off);
                         const add_payload: u32 = @intCast(ctx.air.extra.items.len);
@@ -2330,12 +2196,12 @@ fn rewriteUnionLoadsBody(
                             @backingInt(bp.toRef()),
                             @backingInt(Air.internedToRef(off_val.toIntern())),
                         });
-                        const op = try ctx.appendInst(.ptr_add, .{ .ty_pl = .{ .ty = byte_ptr_ty, .payload = add_payload } });
+                        const op = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_add, .{ .ty_pl = .{ .ty = byte_ptr_ty, .payload = add_payload } });
                         try ctx.body_scratch.append(ctx.gpa, op);
-                        break :blk try ctx.appendInst(.ptr_cast, .{ .ty_op = .{ .ty = tag_ptr_ty, .operand = op.toRef() } });
+                        break :blk try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_cast, .{ .ty_op = .{ .ty = tag_ptr_ty, .operand = op.toRef() } });
                     };
                     try ctx.body_scratch.append(ctx.gpa, tag_ptr);
-                    const tag_load = try ctx.appendInst(.load, .{ .ty_op = .{ .ty = cand.tag_ty, .operand = tag_ptr.toRef() } });
+                    const tag_load = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{ .ty = cand.tag_ty, .operand = tag_ptr.toRef() } });
                     try ctx.body_scratch.append(ctx.gpa, tag_load);
                     ctx.repl[bi] = tag_load.toRef();
                     ctx.repl_count += 1;
@@ -2362,18 +2228,18 @@ fn rewriteUnionLoadsBody(
                         .flags = .{ .size = .one, .is_const = is_const, .alignment = align_flag },
                     });
                     const fp = switch (ex.field_idx) {
-                        0 => try ctx.appendInst(.struct_field_ptr_index_0, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                        1 => try ctx.appendInst(.struct_field_ptr_index_1, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                        2 => try ctx.appendInst(.struct_field_ptr_index_2, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                        3 => try ctx.appendInst(.struct_field_ptr_index_3, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+                        0 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_0, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+                        1 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_1, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+                        2 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_2, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+                        3 => try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr_index_3, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
                         else => blk: {
                             const payload: u32 = @intCast(ctx.air.extra.items.len);
                             try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(ptr_ref), ex.field_idx });
-                            break :blk try ctx.appendInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } });
+                            break :blk try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .struct_field_ptr, .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } });
                         },
                     };
                     try ctx.body_scratch.append(ctx.gpa, fp);
-                    const fv = try ctx.appendInst(.load, .{ .ty_op = .{ .ty = field_ty, .operand = fp.toRef() } });
+                    const fv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{ .ty = field_ty, .operand = fp.toRef() } });
                     try ctx.body_scratch.append(ctx.gpa, fv);
                     ctx.repl[bi] = fv.toRef();
                     ctx.repl_count += 1;
@@ -2414,7 +2280,7 @@ fn rewriteUnionLoadChildBodies(ctx: *UnionLoadCtx, inst: Air.Inst.Index) Allocat
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteUnionLoadsBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -2444,7 +2310,7 @@ fn rewriteUnionLoadChildBodies(ctx: *UnionLoadCtx, inst: Air.Inst.Index) Allocat
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteUnionLoadsBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].pl_op.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -2512,7 +2378,7 @@ fn rewriteUnionLoadChildBodies(ctx: *UnionLoadCtx, inst: Air.Inst.Index) Allocat
             };
             var case_ranges: std.ArrayListUnmanaged(SwitchCaseRange) = .empty;
             defer case_ranges.deinit(ctx.gpa);
-            const else_orig = try collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
+            const else_orig = try air_rewrite.collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
 
             var case_insts_buf: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer case_insts_buf.deinit(ctx.gpa);
@@ -2536,7 +2402,7 @@ fn rewriteUnionLoadChildBodies(ctx: *UnionLoadCtx, inst: Air.Inst.Index) Allocat
             ctx.body_scratch.shrinkRetainingCapacity(saved);
             const else_changed = if (else_orig.len > 0) try rewriteUnionLoadsBody(ctx, else_orig.start, else_orig.len) else false;
             if (any_case_changed or else_changed) {
-                const start = try emitRewrittenSwitchExtra(
+                const start = try air_rewrite.emitRewrittenSwitchExtra(
                     ctx.air,
                     ctx.gpa,
                     hints,
@@ -2621,21 +2487,6 @@ const StructBlockCtx = struct {
             cur = next;
         }
         return cur;
-    }
-
-    fn appendInst(ctx: *StructBlockCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
-        const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
-        try ctx.air_instructions.append(ctx.gpa, .{ .tag = tag, .data = data });
-        ctx.air.instructions = ctx.air_instructions.slice();
-        return idx;
-    }
-
-    fn appendBlockExtra(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
-        const start: u32 = @intCast(ctx.air.extra.items.len);
-        try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
-        ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
-        ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
-        return start;
     }
 };
 
@@ -2803,7 +2654,7 @@ fn scalarizeStructBlocks(
                     .child = cand.field_tys[fi].toIntern(),
                     .flags = .{ .size = .one },
                 });
-                cand.field_allocs[fi] = try ctx.appendInst(.alloc, .{ .ty = field_ptr_ty });
+                cand.field_allocs[fi] = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .alloc, .{ .ty = field_ptr_ty });
             }
         }
     }
@@ -2814,7 +2665,7 @@ fn scalarizeStructBlocks(
     const saved = ctx.body_scratch.items.len;
     defer ctx.body_scratch.shrinkRetainingCapacity(saved);
     if (try rewriteStructBlocksBody(&ctx, @intCast(main_extra.end), main_extra.data.body_len)) {
-        const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+        const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
         ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
     }
     return true;
@@ -3098,11 +2949,11 @@ fn emitStructBlockBrStores(
                     ctx.air.typeOf(len_ref, ip).toIntern() == .usize_type)
                 {
                     if (cand.field_allocs[0]) |fa0| {
-                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = ptr_ref } });
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = ptr_ref } });
                         try out.append(ctx.gpa, st);
                     }
                     if (cand.field_allocs[1]) |fa1| {
-                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
                         try out.append(ctx.gpa, st);
                     }
                     return;
@@ -3116,17 +2967,17 @@ fn emitStructBlockBrStores(
                     const arr_ty = arr_ptr_ty.childType(zcu);
                     if (arr_ty.zigTypeTag(zcu) == .array) {
                         if (cand.field_allocs[0]) |fa0| {
-                            const pc = try ctx.appendInst(.ptr_cast, .{ .ty_op = .{
+                            const pc = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .ptr_cast, .{ .ty_op = .{
                                 .ty = cand.field_tys[0],
                                 .operand = arr_ptr_ref,
                             } });
                             try out.append(ctx.gpa, pc);
-                            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = pc.toRef() } });
+                            const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = pc.toRef() } });
                             try out.append(ctx.gpa, st);
                         }
                         if (cand.field_allocs[1]) |fa1| {
                             const len_ref = try pt.intRef(.usize, arr_ty.arrayLen(zcu));
-                            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
+                            const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
                             try out.append(ctx.gpa, st);
                         }
                         return;
@@ -3141,7 +2992,7 @@ fn emitStructBlockBrStores(
                 for (0..2) |fi| {
                     const fa = cand.field_allocs[fi] orelse continue;
                     const undef_ref = try pt.undefRef(cand.field_tys[fi]);
-                    const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa.toRef(), .rhs = undef_ref } });
+                    const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa.toRef(), .rhs = undef_ref } });
                     try out.append(ctx.gpa, st);
                 }
                 return;
@@ -3154,11 +3005,11 @@ fn emitStructBlockBrStores(
                     ctx.air.typeOf(len_ref, ip).toIntern() == .usize_type)
                 {
                     if (cand.field_allocs[0]) |fa0| {
-                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = ptr_ref } });
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = ptr_ref } });
                         try out.append(ctx.gpa, st);
                     }
                     if (cand.field_allocs[1]) |fa1| {
-                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
                         try out.append(ctx.gpa, st);
                     }
                     return;
@@ -3168,15 +3019,15 @@ fn emitStructBlockBrStores(
 
         // Case C: General SSA slice `rhs` — extract used ptr/len and store.
         if (cand.field_allocs[0]) |fa0| {
-            const pv = try ctx.appendInst(.slice_ptr, .{ .ty_op = .{ .ty = cand.field_tys[0], .operand = rhs } });
+            const pv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .slice_ptr, .{ .ty_op = .{ .ty = cand.field_tys[0], .operand = rhs } });
             try out.append(ctx.gpa, pv);
-            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = pv.toRef() } });
+            const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = pv.toRef() } });
             try out.append(ctx.gpa, st);
         }
         if (cand.field_allocs[1]) |fa1| {
-            const lv = try ctx.appendInst(.slice_len, .{ .ty_op = .{ .ty = .usize, .operand = rhs } });
+            const lv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .slice_len, .{ .ty_op = .{ .ty = .usize, .operand = rhs } });
             try out.append(ctx.gpa, lv);
-            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = lv.toRef() } });
+            const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = lv.toRef() } });
             try out.append(ctx.gpa, st);
         }
         return;
@@ -3194,7 +3045,7 @@ fn emitStructBlockBrStores(
             }
             for (0..cand.field_count) |fi| {
                 const fa = cand.field_allocs[fi] orelse continue;
-                const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{
                     .lhs = fa.toRef(),
                     .rhs = elems[fi],
                 } });
@@ -3210,7 +3061,7 @@ fn emitStructBlockBrStores(
             for (0..cand.field_count) |fi| {
                 const fa = cand.field_allocs[fi] orelse continue;
                 const undef_ref = try pt.undefRef(cand.field_tys[fi]);
-                const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{
                     .lhs = fa.toRef(),
                     .rhs = undef_ref,
                 } });
@@ -3223,7 +3074,7 @@ fn emitStructBlockBrStores(
                 .elems => |elems| {
                     for (0..cand.field_count) |fi| {
                         const fa = cand.field_allocs[fi] orelse continue;
-                        const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{
                             .lhs = fa.toRef(),
                             .rhs = Air.internedToRef(elems[fi]),
                         } });
@@ -3234,7 +3085,7 @@ fn emitStructBlockBrStores(
                 .repeated_elem => |elem_ip| {
                     for (0..cand.field_count) |fi| {
                         const fa = cand.field_allocs[fi] orelse continue;
-                        const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{
                             .lhs = fa.toRef(),
                             .rhs = Air.internedToRef(elem_ip),
                         } });
@@ -3253,12 +3104,12 @@ fn emitStructBlockBrStores(
         const fa = cand.field_allocs[fi] orelse continue;
         const payload: u32 = @intCast(ctx.air.extra.items.len);
         try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(rhs), @intCast(fi) });
-        const fv = try ctx.appendInst(.agg_field_val, .{ .ty_pl = .{
+        const fv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .agg_field_val, .{ .ty_pl = .{
             .ty = cand.field_tys[fi],
             .payload = payload,
         } });
         try out.append(ctx.gpa, fv);
-        const st = try ctx.appendInst(.store, .{ .bin_op = .{
+        const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .store, .{ .bin_op = .{
             .lhs = fa.toRef(),
             .rhs = fv.toRef(),
         } });
@@ -3312,12 +3163,12 @@ fn rewriteStructBlocksBody(
                         3 => .struct_field_ptr_index_3,
                         else => unreachable,
                     };
-                    const fp = try ctx.appendInst(fp_tag, .{ .ty_op = .{
+                    const fp = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, fp_tag, .{ .ty_op = .{
                         .ty = fp_ty,
                         .operand = dst_ref,
                     } });
                     try ctx.body_scratch.append(ctx.gpa, fp);
-                    const st = try ctx.appendInst(tag, .{ .bin_op = .{
+                    const st = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, tag, .{ .bin_op = .{
                         .lhs = fp.toRef(),
                         .rhs = elems[fi],
                     } });
@@ -3366,7 +3217,7 @@ fn rewriteStructBlocksBody(
                         ctx.repl[bi] = cand.field_opv_ref[ex.field_idx];
                     } else {
                         const fa = cand.field_allocs[ex.field_idx].?;
-                        const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                        const lv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{
                             .ty = cand.field_tys[ex.field_idx],
                             .operand = fa.toRef(),
                         } });
@@ -3385,7 +3236,7 @@ fn rewriteStructBlocksBody(
                 if (ctx.eligible.isSet(@backingInt(ex.blk))) {
                     const cand = ctx.cands.get(ex.blk).?;
                     const fa = cand.field_allocs[0].?;
-                    const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                    const lv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{
                         .ty = cand.field_tys[0],
                         .operand = fa.toRef(),
                     } });
@@ -3412,7 +3263,7 @@ fn rewriteStructBlocksBody(
                 if (ctx.eligible.isSet(@backingInt(ex.blk))) {
                     const cand = ctx.cands.get(ex.blk).?;
                     const fa = cand.field_allocs[0].?;
-                    const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                    const lv = try air_rewrite.appendInst(ctx.gpa, ctx.air, &ctx.air_instructions, .load, .{ .ty_op = .{
                         .ty = cand.field_tys[0],
                         .operand = fa.toRef(),
                     } });
@@ -3474,7 +3325,7 @@ fn rewriteStructBlockChildBodies(ctx: *StructBlockCtx, inst: Air.Inst.Index) All
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteStructBlocksBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -3504,7 +3355,7 @@ fn rewriteStructBlockChildBodies(ctx: *StructBlockCtx, inst: Air.Inst.Index) All
             const saved = ctx.body_scratch.items.len;
             defer ctx.body_scratch.shrinkRetainingCapacity(saved);
             if (try rewriteStructBlocksBody(ctx, @intCast(extra.end), body_len)) {
-                const new_payload = try ctx.appendBlockExtra(ctx.body_scratch.items[saved..]);
+                const new_payload = try air_rewrite.appendBlockExtra(ctx.gpa, ctx.air, ctx.body_scratch.items[saved..]);
                 ctx.air_instructions.items(.data)[bi].pl_op.payload = new_payload;
                 ctx.air.instructions = ctx.air_instructions.slice();
             }
@@ -3572,7 +3423,7 @@ fn rewriteStructBlockChildBodies(ctx: *StructBlockCtx, inst: Air.Inst.Index) All
             };
             var case_ranges: std.ArrayListUnmanaged(SwitchCaseRange) = .empty;
             defer case_ranges.deinit(ctx.gpa);
-            const else_orig = try collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
+            const else_orig = try air_rewrite.collectSwitchCaseRanges(ctx.air, ctx.gpa, sw, &case_ranges);
 
             var case_insts_buf: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
             defer case_insts_buf.deinit(ctx.gpa);
@@ -3596,7 +3447,7 @@ fn rewriteStructBlockChildBodies(ctx: *StructBlockCtx, inst: Air.Inst.Index) All
             ctx.body_scratch.shrinkRetainingCapacity(saved);
             const else_changed = if (else_orig.len > 0) try rewriteStructBlocksBody(ctx, else_orig.start, else_orig.len) else false;
             if (any_case_changed or else_changed) {
-                const start = try emitRewrittenSwitchExtra(
+                const start = try air_rewrite.emitRewrittenSwitchExtra(
                     ctx.air,
                     ctx.gpa,
                     hints,

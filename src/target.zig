@@ -787,6 +787,20 @@ pub fn defaultFunctionAlignment(target: *const std.Target) Alignment {
     };
 }
 
+/// Returns the default emitted alignment for a compiled function under `optimize_mode`.
+///
+/// On x86_64, `codegen/x86_64/Emit.zig` aligns loop headers to 16 bytes (`loop_align_mask == 15`,
+/// matching GCC `-O2` `.p2align 4,,10; .p2align 3`), so 16-byte default function alignment
+/// (`defaultFunctionAlignment`) keeps every padded loop header aligned while avoiding ~150+ KB
+/// of 32-byte inter-function padding and L1i/iTLB spread across large codebases. Explicit
+/// `align(32)` / `align(64)` function overrides remain unaffected via callers' `else =>` arm.
+pub fn functionAlignment(target: *const std.Target, optimize_mode: std.builtin.OptimizeMode) Alignment {
+    return switch (optimize_mode) {
+        .small => minFunctionAlignment(target),
+        .debug, .safe, .fast => defaultFunctionAlignment(target),
+    };
+}
+
 /// This function returns 1 if function alignment is not observable or settable.
 pub fn minFunctionAlignment(target: *const std.Target) Alignment {
     return switch (target.cpu.arch) {

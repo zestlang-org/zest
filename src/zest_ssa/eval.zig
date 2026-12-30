@@ -57,6 +57,66 @@ pub fn sextBits(v: u64, bits: u16) i64 {
     return s >> sh;
 }
 
+/// Outcome of executing a 2-return `ZestSSA` function under `evalSsaFuncRet2`.
+pub const EvalResult2 = union(enum) {
+    ok: [2]u64,
+    trapped,
+    out_of_fuel,
+
+    pub fn eql(a: EvalResult2, b: EvalResult2) bool {
+        return switch (a) {
+            .trapped => b == .trapped,
+            .out_of_fuel => b == .out_of_fuel,
+            .ok => |va| b == .ok and b.ok[0] == va[0] and b.ok[1] == va[1],
+        };
+    }
+};
+
+/// Exact IEEE-754 `roundToIntegralTiesToEven` preserving `-0.0`, `±Inf`, and NaN.
+///
+/// Why: Zig's `@round` implements ties-away-from-zero, whereas ZestSSA `.fround_even`
+/// maps to x86_64 `(v)roundss/sd imm=0x8` (ties-to-even).
+pub fn roundTiesToEven(comptime T: type, x: T) T {
+    if (std.math.isNan(x) or std.math.isInf(x) or x == 0.0) return x;
+    const ax = @abs(x);
+    const t = @trunc(ax);
+    const frac = ax - t;
+    if (frac == 0.0) return x;
+    const r: T = if (frac < 0.5)
+        t
+    else if (frac > 0.5)
+        t + 1.0
+    else if (@rem(t, 2.0) != 0.0)
+        t + 1.0
+    else
+        t;
+    return std.math.copysign(r, x);
+}
+
+/// Evaluates an IEEE-754 `FCmpCond` predicate on two scalar floats `fa` and `fb`.
+pub fn evalFCmp(comptime T: type, cond: ir.FCmpCond, fa: T, fb: T) bool {
+    const is_nan = std.math.isNan(fa) or std.math.isNan(fb);
+    const eq = !is_nan and fa == fb;
+    const lt = !is_nan and fa < fb;
+    const gt = !is_nan and fa > fb;
+    return switch (cond) {
+        .oeq => eq,
+        .one => !is_nan and !eq,
+        .olt => lt,
+        .ole => lt or eq,
+        .ogt => gt,
+        .oge => gt or eq,
+        .ord => !is_nan,
+        .ueq => is_nan or eq,
+        .une => is_nan or !eq,
+        .ult => is_nan or lt,
+        .ule => is_nan or lt or eq,
+        .ugt => is_nan or gt,
+        .uge => is_nan or gt or eq,
+        .uno => is_nan,
+    };
+}
+
 /// Evaluates `func` on `entry_args` with the default 256-block step budget.
 ///
 /// Why: Preserves the concise signature used across `src/zest_ssa/test.zig`
@@ -65,17 +125,43 @@ pub fn evalSsaFunc(func: *const Func, entry_args: []const u64) EvalResult {
     return evalSsaFuncWithFuel(func, entry_args, 256);
 }
 
-/// Fuel-bounded executable interpreter for `ZestSSA` IR.
+/// Fuel-bounded executable interpreter for `ZestSSA` IR (single-return view).
+pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps: usize) EvalResult {
+    return switch (evalSsaFuncRet2(func, entry_args, max_steps)) {
+        .ok => |pair| .{ .ok = pair[0] },
+        .trapped => .trapped,
+        .out_of_fuel => .out_of_fuel,
+    };
+}
+
+/// Fuel-bounded executable interpreter for `ZestSSA` IR supporting 0, 1, or 2 return values.
 ///
 /// How: Each iteration of the outer loop executes one basic block up to its
-/// terminator (`jmp`, `br_if`, `br_table`, `ret`, `trap`, `unreach`). Edge
-/// arguments are snapshotted into a scratch buffer before updating target block
-/// parameters so self-edges and cyclic swaps execute as true parallel assigns.
-pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps: usize) EvalResult {
-    var vals: [512]u64 = @splat(0);
-    var stack_buf: [64]u8 align(16) = @splat(0);
+/// terminator (`jmp`, `br_if`, `br_table`, `ret`, `trap`, `unreach`). Stack slots
+/// are laid out contiguously with their declared alignments inside a 4 KB stack
+/// scratch buffer so multi-slot aliasing and bulk `memcpy`/`memmove`/`memset`
+/// torture tests execute faithfully without slot overlap. Edge arguments are
+/// snapshotted into a scratch buffer before updating target block parameters so
+/// self-edges and cyclic swaps execute as true parallel assigns.
+pub fn evalSsaFuncRet2(func: *const Func, entry_args: []const u64, max_steps: usize) EvalResult2 {
+    var vals: [2048]u64 = @splat(0);
+    // Align scratch buffer to 64 bytes so 32-byte AVX2 and 64-byte cache-line stack slots
+    // receive genuinely aligned addresses matching hardware frame layout.
+    var stack_buf: [4096]u8 align(64) = @splat(0);
+    var slot_offs: [64]usize = @splat(0);
     std.debug.assert(func.insts.items.len <= vals.len);
     std.debug.assert(func.blocks.items.len > 0);
+    std.debug.assert(func.slots.items.len <= slot_offs.len);
+
+    var stack_cursor: usize = 0;
+    for (func.slots.items, 0..) |slot, si| {
+        const align_bytes: usize = @max(@as(usize, slot.alignment), 1);
+        std.debug.assert(align_bytes <= 64);
+        stack_cursor = std.mem.alignForward(usize, stack_cursor, align_bytes);
+        slot_offs[si] = stack_cursor;
+        stack_cursor += @max(@as(usize, slot.size), 1);
+        std.debug.assert(stack_cursor <= stack_buf.len);
+    }
 
     var cur_bb = ir.BlockId.fromIndex(0);
     const entry_params = func.blockConst(cur_bb).params.items;
@@ -94,16 +180,190 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
             switch (inst.op) {
                 .iconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
                 .fconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
-                .fadd => {
+                .fadd, .fsub, .fmul, .fdiv => {
                     vals[iid.index()] = switch (inst.ty) {
-                        .f32 => @as(u32, @bitCast(
-                            @as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.bin.a.index()])))) +
-                                @as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.bin.b.index()])))),
-                        )),
-                        .f64 => @bitCast(
-                            @as(f64, @bitCast(vals[inst.data.bin.a.index()])) +
-                                @as(f64, @bitCast(vals[inst.data.bin.b.index()])),
+                        .f32 => blk_f32: {
+                            const fa: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.bin.a.index()])));
+                            const fb: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.bin.b.index()])));
+                            const r: f32 = switch (inst.op) {
+                                .fadd => fa + fb,
+                                .fsub => fa - fb,
+                                .fmul => fa * fb,
+                                .fdiv => fa / fb,
+                                else => unreachable,
+                            };
+                            break :blk_f32 @as(u32, @bitCast(r));
+                        },
+                        .f64 => blk_f64: {
+                            const fa: f64 = @bitCast(vals[inst.data.bin.a.index()]);
+                            const fb: f64 = @bitCast(vals[inst.data.bin.b.index()]);
+                            const r: f64 = switch (inst.op) {
+                                .fadd => fa + fb,
+                                .fsub => fa - fb,
+                                .fmul => fa * fb,
+                                .fdiv => fa / fb,
+                                else => unreachable,
+                            };
+                            break :blk_f64 @bitCast(r);
+                        },
+                        else => unreachable,
+                    };
+                },
+                .fma => {
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => blk_f32: {
+                            const fa: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.fma.a.index()])));
+                            const fb: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.fma.b.index()])));
+                            const fc: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.fma.c.index()])));
+                            break :blk_f32 @as(u32, @bitCast(@mulAdd(f32, fa, fb, fc)));
+                        },
+                        .f64 => blk_f64: {
+                            const fa: f64 = @bitCast(vals[inst.data.fma.a.index()]);
+                            const fb: f64 = @bitCast(vals[inst.data.fma.b.index()]);
+                            const fc: f64 = @bitCast(vals[inst.data.fma.c.index()]);
+                            break :blk_f64 @bitCast(@mulAdd(f64, fa, fb, fc));
+                        },
+                        else => unreachable,
+                    };
+                },
+                .fneg => {
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => (@as(u32, @truncate(vals[inst.data.un.a.index()])) ^ (@as(u32, 1) << 31)),
+                        .f64 => vals[inst.data.un.a.index()] ^ (@as(u64, 1) << 63),
+                        else => unreachable,
+                    };
+                },
+                .fabs => {
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => (@as(u32, @truncate(vals[inst.data.un.a.index()])) & ~(@as(u32, 1) << 31)),
+                        .f64 => vals[inst.data.un.a.index()] & ~(@as(u64, 1) << 63),
+                        else => unreachable,
+                    };
+                },
+                .fsqrt, .ffloor, .fceil, .ftrunc, .fround, .fround_even => {
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => blk_f32: {
+                            const fa: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.un.a.index()])));
+                            const r: f32 = switch (inst.op) {
+                                .fsqrt => @sqrt(fa),
+                                .ffloor => @floor(fa),
+                                .fceil => @ceil(fa),
+                                .ftrunc => @trunc(fa),
+                                .fround => @round(fa),
+                                .fround_even => roundTiesToEven(f32, fa),
+                                else => unreachable,
+                            };
+                            break :blk_f32 @as(u32, @bitCast(r));
+                        },
+                        .f64 => blk_f64: {
+                            const fa: f64 = @bitCast(vals[inst.data.un.a.index()]);
+                            const r: f64 = switch (inst.op) {
+                                .fsqrt => @sqrt(fa),
+                                .ffloor => @floor(fa),
+                                .fceil => @ceil(fa),
+                                .ftrunc => @trunc(fa),
+                                .fround => @round(fa),
+                                .fround_even => roundTiesToEven(f64, fa),
+                                else => unreachable,
+                            };
+                            break :blk_f64 @bitCast(r);
+                        },
+                        else => unreachable,
+                    };
+                },
+                .fcmp => {
+                    const src_ty = func.instConst(inst.data.fcmp.a).ty;
+                    const r: bool = switch (src_ty) {
+                        .f32 => evalFCmp(
+                            f32,
+                            inst.data.fcmp.cond,
+                            @bitCast(@as(u32, @truncate(vals[inst.data.fcmp.a.index()]))),
+                            @bitCast(@as(u32, @truncate(vals[inst.data.fcmp.b.index()]))),
                         ),
+                        .f64 => evalFCmp(
+                            f64,
+                            inst.data.fcmp.cond,
+                            @bitCast(vals[inst.data.fcmp.a.index()]),
+                            @bitCast(vals[inst.data.fcmp.b.index()]),
+                        ),
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = if (r) 1 else 0;
+                },
+                .bitcast => {
+                    vals[iid.index()] = maskBits(vals[inst.data.un.a.index()], bits);
+                },
+                .float_cast => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => blk_f32: {
+                            std.debug.assert(src_ty == .f64);
+                            const fa: f64 = @bitCast(vals[inst.data.un.a.index()]);
+                            break :blk_f32 @as(u32, @bitCast(@as(f32, @floatCast(fa))));
+                        },
+                        .f64 => blk_f64: {
+                            std.debug.assert(src_ty == .f32);
+                            const fa: f32 = @bitCast(@as(u32, @truncate(vals[inst.data.un.a.index()])));
+                            break :blk_f64 @bitCast(@as(f64, @floatCast(fa)));
+                        },
+                        else => unreachable,
+                    };
+                },
+                .float_to_int_s => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const f64_val: f64 = switch (src_ty) {
+                        .f32 => @floatCast(@as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.un.a.index()]))))),
+                        .f64 => @bitCast(vals[inst.data.un.a.index()]),
+                        else => unreachable,
+                    };
+                    if (std.math.isNan(f64_val) or std.math.isInf(f64_val)) return .trapped;
+                    const tf = @trunc(f64_val);
+                    const lim: f64 = @floatFromInt(@as(u64, 1) << @intCast(bits - 1));
+                    if (tf < -lim or tf >= lim) return .trapped;
+                    const s: i64 = @intFromFloat(tf);
+                    vals[iid.index()] = maskBits(@bitCast(s), bits);
+                },
+                .float_to_int_u => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const f64_val: f64 = switch (src_ty) {
+                        .f32 => @floatCast(@as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.un.a.index()]))))),
+                        .f64 => @bitCast(vals[inst.data.un.a.index()]),
+                        else => unreachable,
+                    };
+                    if (std.math.isNan(f64_val) or std.math.isInf(f64_val)) return .trapped;
+                    const tf = @trunc(f64_val);
+                    const lim: f64 = if (bits >= 64) 18446744073709551616.0 else @floatFromInt(@as(u64, 1) << @intCast(bits));
+                    if (tf < 0.0 or tf >= lim) return .trapped;
+                    const u: u64 = @intFromFloat(tf);
+                    vals[iid.index()] = maskBits(u, bits);
+                },
+                .fmin, .fmax => {
+                    // IEEE-754-2019 minimumNumber/maximumNumber semantics (matching AArch64
+                    // `fminnm`/`fmaxnm`, x86_64 `fmin_num`/`fmax_num`, and `lowerMinMaxSoftFloat`):
+                    // NaN is suppressed when the other operand is a number, and `-0.0 < +0.0`
+                    // so the operation is strictly commutative across GVN/CSE operand swaps.
+                    const is_min = inst.op == .fmin;
+                    vals[iid.index()] = switch (inst.ty) {
+                        .f32 => blk_f32: {
+                            const ba: u32 = @truncate(vals[inst.data.bin.a.index()]);
+                            const bb: u32 = @truncate(vals[inst.data.bin.b.index()]);
+                            const fa: f32 = @bitCast(ba);
+                            const fb: f32 = @bitCast(bb);
+                            if (std.math.isNan(fa)) break :blk_f32 bb;
+                            if (std.math.isNan(fb)) break :blk_f32 ba;
+                            if (fa == fb) break :blk_f32 if (is_min) (ba | bb) else (ba & bb);
+                            break :blk_f32 if (if (is_min) fa < fb else fa > fb) ba else bb;
+                        },
+                        .f64 => blk_f64: {
+                            const ba: u64 = vals[inst.data.bin.a.index()];
+                            const bb: u64 = vals[inst.data.bin.b.index()];
+                            const fa: f64 = @bitCast(ba);
+                            const fb: f64 = @bitCast(bb);
+                            if (std.math.isNan(fa)) break :blk_f64 bb;
+                            if (std.math.isNan(fb)) break :blk_f64 ba;
+                            if (fa == fb) break :blk_f64 if (is_min) (ba | bb) else (ba & bb);
+                            break :blk_f64 if (if (is_min) fa < fb else fa > fb) ba else bb;
+                        },
                         else => unreachable,
                     };
                 },
@@ -341,7 +601,9 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                 },
                 .ret => {
                     const rv = func.extraInsts(inst.data.ret.vals);
-                    return .{ .ok = if (rv.len > 0) vals[rv[0].index()] else 0 };
+                    const r0: u64 = if (rv.len > 0) vals[rv[0].index()] else 0;
+                    const r1: u64 = if (rv.len > 1) vals[rv[1].index()] else 0;
+                    return .{ .ok = .{ r0, r1 } };
                 },
                 .ptr_add => {
                     vals[iid.index()] = vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()];
@@ -349,10 +611,11 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                 .load => {
                     const addr: usize = @intCast(vals[inst.data.load.ptr.index()] +% @as(u64, @bitCast(@as(i64, inst.data.load.off))));
                     vals[iid.index()] = switch (inst.ty) {
+                        .i1 => @as(*const u8, @ptrFromInt(addr)).* & 1,
                         .i8 => @as(*const u8, @ptrFromInt(addr)).*,
-                        .i16 => @as(*const u16, @ptrFromInt(addr)).*,
-                        .i32 => @as(*const u32, @ptrFromInt(addr)).*,
-                        .i64, .ptr => @as(*const u64, @ptrFromInt(addr)).*,
+                        .i16 => @as(*align(1) const u16, @ptrFromInt(addr)).*,
+                        .i32, .f32 => @as(*align(1) const u32, @ptrFromInt(addr)).*,
+                        .i64, .f64, .ptr => @as(*align(1) const u64, @ptrFromInt(addr)).*,
                         else => unreachable,
                     };
                 },
@@ -360,22 +623,38 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const addr: usize = @intCast(vals[inst.data.store.ptr.index()] +% @as(u64, @bitCast(@as(i64, inst.data.store.off))));
                     const v = vals[inst.data.store.val.index()];
                     switch (func.instConst(inst.data.store.val).ty) {
+                        .i1 => @as(*u8, @ptrFromInt(addr)).* = @truncate(v & 1),
                         .i8 => @as(*u8, @ptrFromInt(addr)).* = @truncate(v),
-                        .i16 => @as(*u16, @ptrFromInt(addr)).* = @truncate(v),
-                        .i32 => @as(*u32, @ptrFromInt(addr)).* = @truncate(v),
-                        .i64, .ptr => @as(*u64, @ptrFromInt(addr)).* = v,
+                        .i16 => @as(*align(1) u16, @ptrFromInt(addr)).* = @truncate(v),
+                        .i32, .f32 => @as(*align(1) u32, @ptrFromInt(addr)).* = @truncate(v),
+                        .i64, .f64, .ptr => @as(*align(1) u64, @ptrFromInt(addr)).* = v,
                         else => unreachable,
                     }
+                },
+                .memcpy => {
+                    const dst: usize = @intCast(vals[inst.data.mem_op.dst.index()]);
+                    const src: usize = @intCast(vals[inst.data.mem_op.src_or_byte.index()]);
+                    const len: usize = @intCast(vals[inst.data.mem_op.len.index()]);
+                    if (len > 0) @memcpy(@as([*]u8, @ptrFromInt(dst))[0..len], @as([*]const u8, @ptrFromInt(src))[0..len]);
+                },
+                .memmove => {
+                    const dst: usize = @intCast(vals[inst.data.mem_op.dst.index()]);
+                    const src: usize = @intCast(vals[inst.data.mem_op.src_or_byte.index()]);
+                    const len: usize = @intCast(vals[inst.data.mem_op.len.index()]);
+                    if (len > 0) @memmove(@as([*]u8, @ptrFromInt(dst))[0..len], @as([*]const u8, @ptrFromInt(src))[0..len]);
                 },
                 .memset => {
                     const dst: usize = @intCast(vals[inst.data.mem_op.dst.index()]);
                     const byte: u8 = @truncate(vals[inst.data.mem_op.src_or_byte.index()]);
                     const len: usize = @intCast(vals[inst.data.mem_op.len.index()]);
-                    @memset(@as([*]u8, @ptrFromInt(dst))[0..len], byte);
+                    if (len > 0) @memset(@as([*]u8, @ptrFromInt(dst))[0..len], byte);
                 },
                 .stack_addr => {
-                    const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
+                    const base = @intFromPtr(&stack_buf) + slot_offs[inst.data.slot_off.slot.index()] + inst.data.slot_off.off;
                     vals[iid.index()] = base;
+                },
+                .ptr_to_int, .int_to_ptr => {
+                    vals[iid.index()] = maskBits(vals[inst.data.un.a.index()], inst.ty.bitSize(func.target));
                 },
                 .int_to_float_s => {
                     const src_ty = func.instConst(inst.data.un.a).ty;
@@ -402,7 +681,22 @@ pub fn evalSsaFuncWithFuel(func: *const Func, entry_args: []const u64, max_steps
                     const h: f16 = @bitCast(h_bits);
                     vals[iid.index()] = @as(u32, @bitCast(@as(f32, @floatCast(h))));
                 },
-                .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_pack_f16x2, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
+                .f32_to_f16 => {
+                    const f_bits: u32 = @truncate(vals[inst.data.un.a.index()]);
+                    const f: f32 = @bitCast(f_bits);
+                    vals[iid.index()] = @as(u16, @bitCast(@as(f16, @floatCast(f))));
+                },
+                .float_to_f16 => {
+                    const src_ty = func.instConst(inst.data.un.a).ty;
+                    const h: f16 = switch (src_ty) {
+                        .f32 => @floatCast(@as(f32, @bitCast(@as(u32, @truncate(vals[inst.data.un.a.index()]))))),
+                        .f64 => @floatCast(@as(f64, @bitCast(vals[inst.data.un.a.index()]))),
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = @as(u16, @bitCast(h));
+                },
+                .prefetch, .compiler_barrier, .asm_barrier => {},
+                .a64_crc32, .vdot, .gpu_builtin, .gpu_push_const, .gpu_shared_ptr, .gpu_barrier, .gpu_subgroup, .gpu_pack_f16x2, .gpu_pk_fma_f16, .gpu_mma, .gpu_mma_extract, .gpu_cp_async, .gpu_cp_async_ctl, .gpu_ldmatrix, .gpu_ldmatrix_extract, .gpu_atomic, .atomic_rmw, .atomic_cmpxchg, .trap, .unreach => return .trapped,
                 else => unreachable,
             }
         }
@@ -487,5 +781,122 @@ test "eval: mul_hi_u computes width-accurate high product for i8, i16, i32, i64"
         const r = try f.appendInst(gpa, bb0, .mul_hi_u, .i32, .{ .bin = .{ .a = a, .b = b } });
         _ = try f.addRet(gpa, bb0, &.{r});
         try testing.expectEqual(EvalResult{ .ok = 1 }, evalSsaFunc(&f, &.{ 0x8000_0000, 2 }));
+    }
+}
+
+test "eval: roundTiesToEven, fneg/fabs NaN sign bits, float_to_int traps, and overlapping memmove" {
+    const gpa = testing.allocator;
+
+    // 1. roundTiesToEven ties-to-even + -0.0 preservation.
+    try testing.expectEqual(@as(u64, 0x0000_0000_0000_0000), @as(u64, @bitCast(roundTiesToEven(f64, 0.5))));
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, 2.0))), @as(u64, @bitCast(roundTiesToEven(f64, 1.5))));
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, 2.0))), @as(u64, @bitCast(roundTiesToEven(f64, 2.5))));
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(roundTiesToEven(f64, -0.5))));
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, -2.0))), @as(u64, @bitCast(roundTiesToEven(f64, -1.5))));
+    try testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(roundTiesToEven(f32, -0.25))));
+
+    // 2. fneg and fabs preserve exact NaN payload while toggling/clearing only the sign bit.
+    {
+        var f = Func.init("fneg_fabs", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .f32);
+        const n = try f.appendInst(gpa, bb0, .fneg, .f32, .{ .un = .{ .a = x } });
+        const bits = try f.appendInst(gpa, bb0, .bitcast, .i32, .{ .un = .{ .a = n } });
+        _ = try f.addRet(gpa, bb0, &.{bits});
+        try testing.expectEqual(EvalResult{ .ok = 0xffc0_1234 }, evalSsaFunc(&f, &.{0x7fc0_1234}));
+        try testing.expectEqual(EvalResult{ .ok = 0x8000_0000 }, evalSsaFunc(&f, &.{0x0000_0000}));
+    }
+
+    // 3. Multi-slot stack layout keeps slots larger than 16B strictly disjoint + memmove overlap.
+    {
+        var f = Func.init("slot_memmove", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const s0 = try f.addSlot(gpa, .{ .size = 64, .alignment = 8 });
+        const s1 = try f.addSlot(gpa, .{ .size = 64, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s0, .off = 0 } });
+        const p1 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s1, .off = 0 } });
+        const v0 = try f.addIconst(gpa, bb0, .i64, 0x1122_3344_5566_7788);
+        const v1 = try f.addIconst(gpa, bb0, .i64, 0x99AA_BBCC_DDEE_FF00);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p0, .val = v0, .off = 24, .flags = ir.MemFlags.fromAlign(8) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p1, .val = v1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        // Overlapping backward memmove within s0: [24..32) -> [26..34)
+        const c24 = try f.addIconst(gpa, bb0, .i64, 24);
+        const c26 = try f.addIconst(gpa, bb0, .i64, 26);
+        const c8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const src = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p0, .b = c24 } });
+        const dst = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p0, .b = c26 } });
+        _ = try f.appendInst(gpa, bb0, .memmove, .void, .{ .mem_op = .{ .dst = dst, .src_or_byte = src, .len = c8, .flags = ir.MemFlags.fromAlign(1) } });
+        const ld0 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p0, .off = 26, .flags = ir.MemFlags.fromAlign(1) } });
+        const ld1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const out = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = ld0, .b = ld1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+        try testing.expectEqual(EvalResult{ .ok = 0x1122_3344_5566_7788 ^ 0x99AA_BBCC_DDEE_FF00 }, evalSsaFunc(&f, &.{}));
+    }
+
+    // 4. 32-byte aligned stack slot after a 1-byte slot receives a true 32-byte aligned address.
+    {
+        var f = Func.init("slot_align32", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        _ = try f.addSlot(gpa, .{ .size = 1, .alignment = 1 });
+        const s32 = try f.addSlot(gpa, .{ .size = 32, .alignment = 32 });
+        const bb0 = try f.addBlock(gpa);
+        const p32 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s32, .off = 0 } });
+        const addr = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = p32 } });
+        const c31 = try f.addIconst(gpa, bb0, .i64, 31);
+        const rem = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = addr, .b = c31 } });
+        _ = try f.addRet(gpa, bb0, &.{rem});
+        try testing.expectEqual(EvalResult{ .ok = 0 }, evalSsaFunc(&f, &.{}));
+    }
+
+    // 5. float_to_int_s / float_to_int_u exact boundaries and out-of-range / NaN / ±Inf traps.
+    {
+        // f64 -> i64
+        var fs64 = Func.init("f2i_s64", .{});
+        defer fs64.deinit(gpa);
+        try fs64.addRetType(gpa, .i64);
+        const bb0 = try fs64.addBlock(gpa);
+        const x = try fs64.addBlockParam(gpa, bb0, .f64);
+        const r = try fs64.appendInst(gpa, bb0, .float_to_int_s, .i64, .{ .un = .{ .a = x } });
+        _ = try fs64.addRet(gpa, bb0, &.{r});
+        try testing.expectEqual(EvalResult{ .ok = @bitCast(@as(i64, std.math.minInt(i64))) }, evalSsaFunc(&fs64, &.{@bitCast(@as(f64, -9223372036854775808.0))}));
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs64, &.{@bitCast(@as(f64, 9223372036854775808.0))})); // +2^63 overflows i64
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs64, &.{@bitCast(@as(f64, -9223372036854777856.0))})); // -2^63 - 2048
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs64, &.{0x7ff8_0000_0000_0000})); // qNaN
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs64, &.{0x7ff0_0000_0000_0000})); // +Inf
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs64, &.{0xfff0_0000_0000_0000})); // -Inf
+
+        // f64 -> i8
+        var fs8 = Func.init("f2i_s8", .{});
+        defer fs8.deinit(gpa);
+        try fs8.addRetType(gpa, .i8);
+        const b8 = try fs8.addBlock(gpa);
+        const x8 = try fs8.addBlockParam(gpa, b8, .f64);
+        const r8 = try fs8.appendInst(gpa, b8, .float_to_int_s, .i8, .{ .un = .{ .a = x8 } });
+        _ = try fs8.addRet(gpa, b8, &.{r8});
+        try testing.expectEqual(EvalResult{ .ok = 127 }, evalSsaFunc(&fs8, &.{@bitCast(@as(f64, 127.9))}));
+        try testing.expectEqual(EvalResult{ .ok = 0x80 }, evalSsaFunc(&fs8, &.{@bitCast(@as(f64, -128.9))}));
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs8, &.{@bitCast(@as(f64, 128.0))}));
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs8, &.{@bitCast(@as(f64, -129.0))}));
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fs8, &.{0x7ff8_0000_0000_0000}));
+
+        // f64 -> u64
+        var fu64 = Func.init("f2i_u64", .{});
+        defer fu64.deinit(gpa);
+        try fu64.addRetType(gpa, .i64);
+        const bu = try fu64.addBlock(gpa);
+        const xu = try fu64.addBlockParam(gpa, bu, .f64);
+        const ru = try fu64.appendInst(gpa, bu, .float_to_int_u, .i64, .{ .un = .{ .a = xu } });
+        _ = try fu64.addRet(gpa, bu, &.{ru});
+        try testing.expectEqual(EvalResult{ .ok = 0 }, evalSsaFunc(&fu64, &.{0x8000_0000_0000_0000})); // -0.0
+        try testing.expectEqual(EvalResult{ .ok = @as(u64, 1) << 63 }, evalSsaFunc(&fu64, &.{@bitCast(@as(f64, 9223372036854775808.0))}));
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fu64, &.{@bitCast(@as(f64, -1.0))}));
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fu64, &.{@bitCast(@as(f64, 18446744073709551616.0))})); // 2^64
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fu64, &.{0x7ff8_0000_0000_0000})); // qNaN
+        try testing.expectEqual(EvalResult.trapped, evalSsaFunc(&fu64, &.{0x7ff0_0000_0000_0000})); // +Inf
     }
 }

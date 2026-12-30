@@ -203,6 +203,137 @@ pub fn applyCompaction(
     try file.setLength(io, end_offset);
 }
 
+/// In-memory equivalent of `applyCompaction` for buffered non-incremental `.o` output.
+/// Operates directly on `buf` with overlap-safe moves and zero-filled alignment gaps.
+pub fn applyCompactionSlice(
+    buf: []u8,
+    regions: []const Region,
+    start_offset: u64,
+    end_offset: u64,
+) void {
+    // Pass 1: left moves (ascending).
+    for (regions) |r| {
+        if (r.size == 0 or r.new_offset >= r.old_offset) continue;
+        const src_off: usize = @intCast(r.old_offset);
+        const dst_off: usize = @intCast(r.new_offset);
+        const len: usize = @intCast(r.size);
+        std.mem.copyForwards(u8, buf[dst_off..][0..len], buf[src_off..][0..len]);
+    }
+
+    // Pass 2: right moves (descending).
+    var i: usize = regions.len;
+    while (i > 0) {
+        i -= 1;
+        const r = regions[i];
+        if (r.size == 0 or r.new_offset <= r.old_offset) continue;
+        const src_off: usize = @intCast(r.old_offset);
+        const dst_off: usize = @intCast(r.new_offset);
+        const len: usize = @intCast(r.size);
+        std.mem.copyBackwards(u8, buf[dst_off..][0..len], buf[src_off..][0..len]);
+    }
+
+    // Pass 3: zero-fill alignment gaps between compacted regions.
+    var cursor: usize = @intCast(start_offset);
+    for (regions) |r| {
+        if (r.size == 0) continue;
+        const dst_off: usize = @intCast(r.new_offset);
+        const len: usize = @intCast(r.size);
+        assert(dst_off >= cursor);
+        if (dst_off > cursor) {
+            @memset(buf[cursor..dst_off], 0);
+        }
+        cursor = dst_off + len;
+    }
+    const end_usize: usize = @intCast(end_offset);
+    if (end_usize > cursor) {
+        @memset(buf[cursor..end_usize], 0);
+    }
+}
+
+/// Flat in-memory output buffer for non-incremental relocatable ELF object builds (`.Obj`).
+/// Absorbs thousands of tiny positional atom/DWARF writes, reads, range copies, and `ftruncate`
+/// calls in RAM, then flushes the compacted object in a single `pwrite` syscall while tracking
+/// `flushed_len` so subsequent shorter flushes truncate trailing bytes cleanly.
+pub const MemBuf = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    flushed_len: usize = 0,
+
+    pub fn deinit(self: *MemBuf, gpa: std.mem.Allocator) void {
+        self.bytes.deinit(gpa);
+        self.* = undefined;
+    }
+
+    /// Writes `data` at `offset`, zero-filling any sparse gap past the current logical length.
+    pub fn writePositionalAll(self: *MemBuf, gpa: std.mem.Allocator, data: []const u8, offset: u64) error{ OutOfMemory, Overflow }!void {
+        if (data.len == 0) return;
+        const off = std.math.cast(usize, offset) orelse return error.Overflow;
+        const end = std.math.add(usize, off, data.len) catch return error.Overflow;
+        if (end > self.bytes.items.len) {
+            const old_len = self.bytes.items.len;
+            try self.bytes.resize(gpa, end);
+            if (off > old_len) @memset(self.bytes.items[old_len..off], 0);
+        }
+        @memcpy(self.bytes.items[off..end], data);
+    }
+
+    /// Reads up to `out.len` bytes starting at `offset`, returning `0` for past-EOF offsets
+    /// and a short count when the read straddles the current logical end.
+    pub fn readPositionalAll(self: *const MemBuf, out: []u8, offset: u64) usize {
+        const off = std.math.cast(usize, offset) orelse return 0;
+        if (off >= self.bytes.items.len) return 0;
+        const n = @min(out.len, self.bytes.items.len - off);
+        @memcpy(out[0..n], self.bytes.items[off..][0..n]);
+        return n;
+    }
+
+    /// Grows (zero-filling new tail bytes) or shrinks the logical output length.
+    pub fn setLength(self: *MemBuf, gpa: std.mem.Allocator, length: u64) error{ OutOfMemory, Overflow }!void {
+        const new_len = std.math.cast(usize, length) orelse return error.Overflow;
+        const old_len = self.bytes.items.len;
+        if (new_len > old_len) {
+            try self.bytes.resize(gpa, new_len);
+            @memset(self.bytes.items[old_len..new_len], 0);
+        } else {
+            self.bytes.items.len = new_len;
+        }
+    }
+
+    /// Performs an overlap-safe in-memory range copy, zero-extending if either endpoint
+    /// exceeds the current logical length (matching POSIX sparse-file semantics).
+    pub fn copyRange(self: *MemBuf, gpa: std.mem.Allocator, old_offset: u64, new_offset: u64, size: u64) error{ OutOfMemory, Overflow }!void {
+        if (size == 0 or old_offset == new_offset) return;
+        const src_off = std.math.cast(usize, old_offset) orelse return error.Overflow;
+        const dst_off = std.math.cast(usize, new_offset) orelse return error.Overflow;
+        const len = std.math.cast(usize, size) orelse return error.Overflow;
+        const need_end = @max(
+            std.math.add(usize, src_off, len) catch return error.Overflow,
+            std.math.add(usize, dst_off, len) catch return error.Overflow,
+        );
+        if (need_end > self.bytes.items.len) {
+            const old_len = self.bytes.items.len;
+            try self.bytes.resize(gpa, need_end);
+            @memset(self.bytes.items[old_len..need_end], 0);
+        }
+        if (dst_off < src_off) {
+            std.mem.copyForwards(u8, self.bytes.items[dst_off..][0..len], self.bytes.items[src_off..][0..len]);
+        } else {
+            std.mem.copyBackwards(u8, self.bytes.items[dst_off..][0..len], self.bytes.items[src_off..][0..len]);
+        }
+    }
+
+    /// Flushes the buffered object to `out_file` in a single positional write, truncating
+    /// `out_file` whenever the output shrank relative to a previous flush.
+    pub fn flushToFile(self: *MemBuf, io: Io, out_file: Io.File) !void {
+        if (self.bytes.items.len > 0) {
+            try out_file.writePositionalAll(io, self.bytes.items, 0);
+        }
+        if (self.bytes.items.len < self.flushed_len) {
+            try out_file.setLength(io, self.bytes.items.len);
+        }
+        self.flushed_len = self.bytes.items.len;
+    }
+};
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -380,4 +511,113 @@ test "copyWithinFileOverlapSafe handles overlapping forward and backward copies"
     try copyWithinFileOverlapSafe(io, file, 1000, 2000, payload_len);
     try testing.expectEqual(payload_len, try file.readPositionalAll(io, out, 2000));
     try testing.expectEqualSlices(u8, payload, out);
+}
+
+test "applyCompactionSlice matches applyCompaction byte-for-byte" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const r0 = "R0_DATA_1234";
+    const r1 = "R1_RIGHT_SHIFT_ME";
+    const r2 = "R2_LEFT_SHIFT_FROM_FAR_AWAY";
+
+    // File-backed compaction reference.
+    const file = try tmp.dir.createFile(io, "parity.bin", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "HDR!", 0);
+    try file.writePositionalAll(io, r0, 0x40);
+    try file.writePositionalAll(io, r1, 0x50);
+    try file.writePositionalAll(io, r2, 0x4000);
+
+    var file_regions = [_]Region{
+        .{ .old_offset = 0x40, .size = r0.len, .alignment = 1, .vaddr = 0, .id = 0, .is_load = false },
+        .{ .old_offset = 0x50, .size = r1.len, .alignment = 0x1000, .vaddr = 0x1000, .id = 1, .is_load = true },
+        .{ .old_offset = 0x4000, .size = r2.len, .alignment = 8, .vaddr = 0, .id = 2, .is_load = false },
+    };
+    const end_off = try planRegions(&file_regions, 0x20);
+    try applyCompaction(io, file, &file_regions, 0x20, end_off);
+
+    const file_bytes = try testing.allocator.alloc(u8, @intCast(end_off));
+    defer testing.allocator.free(file_bytes);
+    try testing.expectEqual(file_bytes.len, try file.readPositionalAll(io, file_bytes, 0));
+
+    // In-memory compaction via MemBuf + applyCompactionSlice.
+    var mb: MemBuf = .{};
+    defer mb.deinit(testing.allocator);
+    try mb.writePositionalAll(testing.allocator, "HDR!", 0);
+    try mb.writePositionalAll(testing.allocator, r0, 0x40);
+    try mb.writePositionalAll(testing.allocator, r1, 0x50);
+    try mb.writePositionalAll(testing.allocator, r2, 0x4000);
+
+    var mem_regions = [_]Region{
+        .{ .old_offset = 0x40, .size = r0.len, .alignment = 1, .vaddr = 0, .id = 0, .is_load = false },
+        .{ .old_offset = 0x50, .size = r1.len, .alignment = 0x1000, .vaddr = 0x1000, .id = 1, .is_load = true },
+        .{ .old_offset = 0x4000, .size = r2.len, .alignment = 8, .vaddr = 0, .id = 2, .is_load = false },
+    };
+    const mem_end = try planRegions(&mem_regions, 0x20);
+    try testing.expectEqual(end_off, mem_end);
+    applyCompactionSlice(mb.bytes.items, &mem_regions, 0x20, mem_end);
+    mb.bytes.items.len = @intCast(mem_end);
+
+    try testing.expectEqualSlices(u8, file_bytes, mb.bytes.items);
+}
+
+test "MemBuf sparse zero-fill, short/EOF read, setLength, overlap copyRange, and flushToFile shrink truncation" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var mb: MemBuf = .{};
+    defer mb.deinit(testing.allocator);
+
+    // Sparse write past EOF zero-fills gap.
+    try mb.writePositionalAll(testing.allocator, "ABCD", 8);
+    try testing.expectEqual(@as(usize, 12), mb.bytes.items.len);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 'A', 'B', 'C', 'D' }, mb.bytes.items);
+
+    // Short read straddling EOF and past-EOF read returning 0.
+    var rbuf: [8]u8 = @splat(0xaa);
+    try testing.expectEqual(@as(usize, 4), mb.readPositionalAll(&rbuf, 8));
+    try testing.expectEqualStrings("ABCD", rbuf[0..4]);
+    try testing.expectEqual(@as(usize, 0), mb.readPositionalAll(&rbuf, 12));
+    try testing.expectEqual(@as(usize, 0), mb.readPositionalAll(&rbuf, 999));
+
+    // setLength grow (zero-filled) and shrink.
+    try mb.setLength(testing.allocator, 16);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, mb.bytes.items[12..16]);
+    try mb.setLength(testing.allocator, 10);
+    try testing.expectEqual(@as(usize, 10), mb.bytes.items.len);
+
+    // Overlapping forward and backward copyRange.
+    try mb.setLength(testing.allocator, 0);
+    try mb.writePositionalAll(testing.allocator, "0123456789abcdef", 0);
+    // Shift right by 4 (backward overlap).
+    try mb.copyRange(testing.allocator, 0, 4, 12);
+    try testing.expectEqualStrings("01230123456789ab", mb.bytes.items[0..16]);
+    // Shift left by 4 (forward overlap).
+    try mb.copyRange(testing.allocator, 4, 0, 12);
+    try testing.expectEqualStrings("0123456789ab89ab", mb.bytes.items[0..16]);
+
+    // flushToFile writes full buffer, then truncates when a subsequent flush shrinks.
+    const out_file = try tmp.dir.createFile(io, "membuf.o", .{ .read = true, .truncate = true });
+    defer out_file.close(io);
+
+    try mb.flushToFile(io, out_file);
+    try testing.expectEqual(@as(u64, 16), try out_file.length(io));
+
+    try mb.setLength(testing.allocator, 6);
+    try mb.flushToFile(io, out_file);
+    try testing.expectEqual(@as(u64, 6), try out_file.length(io));
+
+    var verify: [6]u8 = undefined;
+    try testing.expectEqual(@as(usize, 6), try out_file.readPositionalAll(io, &verify, 0));
+    try testing.expectEqualStrings("012345", &verify);
+
+    // Shrinking to empty also truncates to 0.
+    try mb.setLength(testing.allocator, 0);
+    try mb.flushToFile(io, out_file);
+    try testing.expectEqual(@as(u64, 0), try out_file.length(io));
 }

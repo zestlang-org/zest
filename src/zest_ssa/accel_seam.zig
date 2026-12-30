@@ -781,7 +781,7 @@ fn encodeInstPayload(w: *BufWriter, inst: ir.Inst, const_idx: u32) Allocator.Err
     switch (inst.op) {
         .block_param => try w.writeInt(u32, inst.data.param_index),
         .iconst, .fconst => try w.writeInt(u32, const_idx),
-        .undef, .vzero, .ret_addr, .a64_isb, .trap, .unreach => {},
+        .undef, .vzero, .ret_addr, .compiler_barrier, .a64_isb, .trap, .unreach => {},
         .stack_addr, .arg_addr, .call_arg_addr, .gpu_shared_ptr => {
             try w.writeInt(u32, @backingInt(inst.data.slot_off.slot));
             try w.writeInt(u32, inst.data.slot_off.off);
@@ -823,6 +823,8 @@ fn encodeInstPayload(w: *BufWriter, inst: ir.Inst, const_idx: u32) Allocator.Err
         .float_to_int_u,
         .float_cast,
         .f16_to_f32,
+        .f32_to_f16,
+        .float_to_f16,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
@@ -860,13 +862,14 @@ fn encodeInstPayload(w: *BufWriter, inst: ir.Inst, const_idx: u32) Allocator.Err
         .fmin,
         .fmax,
         .vshufb,
+        .x86_crc32,
         .gpu_pack_f16x2,
         => {
             try w.writeInt(u32, @backingInt(inst.data.bin.a));
             try w.writeInt(u32, @backingInt(inst.data.bin.b));
         },
 
-        .a64_sha256su1, .a64_sha256h, .a64_sha256h2, .fma => {
+        .a64_sha256su1, .a64_sha256h, .a64_sha256h2, .fma, .gpu_pk_fma_f16 => {
             try w.writeInt(u32, @backingInt(inst.data.fma.a));
             try w.writeInt(u32, @backingInt(inst.data.fma.b));
             try w.writeInt(u32, @backingInt(inst.data.fma.c));
@@ -930,11 +933,76 @@ fn encodeInstPayload(w: *BufWriter, inst: ir.Inst, const_idx: u32) Allocator.Err
             try w.writeInt(u32, @backingInt(inst.data.vload_ext.ptr));
             try w.writeInt(i32, inst.data.vload_ext.off);
         },
-        .vfma => {
+        .vfma, .vdp => {
             try w.writeByte(@backingInt(inst.data.vfma.elem));
             try w.writeInt(u32, @backingInt(inst.data.vfma.a));
             try w.writeInt(u32, @backingInt(inst.data.vfma.b));
             try w.writeInt(u32, @backingInt(inst.data.vfma.c));
+        },
+        .vdot => {
+            try w.writeByte(@intFromBool(inst.data.vdot.signed));
+            try w.writeInt(u32, @backingInt(inst.data.vdot.a));
+            try w.writeInt(u32, @backingInt(inst.data.vdot.b));
+            try w.writeInt(u32, @backingInt(inst.data.vdot.acc));
+        },
+        .a64_crc32 => {
+            try w.writeByte(@intFromBool(inst.data.crc32.castagnoli));
+            try w.writeInt(u32, @backingInt(inst.data.crc32.a));
+            try w.writeInt(u32, @backingInt(inst.data.crc32.b));
+        },
+        .vun => {
+            try w.writeByte(@backingInt(inst.data.vun.op));
+            try w.writeByte(@backingInt(inst.data.vun.elem));
+            try w.writeInt(u32, @backingInt(inst.data.vun.a));
+        },
+        .valignr, .x86_pclmulqdq => {
+            try w.writeByte(inst.data.valignr.imm);
+            try w.writeInt(u32, @backingInt(inst.data.valignr.a));
+            try w.writeInt(u32, @backingInt(inst.data.valignr.b));
+        },
+        .vshift => {
+            try w.writeByte(@backingInt(inst.data.vshift.op));
+            try w.writeByte(@backingInt(inst.data.vshift.elem));
+            try w.writeByte(@intFromBool(inst.data.vshift.per_lane));
+            try w.writeInt(u32, @backingInt(inst.data.vshift.a));
+            try w.writeInt(u32, @backingInt(inst.data.vshift.cnt));
+        },
+        .vstore_trunc => {
+            try w.writeByte(@backingInt(inst.data.vstore_trunc.src_elem));
+            try w.writeByte(@backingInt(inst.data.vstore_trunc.dst_elem));
+            var mf = inst.data.vstore_trunc.flags;
+            mf._pad = 0;
+            try w.writeInt(u16, @bitCast(mf));
+            try w.writeInt(u32, @backingInt(inst.data.vstore_trunc.ptr));
+            try w.writeInt(u32, @backingInt(inst.data.vstore_trunc.val));
+            try w.writeInt(i32, inst.data.vstore_trunc.off);
+        },
+        .vrev => {
+            try w.writeByte(@backingInt(inst.data.vrev.elem));
+            try w.writeInt(u32, @backingInt(inst.data.vrev.a));
+        },
+        .vinterleave_lo, .vinterleave_hi => {
+            try w.writeByte(@backingInt(inst.data.vinterleave.elem));
+            try w.writeInt(u32, @backingInt(inst.data.vinterleave.a));
+            try w.writeInt(u32, @backingInt(inst.data.vinterleave.b));
+        },
+        .prefetch => {
+            try w.writeInt(u32, @backingInt(inst.data.prefetch.ptr));
+            try w.writeByte(inst.data.prefetch.rw);
+            try w.writeByte(inst.data.prefetch.locality);
+            try w.writeByte(inst.data.prefetch.cache);
+        },
+        .x86_aes => {
+            try w.writeByte(@backingInt(inst.data.x86_aes.op));
+            try w.writeByte(inst.data.x86_aes.imm);
+            try w.writeInt(u32, @backingInt(inst.data.x86_aes.a));
+            try w.writeInt(u32, @backingInt(inst.data.x86_aes.b));
+        },
+        .x86_sha256 => {
+            try w.writeByte(@backingInt(inst.data.x86_sha256.op));
+            try w.writeInt(u32, @backingInt(inst.data.x86_sha256.a));
+            try w.writeInt(u32, @backingInt(inst.data.x86_sha256.b));
+            try w.writeInt(u32, @backingInt(inst.data.x86_sha256.c));
         },
         .vcmp => {
             try w.writeByte(@backingInt(inst.data.vcmp.elem));
@@ -1035,10 +1103,10 @@ fn encodeInstPayload(w: *BufWriter, inst: ir.Inst, const_idx: u32) Allocator.Err
             try w.writeInt(u32, inst.data.call.args.len);
             try w.writeByte(inst.data.call.cc);
             try w.writeInt(u32, inst.data.call.nocapture_mask);
-            const cflags: u8 =
-                (@as(u8, @intFromBool(inst.data.call.is_std_eql_bytes)) << 0) |
-                (@as(u8, @intFromBool(inst.data.call.is_a64_sret)) << 1);
-            try w.writeByte(cflags);
+            var cflags = inst.data.call.flags;
+            cflags._pad = 0;
+            try w.writeByte(@bitCast(cflags));
+            try w.writeByte(@backingInt(inst.data.call.sysv_varargs_fp_count));
         },
         .jmp => {
             try w.writeInt(u32, @backingInt(inst.data.jmp.target));
@@ -1387,6 +1455,7 @@ fn validateDecodedFunc(func: *const ir.Func) error{InvalidIrPayload}!void {
             .undef,
             .vzero,
             .ret_addr,
+            .compiler_barrier,
             .a64_isb,
             .gpu_builtin,
             .gpu_push_const,
@@ -1438,6 +1507,8 @@ fn validateDecodedFunc(func: *const ir.Func) error{InvalidIrPayload}!void {
             .float_to_int_u,
             .float_cast,
             .f16_to_f32,
+            .f32_to_f16,
+            .float_to_f16,
             .ptr_to_int,
             .int_to_ptr,
             .call_ret2,
@@ -1475,13 +1546,14 @@ fn validateDecodedFunc(func: *const ir.Func) error{InvalidIrPayload}!void {
             .fmin,
             .fmax,
             .vshufb,
+            .x86_crc32,
             .gpu_pack_f16x2,
             => {
                 try checkInstId(inst.data.bin.a, inst_count);
                 try checkInstId(inst.data.bin.b, inst_count);
             },
 
-            .a64_sha256su1, .a64_sha256h, .a64_sha256h2, .fma => {
+            .a64_sha256su1, .a64_sha256h, .a64_sha256h2, .fma, .gpu_pk_fma_f16 => {
                 try checkInstId(inst.data.fma.a, inst_count);
                 try checkInstId(inst.data.fma.b, inst_count);
                 try checkInstId(inst.data.fma.c, inst_count);
@@ -1508,10 +1580,47 @@ fn validateDecodedFunc(func: *const ir.Func) error{InvalidIrPayload}!void {
                 try checkInstId(inst.data.vinsert.val, inst_count);
             },
             .vload_ext => try checkInstId(inst.data.vload_ext.ptr, inst_count),
-            .vfma => {
+            .vfma, .vdp => {
                 try checkInstId(inst.data.vfma.a, inst_count);
                 try checkInstId(inst.data.vfma.b, inst_count);
                 try checkInstId(inst.data.vfma.c, inst_count);
+            },
+            .vdot => {
+                try checkInstId(inst.data.vdot.a, inst_count);
+                try checkInstId(inst.data.vdot.b, inst_count);
+                try checkInstId(inst.data.vdot.acc, inst_count);
+            },
+            .a64_crc32 => {
+                try checkInstId(inst.data.crc32.a, inst_count);
+                try checkInstId(inst.data.crc32.b, inst_count);
+            },
+            .vun => try checkInstId(inst.data.vun.a, inst_count),
+            .valignr, .x86_pclmulqdq => {
+                try checkInstId(inst.data.valignr.a, inst_count);
+                try checkInstId(inst.data.valignr.b, inst_count);
+            },
+            .vshift => {
+                try checkInstId(inst.data.vshift.a, inst_count);
+                try checkInstId(inst.data.vshift.cnt, inst_count);
+            },
+            .vstore_trunc => {
+                try checkInstId(inst.data.vstore_trunc.ptr, inst_count);
+                try checkInstId(inst.data.vstore_trunc.val, inst_count);
+            },
+            .vrev => try checkInstId(inst.data.vrev.a, inst_count),
+            .vinterleave_lo, .vinterleave_hi => {
+                try checkInstId(inst.data.vinterleave.a, inst_count);
+                try checkInstId(inst.data.vinterleave.b, inst_count);
+            },
+            .prefetch => try checkInstId(inst.data.prefetch.ptr, inst_count),
+            .x86_aes => {
+                try checkInstId(inst.data.x86_aes.a, inst_count);
+                if (inst.data.x86_aes.b != .none) try checkInstId(inst.data.x86_aes.b, inst_count);
+            },
+            .x86_sha256 => {
+                try checkInstId(inst.data.x86_sha256.a, inst_count);
+                try checkInstId(inst.data.x86_sha256.b, inst_count);
+                if (inst.data.x86_sha256.c != .none) try checkInstId(inst.data.x86_sha256.c, inst_count);
             },
             .vcmp => {
                 try checkInstId(inst.data.vcmp.a, inst_count);
@@ -1606,7 +1715,7 @@ fn decodeInstPayload(r: *BufReader, op: ir.Opcode, const_pool: []const u64) Wire
             if (idx >= const_pool.len) return error.InvalidIrPayload;
             break :blk .{ .imm64 = const_pool[idx] };
         },
-        .undef, .vzero, .ret_addr, .a64_isb, .trap, .unreach => .{ .none = {} },
+        .undef, .vzero, .ret_addr, .compiler_barrier, .a64_isb, .trap, .unreach => .{ .none = {} },
         .stack_addr, .arg_addr, .call_arg_addr, .gpu_shared_ptr => .{ .slot_off = .{
             .slot = @fromBackingInt(try r.readInt(u32)),
             .off = try r.readInt(u32),
@@ -1650,6 +1759,8 @@ fn decodeInstPayload(r: *BufReader, op: ir.Opcode, const_pool: []const u64) Wire
         .float_to_int_u,
         .float_cast,
         .f16_to_f32,
+        .f32_to_f16,
+        .float_to_f16,
         .ptr_to_int,
         .int_to_ptr,
         .call_ret2,
@@ -1687,13 +1798,14 @@ fn decodeInstPayload(r: *BufReader, op: ir.Opcode, const_pool: []const u64) Wire
         .fmin,
         .fmax,
         .vshufb,
+        .x86_crc32,
         .gpu_pack_f16x2,
         => .{ .bin = .{
             .a = @fromBackingInt(try r.readInt(u32)),
             .b = @fromBackingInt(try r.readInt(u32)),
         } },
 
-        .a64_sha256su1, .a64_sha256h, .a64_sha256h2, .fma => .{ .fma = .{
+        .a64_sha256su1, .a64_sha256h, .a64_sha256h2, .fma, .gpu_pk_fma_f16 => .{ .fma = .{
             .a = @fromBackingInt(try r.readInt(u32)),
             .b = @fromBackingInt(try r.readInt(u32)),
             .c = @fromBackingInt(try r.readInt(u32)),
@@ -1758,8 +1870,92 @@ fn decodeInstPayload(r: *BufReader, op: ir.Opcode, const_pool: []const u64) Wire
                 .off = off,
             } };
         },
-        .vfma => .{ .vfma = .{
+        .vfma, .vdp => .{ .vfma = .{
             .elem = try decodeEnum(ir.VecElem, try r.readByte()),
+            .a = @fromBackingInt(try r.readInt(u32)),
+            .b = @fromBackingInt(try r.readInt(u32)),
+            .c = @fromBackingInt(try r.readInt(u32)),
+        } },
+        .vdot => blk: {
+            const signed_b = try r.readByte();
+            if (signed_b > 1) return error.InvalidIrPayload;
+            break :blk .{ .vdot = .{
+                .signed = signed_b != 0,
+                .a = @fromBackingInt(try r.readInt(u32)),
+                .b = @fromBackingInt(try r.readInt(u32)),
+                .acc = @fromBackingInt(try r.readInt(u32)),
+            } };
+        },
+        .a64_crc32 => blk: {
+            const cast_b = try r.readByte();
+            if (cast_b > 1) return error.InvalidIrPayload;
+            break :blk .{ .crc32 = .{
+                .castagnoli = cast_b != 0,
+                .a = @fromBackingInt(try r.readInt(u32)),
+                .b = @fromBackingInt(try r.readInt(u32)),
+            } };
+        },
+        .vun => .{ .vun = .{
+            .op = try decodeEnum(ir.VecUnOp, try r.readByte()),
+            .elem = try decodeEnum(ir.VecElem, try r.readByte()),
+            .a = @fromBackingInt(try r.readInt(u32)),
+        } },
+        .valignr, .x86_pclmulqdq => .{ .valignr = .{
+            .imm = try r.readByte(),
+            .a = @fromBackingInt(try r.readInt(u32)),
+            .b = @fromBackingInt(try r.readInt(u32)),
+        } },
+        .vshift => blk: {
+            const sop = try decodeEnum(ir.VecShiftOp, try r.readByte());
+            const elem = try decodeEnum(ir.VecElem, try r.readByte());
+            const per_lane_b = try r.readByte();
+            if (per_lane_b > 1) return error.InvalidIrPayload;
+            break :blk .{ .vshift = .{
+                .op = sop,
+                .elem = elem,
+                .per_lane = per_lane_b != 0,
+                .a = @fromBackingInt(try r.readInt(u32)),
+                .cnt = @fromBackingInt(try r.readInt(u32)),
+            } };
+        },
+        .vstore_trunc => .{ .vstore_trunc = .{
+            .src_elem = try decodeEnum(ir.VecElem, try r.readByte()),
+            .dst_elem = try decodeEnum(ir.VecElem, try r.readByte()),
+            .flags = try decodeMemFlags(try r.readInt(u16)),
+            .ptr = @fromBackingInt(try r.readInt(u32)),
+            .val = @fromBackingInt(try r.readInt(u32)),
+            .off = try r.readInt(i32),
+        } },
+        .vrev => .{ .vrev = .{
+            .elem = try decodeEnum(ir.VecElem, try r.readByte()),
+            .a = @fromBackingInt(try r.readInt(u32)),
+        } },
+        .vinterleave_lo, .vinterleave_hi => .{ .vinterleave = .{
+            .elem = try decodeEnum(ir.VecElem, try r.readByte()),
+            .a = @fromBackingInt(try r.readInt(u32)),
+            .b = @fromBackingInt(try r.readInt(u32)),
+        } },
+        .prefetch => blk: {
+            const ptr: ir.InstId = @fromBackingInt(try r.readInt(u32));
+            const rw_b = try r.readByte();
+            const loc_b = try r.readByte();
+            const cache_b = try r.readByte();
+            if (rw_b > 1 or loc_b > 3 or cache_b > 1) return error.InvalidIrPayload;
+            break :blk .{ .prefetch = .{
+                .ptr = ptr,
+                .rw = @intCast(rw_b),
+                .locality = @intCast(loc_b),
+                .cache = @intCast(cache_b),
+            } };
+        },
+        .x86_aes => .{ .x86_aes = .{
+            .op = try decodeEnum(ir.X86AesOp, try r.readByte()),
+            .imm = try r.readByte(),
+            .a = @fromBackingInt(try r.readInt(u32)),
+            .b = @fromBackingInt(try r.readInt(u32)),
+        } },
+        .x86_sha256 => .{ .x86_sha256 = .{
+            .op = try decodeEnum(ir.X86Sha256Op, try r.readByte()),
             .a = @fromBackingInt(try r.readInt(u32)),
             .b = @fromBackingInt(try r.readInt(u32)),
             .c = @fromBackingInt(try r.readInt(u32)),
@@ -1871,16 +2067,18 @@ fn decodeInstPayload(r: *BufReader, op: ir.Opcode, const_pool: []const u64) Wire
             const args_len = try r.readInt(u32);
             const cc = try r.readByte();
             const nocapture_mask = try r.readInt(u32);
-            const cflags = try r.readByte();
-            if ((cflags & ~@as(u8, 0x03)) != 0) return error.InvalidIrPayload;
+            const cflags_raw = try r.readByte();
+            if ((cflags_raw & ~@as(u8, 0x07)) != 0) return error.InvalidIrPayload;
+            const fp_raw = try r.readByte();
+            if (fp_raw != 0xff and fp_raw > 8) return error.InvalidIrPayload;
             break :blk .{ .call = .{
                 .sym_kind = sym_kind,
                 .sym_id = sym_id,
                 .args = .{ .start = args_start, .len = args_len },
                 .cc = cc,
                 .nocapture_mask = nocapture_mask,
-                .is_std_eql_bytes = (cflags & 0x01) != 0,
-                .is_a64_sret = (cflags & 0x02) != 0,
+                .flags = @bitCast(cflags_raw),
+                .sysv_varargs_fp_count = @fromBackingInt(fp_raw),
             } };
         },
         .jmp => .{ .jmp = .{

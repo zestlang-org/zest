@@ -10,7 +10,7 @@ const std = @import("std");
 ///   zest build        # assemble the complete static site in `zest-out/site/`
 pub fn build(b: *std.Build) void {
     const host_target = b.standardTargetOptions(.{});
-    const site_version = "0.3.0";
+    const site_version = "0.4.0";
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -123,4 +123,82 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Core .zest (-fzest) unit tests for WASM demo and Markdown renderer");
     test_step.dependOn(&run_demo_tests.step);
     test_step.dependOn(&run_md_html_tests.step);
+
+    // Go-inspired documentation tool (`zest_doc`) built from `-fzest` Core modules + thin `.zig` CLI.
+    const doc_model_mod = b.createModule(.{
+        .root_source_file = b.path("tools/doc/doc_model.zest"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .zest = true,
+    });
+    const doc_query_mod = b.createModule(.{
+        .root_source_file = b.path("tools/doc/doc_query.zest"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .zest = true,
+    });
+    const emit_term_mod = b.createModule(.{
+        .root_source_file = b.path("tools/doc/emit_term.zest"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .zest = true,
+    });
+    const emit_md_mod = b.createModule(.{
+        .root_source_file = b.path("tools/doc/emit_md.zest"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .zest = true,
+    });
+    const emit_html_mod = b.createModule(.{
+        .root_source_file = b.path("tools/doc/emit_html.zest"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .zest = true,
+    });
+
+    const zest_doc_exe = b.addExecutable(.{
+        .name = "zest_doc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/doc/zest_doc.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    b.installArtifact(zest_doc_exe);
+
+    const doc_test_step = b.step("doc-test", "Run strict -fzest unit tests for zest_doc Core modules and AST extractor");
+    const doc_zest_mods = [_]*std.Build.Module{ doc_model_mod, doc_query_mod, emit_term_mod, emit_md_mod, emit_html_mod };
+    for (doc_zest_mods) |mod| {
+        const t = b.addTest(.{ .root_module = mod });
+        doc_test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+    const extract_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/doc/extract.zig"),
+            .target = host_target,
+        }),
+    });
+    doc_test_step.dependOn(&b.addRunArtifact(extract_tests).step);
+
+    // Run `zest_doc` from repo root so `[src: lib/std/zest/...]` paths remain repo-relative.
+    const api_docs_cmd = b.addRunArtifact(zest_doc_exe);
+    api_docs_cmd.cwd = b.path("..");
+    api_docs_cmd.has_side_effects = true;
+    api_docs_cmd.addArgs(&.{ "--emit-md", "--root", "lib/std/zest.zig", "--out", "docs/reference/api" });
+    const api_docs_step = b.step("api-docs", "Regenerate pkg.go.dev-style Markdown API docs in docs/reference/api/");
+    api_docs_step.dependOn(&api_docs_cmd.step);
+
+    const api_html_cmd = b.addRunArtifact(zest_doc_exe);
+    api_html_cmd.cwd = b.path("..");
+    api_html_cmd.has_side_effects = true;
+    api_html_cmd.addArgs(&.{ "--emit-html", "--root", "lib/std/zest.zig", "--out", "website/zest-out/api-html", "--version", site_version });
+    const api_html_step = b.step("api-html", "Generate standalone pkg.go.dev-style HTML API browser in website/zest-out/api-html/");
+    api_html_step.dependOn(&api_html_cmd.step);
+
+    const check_docs_cmd = b.addRunArtifact(zest_doc_exe);
+    check_docs_cmd.cwd = b.path("..");
+    check_docs_cmd.has_side_effects = true;
+    check_docs_cmd.addArgs(&.{ "--check", "--root", "lib/std/zest.zig", "--out", "docs/reference/api" });
+    const check_docs_step = b.step("check-docs", "Verify docs/reference/api/*.md matches lib/std/zest/ byte-for-byte");
+    check_docs_step.dependOn(&check_docs_cmd.step);
 }

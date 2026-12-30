@@ -1,4 +1,4 @@
-//! Zest vs Upstream Zig 0.17.1 — Reproducible 4-Pillar Benchmark & Demo Showcase.
+//! Zest vs Upstream Zig 0.17.1 — Reproducible 3-Pillar Benchmark & Demo Showcase.
 //!
 //! Pure Zig/Zest 0.17.1 harness (zero Python, zero `readelf` dependency) running:
 //!   1. kernels : Clean project compile time (pre-warmed global toolchain cache),
@@ -12,10 +12,6 @@
 //!   3. async   : Structured async + SimIo DST (50 chaos seeds x 24+ virtual hours,
 //!                verifying exact commutative state checksum & replay determinism)
 //!                + compile-time call-graph fiber stack budgets (`ZEST_STACK_BUDGET`).
-//!   4. cpp     : C++20 -> idiomatic Zig translation (`zig translate-cpp` with
-//!                isolated cache), `zig ast-check`, ZestSSA compilation, clean
-//!                project compile comparison (warm toolchain cache), and bit-exact
-//!                runtime parity.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -72,16 +68,15 @@ pub const PillarSelection = struct {
     kernels: bool = true,
     safety: bool = true,
     async_dst: bool = true,
-    cpp: bool = true,
 
-    /// Returns true if none of the four pillars are enabled.
+    /// Returns true if none of the three pillars are enabled.
     pub fn isEmpty(self: PillarSelection) bool {
-        return !self.kernels and !self.safety and !self.async_dst and !self.cpp;
+        return !self.kernels and !self.safety and !self.async_dst;
     }
 
     /// Returns true if any selected pillar requires an upstream Zig compiler.
     pub fn needsUpstream(self: PillarSelection) bool {
-        return self.kernels or self.safety or self.cpp;
+        return self.kernels or self.safety;
     }
 };
 
@@ -375,30 +370,6 @@ pub const AsyncPillarResult = struct {
     }
 };
 
-/// Full results for Pillar 4 (`cpp`).
-pub const CppPillarResult = struct {
-    cpp_loc: usize,
-    upstream_translate_c_rejected: bool,
-    translate_ms: f64,
-    emitted_zig_loc: usize,
-    todo_count: usize,
-    ast_check_passed: bool,
-    has_comptime_generic: bool,
-    has_vtable: bool,
-    has_defer: bool,
-    cpp_compile_ms: f64,
-    zig_compile_ms: f64,
-    cpp_checksum: []u8,
-    zig_checksum: []u8,
-    bit_exact_parity: bool,
-
-    /// Releases owned checksum strings.
-    pub fn deinit(self: *CppPillarResult, gpa: std.mem.Allocator) void {
-        gpa.free(self.cpp_checksum);
-        gpa.free(self.zig_checksum);
-    }
-};
-
 /// Aggregated report across all selected pillars, used to render Markdown and JSON.
 pub const FullReport = struct {
     host: HostInfo,
@@ -409,7 +380,6 @@ pub const FullReport = struct {
     kernels: ?KernelsPillarResult = null,
     safety: ?SafetyPillarResult = null,
     async_dst: ?AsyncPillarResult = null,
-    cpp: ?CppPillarResult = null,
 
     /// Releases all heap-owned memory in the report.
     pub fn deinit(self: *FullReport, gpa: std.mem.Allocator) void {
@@ -419,7 +389,6 @@ pub const FullReport = struct {
         if (self.kernels) |*k| k.deinit(gpa);
         if (self.safety) |*s| s.deinit(gpa);
         if (self.async_dst) |*a| a.deinit(gpa);
-        if (self.cpp) |*c| c.deinit(gpa);
     }
 };
 
@@ -503,7 +472,7 @@ const CmdResult = struct {
     }
 };
 
-/// Entry point for the 4-pillar Zest benchmark harness.
+/// Entry point for the 3-pillar Zest benchmark harness.
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -678,20 +647,6 @@ fn runHarness(
             err_out,
         );
     }
-    if (cfg.pillars.cpp) {
-        report.cpp = try runPillarCpp(
-            gpa,
-            io,
-            base_env,
-            bench_dir,
-            zest_exe,
-            zest_lib,
-            upstream_zig.?,
-            cache_dir,
-            tmp_dir,
-            err_out,
-        );
-    }
 
     const md = try renderMarkdown(gpa, &report);
     defer gpa.free(md);
@@ -800,7 +755,7 @@ pub fn parseArgs(raw_args: []const [:0]const u8) !Config {
             cfg.md_out = try requireNonEmptyValue(arg["--md-out=".len..]);
         } else if (std.mem.eql(u8, arg, "--only")) {
             if (!saw_only) {
-                cfg.pillars = .{ .kernels = false, .safety = false, .async_dst = false, .cpp = false };
+                cfg.pillars = .{ .kernels = false, .safety = false, .async_dst = false };
                 saw_only = true;
             }
             var consumed: usize = 0;
@@ -814,7 +769,7 @@ pub fn parseArgs(raw_args: []const [:0]const u8) !Config {
             if (consumed == 0) return error.MissingFlagValue;
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             if (!saw_only) {
-                cfg.pillars = .{ .kernels = false, .safety = false, .async_dst = false, .cpp = false };
+                cfg.pillars = .{ .kernels = false, .safety = false, .async_dst = false };
                 saw_only = true;
             }
             try applyPillarList(&cfg.pillars, arg["--only=".len..]);
@@ -838,8 +793,6 @@ fn applyPillarList(sel: *PillarSelection, list: []const u8) !void {
             sel.safety = true;
         } else if (std.mem.eql(u8, trimmed, "async")) {
             sel.async_dst = true;
-        } else if (std.mem.eql(u8, trimmed, "cpp")) {
-            sel.cpp = true;
         } else {
             return error.InvalidPillarName;
         }
@@ -868,8 +821,8 @@ fn parseNonNegativeU32(text: []const u8) !u32 {
 fn printUsage(w: *std.Io.Writer) !void {
     try w.writeAll(
         \\Usage: run_all [options]
-        \\  --only <pillars...>   Run only selected pillar(s): kernels, safety, async, cpp
-        \\                        (comma- or space-separated; default: all 4)
+        \\  --only <pillars...>   Run only selected pillar(s): kernels, safety, async
+        \\                        (comma- or space-separated; default: all 3)
         \\  --runs <n>            Timed runtime runs per config (also caps compile runs)
         \\  --compile-runs <n>    Override clean compile runs per config (default: 3; quick: 1)
         \\  --warmup-runs <n>     Override warmup runs before timing (default: 1)
@@ -1196,21 +1149,6 @@ pub fn parseSimioOkLine(gpa: std.mem.Allocator, output: []const u8) !SimioMetric
     return error.MissingSimioOkLine;
 }
 
-/// Extracts the checksum token from a `GEOMETRY_CHECKSUM <hex>` line.
-pub fn parseGeometryChecksum(output: []const u8) ![]const u8 {
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        var tok = std.mem.tokenizeAny(u8, line, " \t");
-        const tag = tok.next() orelse continue;
-        if (std.mem.eql(u8, tag, "GEOMETRY_CHECKSUM")) {
-            const val = tok.next() orelse continue;
-            if (tok.next() == null) return val;
-        }
-    }
-    return error.MissingGeometryChecksum;
-}
-
 // ============================================================================
 // Environment, Path Discovery & Subprocess Execution
 // ============================================================================
@@ -1468,18 +1406,6 @@ fn countLines(text: []const u8) usize {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |_| count += 1;
     if (text[text.len - 1] == '\n') count -= 1;
-    return count;
-}
-
-/// Counts non-overlapping occurrences of `needle` in `haystack`.
-fn countSubstring(haystack: []const u8, needle: []const u8) usize {
-    if (needle.len == 0) return 0;
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |found| {
-        count += 1;
-        pos = found + needle.len;
-    }
     return count;
 }
 
@@ -2672,320 +2598,6 @@ fn runPillarAsync(
     };
 }
 
-// ============================================================================
-// Pillar 4: C++20 -> Idiomatic Zig Translation (`zig translate-cpp`)
-// ============================================================================
-
-/// Runs Pillar 4: confirms upstream `zig translate-c` rejects C++20, translates
-/// `geometry_engine.cpp` with Zest `zig translate-cpp`, verifies `zig ast-check`,
-/// compiles both C++20 and translated Zig, and asserts bit-exact runtime parity.
-fn runPillarCpp(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    base_env: *const std.process.Environ.Map,
-    bench_dir: []const u8,
-    zest_exe: []const u8,
-    zest_lib: []const u8,
-    upstream_zig: []const u8,
-    cache_dir: []const u8,
-    tmp_dir: []const u8,
-    err_out: *std.Io.Writer,
-) !CppPillarResult {
-    const work_root = try std.fs.path.join(gpa, &.{ cache_dir, "pillar4_cpp" });
-    defer gpa.free(work_root);
-    try cleanDir(io, work_root);
-
-    const demo_dir = try std.fs.path.join(gpa, &.{ bench_dir, "translate_cpp_demo" });
-    defer gpa.free(demo_dir);
-    const cpp_src = try std.fs.path.join(gpa, &.{ demo_dir, "geometry_engine.cpp" });
-    defer gpa.free(cpp_src);
-    const cpp_driver = try std.fs.path.join(gpa, &.{ demo_dir, "cpp_driver.cpp" });
-    defer gpa.free(cpp_driver);
-    const zig_driver = try std.fs.path.join(gpa, &.{ demo_dir, "zig_driver.zig" });
-    defer gpa.free(zig_driver);
-    const emitted_zig = try std.fs.path.join(gpa, &.{ work_root, "geometry_engine.zig" });
-    defer gpa.free(emitted_zig);
-
-    var up_env = try makeEnv(gpa, base_env, null, tmp_dir, &.{});
-    defer up_env.deinit();
-    var zest_env = try makeEnv(gpa, base_env, zest_lib, tmp_dir, &.{});
-    defer zest_env.deinit();
-
-    // 1. Confirm upstream `zig translate-c` rejects C++20.
-    try err_out.writeAll("  [Pillar 4] Confirming upstream `zig translate-c` rejects C++20...\n");
-    try err_out.flush();
-    {
-        const tc_cache = try std.fs.path.join(gpa, &.{ work_root, "tc_cache" });
-        defer gpa.free(tc_cache);
-        try cleanDir(io, tc_cache);
-        const tc_gcache = try std.fs.path.join(gpa, &.{ work_root, "tc_gcache" });
-        defer gpa.free(tc_gcache);
-        try cleanDir(io, tc_gcache);
-
-        var tc_proc = try runCmd(gpa, io, &.{
-            upstream_zig, "translate-c", "--cache-dir", tc_cache, "--global-cache-dir", tc_gcache, cpp_src,
-        }, &up_env);
-        defer tc_proc.deinit(gpa);
-        if (tc_proc.succeeded()) {
-            try err_out.writeAll("Unexpected: upstream `zig translate-c` succeeded on C++20 file!\n");
-            return error.TranslateCUnexpectedSuccess;
-        }
-    }
-
-    // 2. Pre-warm isolated `translate-cpp` cache, then time translating `geometry_engine.cpp`.
-    try err_out.writeAll("  [Pillar 4] Running Zest `zig translate-cpp`...\n");
-    try err_out.flush();
-    const tcpp_gcache = try std.fs.path.join(gpa, &.{ work_root, "tcpp_gcache" });
-    defer gpa.free(tcpp_gcache);
-    try cleanDir(io, tcpp_gcache);
-
-    {
-        const warm_src = try std.fs.path.join(gpa, &.{ work_root, "tcpp_warm.cpp" });
-        defer gpa.free(warm_src);
-        try writeFileWithParent(io, warm_src, "int warm_fn(int x) { return x + 1; }\n");
-        const warm_out = try std.fs.path.join(gpa, &.{ work_root, "tcpp_warm.zig" });
-        defer gpa.free(warm_out);
-        const warm_lc = try std.fs.path.join(gpa, &.{ work_root, "tcpp_warm_lcache" });
-        defer gpa.free(warm_lc);
-        try cleanDir(io, warm_lc);
-
-        var warm_env = try makeEnv(gpa, base_env, zest_lib, tmp_dir, &.{
-            .{ .key = "ZIG_LOCAL_CACHE_DIR", .val = warm_lc },
-            .{ .key = "ZIG_GLOBAL_CACHE_DIR", .val = tcpp_gcache },
-        });
-        defer warm_env.deinit();
-
-        var tw_proc = try runCmd(gpa, io, &.{
-            zest_exe, "translate-cpp", "--zig-exe", upstream_zig, "--std=c++20", "-o", warm_out, warm_src,
-        }, &warm_env);
-        defer tw_proc.deinit(gpa);
-        if (!tw_proc.succeeded()) {
-            try err_out.print("translate-cpp cache warmup failed:\n{s}\n", .{tw_proc.stderr});
-            return error.TranslateCppFailed;
-        }
-    }
-
-    const translate_ms: f64 = blk: {
-        const tcpp_lc = try std.fs.path.join(gpa, &.{ work_root, "tcpp_lcache" });
-        defer gpa.free(tcpp_lc);
-        try cleanDir(io, tcpp_lc);
-
-        var tcpp_env = try makeEnv(gpa, base_env, zest_lib, tmp_dir, &.{
-            .{ .key = "ZIG_LOCAL_CACHE_DIR", .val = tcpp_lc },
-            .{ .key = "ZIG_GLOBAL_CACHE_DIR", .val = tcpp_gcache },
-        });
-        defer tcpp_env.deinit();
-
-        var tcpp_proc = try runCmd(gpa, io, &.{
-            zest_exe, "translate-cpp", "--zig-exe", upstream_zig, "--std=c++20", "-o", emitted_zig, cpp_src,
-        }, &tcpp_env);
-        defer tcpp_proc.deinit(gpa);
-        if (!tcpp_proc.succeeded() or !fileExists(io, emitted_zig)) {
-            try err_out.print("translate-cpp failed:\n{s}\n", .{tcpp_proc.stderr});
-            return error.TranslateCppFailed;
-        }
-        break :blk tcpp_proc.elapsed_ms;
-    };
-
-    const emitted_text = try std.Io.Dir.cwd().readFileAlloc(io, emitted_zig, gpa, .limited(text_file_bytes_max));
-    defer gpa.free(emitted_text);
-    const cpp_text = try std.Io.Dir.cwd().readFileAlloc(io, cpp_src, gpa, .limited(text_file_bytes_max));
-    defer gpa.free(cpp_text);
-
-    const emitted_loc = countLines(emitted_text);
-    const cpp_loc = countLines(cpp_text);
-    const todo_count = countSubstring(emitted_text, "TODO");
-    const has_comptime_generic = std.mem.indexOf(u8, emitted_text, "pub fn Vec2(comptime T: type) type") != null;
-    const has_vtable = std.mem.indexOf(u8, emitted_text, "pub const VTable = struct") != null;
-    const has_defer = std.mem.indexOf(u8, emitted_text, "defer a1.deinit();") != null;
-
-    // 3. Verify `zig ast-check` on emitted Zig.
-    {
-        var ast_proc = try runCmd(gpa, io, &.{ zest_exe, "ast-check", emitted_zig }, &zest_env);
-        defer ast_proc.deinit(gpa);
-        if (!ast_proc.succeeded()) {
-            try err_out.print("zig ast-check failed on translated Zig:\n{s}\n", .{ast_proc.stderr});
-            return error.AstCheckFailed;
-        }
-    }
-
-    // 4. Pre-warm C++ toolchain global cache, then time clean local compile of C++20 reference.
-    try err_out.writeAll("  [Pillar 4] Pre-warming C++ toolchain cache & compiling C++20 reference...\n");
-    try err_out.flush();
-    const cpp_gcache = try std.fs.path.join(gpa, &.{ work_root, "cpp_gcache" });
-    defer gpa.free(cpp_gcache);
-    try cleanDir(io, cpp_gcache);
-
-    {
-        const warm_src = try std.fs.path.join(gpa, &.{ work_root, "cpp_warm.cpp" });
-        defer gpa.free(warm_src);
-        try writeFileWithParent(
-            io,
-            warm_src,
-            "#include <algorithm>\n#include <cstdio>\n#include <map>\n#include <string>\n#include <vector>\n" ++
-                "int main(){ std::vector<int> v{3,1,2}; std::sort(v.begin(), v.end()); std::map<int,int> m; m[1]=v[0]; " ++
-                "std::string s = \"ok\"; return static_cast<int>(m.size() + s.size()) - 3; }\n",
-        );
-        const warm_bin = try std.fs.path.join(gpa, &.{ work_root, "cpp_warm_bin" });
-        defer gpa.free(warm_bin);
-        const warm_lc = try std.fs.path.join(gpa, &.{ work_root, "cpp_warm_lcache" });
-        defer gpa.free(warm_lc);
-        try cleanDir(io, warm_lc);
-
-        var warm_env = try makeEnv(gpa, base_env, null, tmp_dir, &.{
-            .{ .key = "ZIG_LOCAL_CACHE_DIR", .val = warm_lc },
-            .{ .key = "ZIG_GLOBAL_CACHE_DIR", .val = cpp_gcache },
-        });
-        defer warm_env.deinit();
-
-        var cw = try runCmd(gpa, io, &.{
-            upstream_zig, "c++", "-std=c++20", "-O2", warm_src, "-o", warm_bin,
-        }, &warm_env);
-        defer cw.deinit(gpa);
-        if (!cw.succeeded()) {
-            try err_out.print("C++ toolchain cache warmup failed:\n{s}\n", .{cw.stderr});
-            return error.CppCompileFailed;
-        }
-        std.Io.Dir.cwd().deleteTree(io, warm_lc) catch {};
-    }
-
-    const cpp_bin = try std.fs.path.join(gpa, &.{ work_root, "cpp_ref_bin" });
-    defer gpa.free(cpp_bin);
-    const cpp_lc = try std.fs.path.join(gpa, &.{ work_root, "cpp_lcache" });
-    defer gpa.free(cpp_lc);
-    try cleanDir(io, cpp_lc);
-    const inc_flag = try std.fmt.allocPrint(gpa, "-I{s}", .{demo_dir});
-    defer gpa.free(inc_flag);
-
-    var cpp_env = try makeEnv(gpa, base_env, null, tmp_dir, &.{
-        .{ .key = "ZIG_LOCAL_CACHE_DIR", .val = cpp_lc },
-        .{ .key = "ZIG_GLOBAL_CACHE_DIR", .val = cpp_gcache },
-    });
-    defer cpp_env.deinit();
-
-    var cpp_build = try runCmd(gpa, io, &.{
-        upstream_zig, "c++", "-std=c++20", "-O2", inc_flag, cpp_driver, "-o", cpp_bin,
-    }, &cpp_env);
-    defer cpp_build.deinit(gpa);
-    if (!cpp_build.succeeded()) {
-        try err_out.print("C++ reference compile failed:\n{s}\n", .{cpp_build.stderr});
-        return error.CppCompileFailed;
-    }
-    var cpp_run = try runCmd(gpa, io, &.{cpp_bin}, &cpp_env);
-    defer cpp_run.deinit(gpa);
-    if (!cpp_run.succeeded()) {
-        try err_out.print("C++ reference run failed:\n{s}\n", .{cpp_run.stderr});
-        return error.CppRunFailed;
-    }
-    const cpp_combined = try combineOutput(gpa, cpp_run.stdout, cpp_run.stderr);
-    defer gpa.free(cpp_combined);
-    const cpp_checksum = try gpa.dupe(u8, try parseGeometryChecksum(cpp_combined));
-    errdefer gpa.free(cpp_checksum);
-
-    // 5. Pre-warm Zest global cache, then time clean local compile of translated Zig.
-    try err_out.writeAll("  [Pillar 4] Pre-warming Zest toolchain cache & compiling translated Zig...\n");
-    try err_out.flush();
-    const zig_gcache = try std.fs.path.join(gpa, &.{ work_root, "zig_gcache" });
-    defer gpa.free(zig_gcache);
-    try cleanDir(io, zig_gcache);
-
-    {
-        const warm_src = try std.fs.path.join(gpa, &.{ work_root, "zig_warm.zig" });
-        defer gpa.free(warm_src);
-        try writeFileWithParent(
-            io,
-            warm_src,
-            "const std = @import(\"std\"); pub fn main() void { std.mem.doNotOptimizeAway(@as(u64, 1)); }\n",
-        );
-        const warm_bin = try std.fs.path.join(gpa, &.{ work_root, "zig_warm_bin" });
-        defer gpa.free(warm_bin);
-        const warm_emit = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{warm_bin});
-        defer gpa.free(warm_emit);
-        const warm_lc = try std.fs.path.join(gpa, &.{ work_root, "zig_warm_lcache" });
-        defer gpa.free(warm_lc);
-        try cleanDir(io, warm_lc);
-
-        var zw = try runCmd(gpa, io, &.{
-            zest_exe, "build-exe", "-OReleaseFast", "-fno-llvm", "-lc",
-            "--zig-lib-dir", zest_lib, "--cache-dir", warm_lc, "--global-cache-dir", zig_gcache,
-            warm_emit, warm_src,
-        }, &zest_env);
-        defer zw.deinit(gpa);
-        if (!zw.succeeded()) {
-            try err_out.print("Zest toolchain cache warmup failed:\n{s}\n", .{zw.stderr});
-            return error.TranslatedZigCompileFailed;
-        }
-        std.Io.Dir.cwd().deleteTree(io, warm_lc) catch {};
-    }
-
-    const zig_bin = try std.fs.path.join(gpa, &.{ work_root, "zig_translated_bin" });
-    defer gpa.free(zig_bin);
-    const zig_emit = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{zig_bin});
-    defer gpa.free(zig_emit);
-    const zig_lc = try std.fs.path.join(gpa, &.{ work_root, "zig_cache" });
-    defer gpa.free(zig_lc);
-    try cleanDir(io, zig_lc);
-    const root_mod = try std.fmt.allocPrint(gpa, "-Mroot={s}", .{zig_driver});
-    defer gpa.free(root_mod);
-    const geom_mod = try std.fmt.allocPrint(gpa, "-Mgeometry_engine={s}", .{emitted_zig});
-    defer gpa.free(geom_mod);
-
-    var zig_build = try runCmd(gpa, io, &.{
-        zest_exe, "build-exe", "-OReleaseFast", "-fno-llvm", "-lc",
-        "--zig-lib-dir", zest_lib, "--cache-dir", zig_lc, "--global-cache-dir", zig_gcache,
-        zig_emit, "--dep", "geometry_engine", root_mod, geom_mod,
-    }, &zest_env);
-    defer zig_build.deinit(gpa);
-    if (!zig_build.succeeded()) {
-        try err_out.print("Translated Zig compile failed:\n{s}\n", .{zig_build.stderr});
-        return error.TranslatedZigCompileFailed;
-    }
-
-    var zig_run = try runCmd(gpa, io, &.{zig_bin}, &zest_env);
-    defer zig_run.deinit(gpa);
-    if (!zig_run.succeeded()) {
-        try err_out.print("Translated Zig run failed:\n{s}\n", .{zig_run.stderr});
-        return error.TranslatedZigRunFailed;
-    }
-    const zig_combined = try combineOutput(gpa, zig_run.stdout, zig_run.stderr);
-    defer gpa.free(zig_combined);
-    const zig_checksum = try gpa.dupe(u8, try parseGeometryChecksum(zig_combined));
-    errdefer gpa.free(zig_checksum);
-
-    if (!std.mem.eql(u8, cpp_checksum, zig_checksum)) {
-        try err_out.print("C++ vs Zig checksum mismatch: C++={s} vs Zig={s}\n", .{ cpp_checksum, zig_checksum });
-        return error.CppChecksumMismatch;
-    }
-    if (todo_count != 0) {
-        try err_out.print("Expected 0 TODOs in translated Zig, got {d}\n", .{todo_count});
-        return error.UnexpectedTodos;
-    }
-    if (!has_comptime_generic or !has_vtable or !has_defer) {
-        try err_out.print(
-            "Missing expected idiomatic Zig lowering: generic={}, vtable={}, defer={}\n",
-            .{ has_comptime_generic, has_vtable, has_defer },
-        );
-        return error.MissingIdiomaticLowering;
-    }
-
-    return .{
-        .cpp_loc = cpp_loc,
-        .upstream_translate_c_rejected = true,
-        .translate_ms = roundTo(translate_ms, 2),
-        .emitted_zig_loc = emitted_loc,
-        .todo_count = todo_count,
-        .ast_check_passed = true,
-        .has_comptime_generic = has_comptime_generic,
-        .has_vtable = has_vtable,
-        .has_defer = has_defer,
-        .cpp_compile_ms = roundTo(cpp_build.elapsed_ms, 2),
-        .zig_compile_ms = roundTo(zig_build.elapsed_ms, 2),
-        .cpp_checksum = cpp_checksum,
-        .zig_checksum = zig_checksum,
-        .bit_exact_parity = true,
-    };
-}
-
 /// Returns the last non-empty trimmed line of `text`, or `null` if blank.
 fn extractLastNonEmptyLine(text: []const u8) ?[]const u8 {
     var last: ?[]const u8 = null;
@@ -3007,7 +2619,7 @@ pub fn renderMarkdown(gpa: std.mem.Allocator, report: *const FullReport) ![]u8 {
     errdefer buf.deinit();
     const w = &buf.writer;
 
-    try w.writeAll("# Zest vs Upstream Zig 0.17.1 — 4-Pillar Benchmark & Demo Report\n\n");
+    try w.writeAll("# Zest vs Upstream Zig 0.17.1 — 3-Pillar Benchmark & Demo Report\n\n");
     try w.writeAll("## Environment\n\n");
     try w.print("- **CPU:** {s} ({d} logical cores", .{ report.host.cpu_model, report.host.cpu_cores });
     if (report.host.ram_gib) |ram| {
@@ -3028,9 +2640,6 @@ pub fn renderMarkdown(gpa: std.mem.Allocator, report: *const FullReport) ![]u8 {
     }
     if (report.async_dst) |*p3| {
         try renderPillar3Markdown(w, p3);
-    }
-    if (report.cpp) |*p4| {
-        try renderPillar4Markdown(w, p4);
     }
 
     return buf.toOwnedSlice();
@@ -3256,32 +2865,6 @@ fn renderPillar3Markdown(w: *std.Io.Writer, p3: *const AsyncPillarResult) !void 
     try w.writeByte('\n');
 }
 
-/// Formats Pillar 4 C++20 translation and parity results as Markdown.
-fn renderPillar4Markdown(w: *std.Io.Writer, p4: *const CppPillarResult) !void {
-    try w.writeAll("## Pillar 4: C++20 -> Idiomatic Zig Translation (`zig translate-cpp`)\n\n");
-    try w.writeAll("| Check | Result |\n");
-    try w.writeAll("|---|---|\n");
-    try w.print(
-        "| Input C++20 source | `benchmarks/translate_cpp_demo/geometry_engine.cpp` ({d} LOC: templates, operators, VTable, RAII, STL `vector`/`map`/`string`/`sort`+lambda) |\n",
-        .{p4.cpp_loc},
-    );
-    try w.writeAll("| Upstream `zig translate-c` on C++20 | **Rejected** (C-only) |\n");
-    try w.print(
-        "| Zest `zig translate-cpp` time & output | **{d:.1} ms**, {d} Zig LOC, **{d} TODOs** |\n",
-        .{ p4.translate_ms, p4.emitted_zig_loc, p4.todo_count },
-    );
-    try w.writeAll("| `zig ast-check` on emitted Zig | **PASS** |\n");
-    try w.print(
-        "| C++20 reference (`zig c++ -O2`) checksum | `{s}` (clean project compile, warm toolchain cache: {d:.1} ms) |\n",
-        .{ p4.cpp_checksum, p4.cpp_compile_ms },
-    );
-    try w.print(
-        "| Translated Zig (`ZestSSA ReleaseFast`) checksum | `{s}` (clean project compile, warm toolchain cache: {d:.1} ms) |\n",
-        .{ p4.zig_checksum, p4.zig_compile_ms },
-    );
-    try w.print("| Bit-exact runtime parity | **{s}** |\n\n", .{if (p4.bit_exact_parity) "PASS" else "FAIL"});
-}
-
 /// Writes a finite rounded float to `std.json.Stringify` with fixed decimal precision.
 fn writeJsonFixedFloat(jw: *std.json.Stringify, val: f64, comptime decimals: u8) !void {
     const safe = roundTo(val, decimals);
@@ -3294,7 +2877,7 @@ fn writeJsonFixedFloat(jw: *std.json.Stringify, val: f64, comptime decimals: u8)
     }
 }
 
-/// Serializes `report` into pretty-printed JSON (`indent_2`) matching the 4-pillar schema.
+/// Serializes `report` into pretty-printed JSON (`indent_2`) matching the 3-pillar schema.
 pub fn renderJson(gpa: std.mem.Allocator, report: *const FullReport) ![]u8 {
     var out_buf: std.Io.Writer.Allocating = .init(gpa);
     errdefer out_buf.deinit();
@@ -3336,7 +2919,6 @@ pub fn renderJson(gpa: std.mem.Allocator, report: *const FullReport) ![]u8 {
     if (report.pillars.kernels) try jw.write("kernels");
     if (report.pillars.safety) try jw.write("safety");
     if (report.pillars.async_dst) try jw.write("async");
-    if (report.pillars.cpp) try jw.write("cpp");
     try jw.endArray();
     try jw.endObject();
 
@@ -3355,10 +2937,6 @@ pub fn renderJson(gpa: std.mem.Allocator, report: *const FullReport) ![]u8 {
     if (report.async_dst) |*p3| {
         try jw.objectField("async");
         try writeAsyncJson(&jw, p3);
-    }
-    if (report.cpp) |*p4| {
-        try jw.objectField("cpp");
-        try writeCppJson(&jw, p4);
     }
 
     try jw.endObject();
@@ -3600,36 +3178,6 @@ fn writeAsyncJson(jw: *std.json.Stringify, p3: *const AsyncPillarResult) !void {
     try jw.endObject();
 }
 
-/// Serializes Pillar 4 C++20 translation results into `jw`.
-fn writeCppJson(jw: *std.json.Stringify, p4: *const CppPillarResult) !void {
-    try jw.beginObject();
-    try jw.objectField("source_cpp");
-    try jw.write("benchmarks/translate_cpp_demo/geometry_engine.cpp");
-    try jw.objectField("cpp_loc");
-    try jw.write(p4.cpp_loc);
-    try jw.objectField("upstream_translate_c_rejected");
-    try jw.write(p4.upstream_translate_c_rejected);
-    try jw.objectField("translate_ms");
-    try writeJsonFixedFloat(jw, p4.translate_ms, 2);
-    try jw.objectField("emitted_zig_loc");
-    try jw.write(p4.emitted_zig_loc);
-    try jw.objectField("todo_count");
-    try jw.write(p4.todo_count);
-    try jw.objectField("ast_check_passed");
-    try jw.write(p4.ast_check_passed);
-    try jw.objectField("cpp_compile_ms");
-    try writeJsonFixedFloat(jw, p4.cpp_compile_ms, 2);
-    try jw.objectField("zig_compile_ms");
-    try writeJsonFixedFloat(jw, p4.zig_compile_ms, 2);
-    try jw.objectField("cpp_checksum");
-    try jw.write(p4.cpp_checksum);
-    try jw.objectField("zig_checksum");
-    try jw.write(p4.zig_checksum);
-    try jw.objectField("bit_exact_parity");
-    try jw.write(p4.bit_exact_parity);
-    try jw.endObject();
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -3640,7 +3188,6 @@ test "parseArgs defaults and flags" {
     try std.testing.expect(cfg_def.pillars.kernels);
     try std.testing.expect(cfg_def.pillars.safety);
     try std.testing.expect(cfg_def.pillars.async_dst);
-    try std.testing.expect(cfg_def.pillars.cpp);
     try std.testing.expectEqual(@as(u32, 3), cfg_def.effectiveCompileRuns());
     try std.testing.expectEqual(@as(u32, 5), cfg_def.effectiveRuntimeRuns());
     try std.testing.expect(!cfg_def.quick);
@@ -3664,19 +3211,17 @@ test "parseArgs defaults and flags" {
     try std.testing.expect(cfg_c.pillars.kernels);
     try std.testing.expect(cfg_c.pillars.safety);
     try std.testing.expect(!cfg_c.pillars.async_dst);
-    try std.testing.expect(!cfg_c.pillars.cpp);
     try std.testing.expectEqual(@as(u32, 1), cfg_c.effectiveRuntimeRuns());
     try std.testing.expectEqual(@as(u32, 1), cfg_c.effectiveCompileRuns());
     try std.testing.expectEqualStrings("/opt/zest/zig", cfg_c.zest_bin.?);
     try std.testing.expectEqualStrings("/opt/upstream/zig", cfg_c.upstream_bin.?);
     try std.testing.expectEqualStrings("bench-out/report.json", cfg_c.json_out.?);
 
-    const argv_csv = [_][:0]const u8{ "run_all", "--only=async,cpp", "--quick" };
+    const argv_csv = [_][:0]const u8{ "run_all", "--only=async", "--quick" };
     const cfg_csv = try parseArgs(&argv_csv);
     try std.testing.expect(!cfg_csv.pillars.kernels);
     try std.testing.expect(!cfg_csv.pillars.safety);
     try std.testing.expect(cfg_csv.pillars.async_dst);
-    try std.testing.expect(cfg_csv.pillars.cpp);
     try std.testing.expectEqual(@as(u32, 2), cfg_csv.effectiveRuntimeRuns());
 
     const argv_help = [_][:0]const u8{ "run_all", "--help" };
@@ -3685,6 +3230,9 @@ test "parseArgs defaults and flags" {
 
     const argv_bad_pillar = [_][:0]const u8{ "run_all", "--only", "bogus" };
     try std.testing.expectError(error.InvalidPillarName, parseArgs(&argv_bad_pillar));
+
+    const argv_removed_cpp = [_][:0]const u8{ "run_all", "--only=cpp" };
+    try std.testing.expectError(error.InvalidPillarName, parseArgs(&argv_removed_cpp));
 
     const argv_zero = [_][:0]const u8{ "run_all", "--runs", "0" };
     try std.testing.expectError(error.ZeroNotAllowed, parseArgs(&argv_zero));
@@ -3800,7 +3348,7 @@ test "fileExists rejects directories" {
     try std.testing.expect(!fileExists(std.testing.io, "."));
 }
 
-test "extractZestDiag, parseByteValue, parseStackBudgetLine, parseSimioOkLine, parseGeometryChecksum" {
+test "extractZestDiag, parseByteValue, parseStackBudgetLine, parseSimioOkLine" {
     const gpa = std.testing.allocator;
 
     const diag = extractZestDiag("foo.zig:12:5: error: zest.core.leak: value leaked\nnote: here\n");
@@ -3827,8 +3375,6 @@ test "extractZestDiag, parseByteValue, parseStackBudgetLine, parseSimioOkLine, p
     try std.testing.expectEqual(@as(u64, 50), sm.seeds);
     try std.testing.expectEqualStrings("abc", sm.seed42_a);
     try std.testing.expectEqualStrings("def", sm.seed43);
-
-    try std.testing.expectEqualStrings("0xdeadbeef", try parseGeometryChecksum("hello\nGEOMETRY_CHECKSUM 0xdeadbeef\n"));
 }
 
 test "renderJson and renderMarkdown produce valid structured output" {
@@ -3855,7 +3401,7 @@ test "renderJson and renderMarkdown produce valid structured output" {
         .zest_version = try gpa.dupe(u8, "0.17.1-zest"),
         .upstream_version = try gpa.dupe(u8, "0.17.1"),
         .quick = true,
-        .pillars = .{ .kernels = true, .safety = true, .async_dst = false, .cpp = false },
+        .pillars = .{ .kernels = true, .safety = true, .async_dst = false },
         .kernels = .{
             .compile_runs = 1,
             .warmup_runs = 1,

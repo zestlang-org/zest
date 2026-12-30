@@ -83,15 +83,16 @@ Deterministic per-connection mix (`--mix 90:64,9:2000,1:200000`): 90% trivial re
 
 ## 4. Honest Gaps & Caveats
 
-- **Switch-heavy state machines (e.g. `std.zig.Tokenizer.next`):** Still ~7.4% slower than LLVM (`795 ms` vs `741 ms`).
-- **`aarch64` large struct returns (`sret`):** Returning 3- or 4-element float/vector structs by value on ARM64 still falls back to Zig's unoptimized codegen.
+- **Code size (`.text`):** `ZestSSA` binaries include aggressive inlining and self-hosted linker section padding; `0.4` adds shrink-wrapping, `.text.unlikely` cold-block splitting, and omit-FP.
+- **Zig lexer (`std.zig.Tokenizer.next`):** `795 ms` vs `741 ms` under LLVM (`+7.4%` slower).
+- **`aarch64` large struct returns (`sret`):** NEON auto-vectorization has shipped and beats LLVM on Cortex-A76; large by-value struct returns (`sret`) remain in progress.
 
 ---
 
 ## Reproducing Locally
 
 ```bash
-# Full 4-pillar suite (compile time, 10 kernels, safety checks, SimIo)
+# Full 3-pillar suite (compile time, 10 kernels, safety checks, SimIo)
 ./zest-out/bin/zest run -OReleaseFast benchmarks/run_all.zig
 
 # Fast smoke pass or single pillar

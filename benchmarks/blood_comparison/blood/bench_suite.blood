@@ -1,0 +1,725 @@
+// Faithful port of all 8 Zest CPU benchmark kernels to Blood.
+// Uses idiomatic safe Blood Vec<T> indexing (with bounds checks) by default.
+
+fn f32_bits(v: f32) -> u32 {
+    @unsafe {
+        let p: *const f32 = &v as *const f32;
+        let q: *const u32 = p as *const u32;
+        *q
+    }
+}
+
+fn print_hex_u64(v: u64) {
+    print_str("0x");
+    let mut shift: i32 = 60;
+    while shift >= 0 {
+        let nib: u64 = (v >> (shift as u64)) & 15;
+        if nib == 0 { print_str("0"); }
+        else if nib == 1 { print_str("1"); }
+        else if nib == 2 { print_str("2"); }
+        else if nib == 3 { print_str("3"); }
+        else if nib == 4 { print_str("4"); }
+        else if nib == 5 { print_str("5"); }
+        else if nib == 6 { print_str("6"); }
+        else if nib == 7 { print_str("7"); }
+        else if nib == 8 { print_str("8"); }
+        else if nib == 9 { print_str("9"); }
+        else if nib == 10 { print_str("a"); }
+        else if nib == 11 { print_str("b"); }
+        else if nib == 12 { print_str("c"); }
+        else if nib == 13 { print_str("d"); }
+        else if nib == 14 { print_str("e"); }
+        else { print_str("f"); }
+        shift = shift - 4;
+    }
+}
+
+fn sort_samples_5(s: &mut Vec<u64>, base: usize) {
+    let mut i: usize = 1;
+    while i < 5 {
+        let key: u64 = s[base + i];
+        let mut j: usize = i;
+        while j > 0 && s[base + j - 1] > key {
+            s[base + j] = s[base + j - 1];
+            j = j - 1;
+        }
+        s[base + j] = key;
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// 1. dot_f64
+// ============================================================================
+fn init_dot_f64(a: &mut Vec<f64>, b: &mut Vec<f64>, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        let ai: i32 = (i & 31) as i32 - 16;
+        let bi: i32 = ((i * 7 + 3) & 31) as i32 - 16;
+        a[i] = (ai as f64) * 0.0625;
+        b[i] = (bi as f64) * 0.0625;
+        i = i + 1;
+    }
+}
+
+fn dot_f64(a: &mut Vec<f64>, b: &Vec<f64>, n: usize) -> f64 {
+    let mut s0: f64 = 0.0;
+    let mut s1: f64 = 0.0;
+    let mut s2: f64 = 0.0;
+    let mut s3: f64 = 0.0;
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        s0 = s0 + a[i] * b[i];
+        s1 = s1 + a[i + 1] * b[i + 1];
+        s2 = s2 + a[i + 2] * b[i + 2];
+        s3 = s3 + a[i + 3] * b[i + 3];
+        i = i + 4;
+    }
+    let mut sum: f64 = (s0 + s1) + (s2 + s3);
+    while i < n {
+        sum = sum + a[i] * b[i];
+        i = i + 1;
+    }
+    sum
+}
+
+fn run_dot_f64(a: &mut Vec<f64>, b: &Vec<f64>, n: usize) -> u64 {
+    let mut acc: u64 = 0;
+    let mut iter: usize = 0;
+    while iter < 120 {
+        let idx: usize = (iter * 997) & (n - 1);
+        a[idx] = a[idx] + 0.25;
+        let d: f64 = dot_f64(a, b, n);
+        acc = acc + blood_float64_to_bits(d);
+        a[idx] = a[idx] - 0.25;
+        iter = iter + 1;
+    }
+    acc
+}
+
+// ============================================================================
+// 2. saxpy_f32
+// ============================================================================
+fn init_saxpy_f32(x: &mut Vec<f32>, y: &mut Vec<f32>, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        let xi: i32 = (i & 15) as i32 - 8;
+        let yi: i32 = ((i * 5 + 1) & 15) as i32 - 8;
+        x[i] = (xi as f32) * 0.125f32;
+        y[i] = (yi as f32) * 0.25f32;
+        i = i + 1;
+    }
+}
+
+fn saxpy_f32(y: &mut Vec<f32>, x: &Vec<f32>, n: usize, a: f32) {
+    let mut i: usize = 0;
+    while i < n {
+        y[i] = a * x[i] + y[i];
+        i = i + 1;
+    }
+}
+
+fn run_saxpy_f32(y: &mut Vec<f32>, x: &Vec<f32>, n: usize) -> u64 {
+    let mut iter: usize = 0;
+    while iter < 200 {
+        let alpha: f32 = if (iter & 1) == 0 { 0.5f32 } else { -0.25f32 };
+        saxpy_f32(y, x, n, alpha);
+        iter = iter + 1;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        acc = (acc * 0x100000001b3u64) ^ (f32_bits(y[i]) as u64);
+        i = i + 64;
+    }
+    acc
+}
+
+// ============================================================================
+// 3. matmul_f64
+// ============================================================================
+fn init_matmul_f64(a: &mut Vec<f64>, b: &mut Vec<f64>, c: &mut Vec<f64>, total: usize) {
+    let mut i: usize = 0;
+    while i < total {
+        let ai: i32 = (i & 15) as i32 - 8;
+        let bi: i32 = ((i * 7 + 3) & 15) as i32 - 8;
+        a[i] = (ai as f64) * 0.125;
+        b[i] = (bi as f64) * 0.125;
+        c[i] = 0.0;
+        i = i + 1;
+    }
+}
+
+fn matmul_f64(c: &mut Vec<f64>, a: &mut Vec<f64>, b: &Vec<f64>, n: usize) {
+    let total: usize = n * n;
+    let mut z: usize = 0;
+    while z < total {
+        c[z] = 0.0;
+        z = z + 1;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let c_off: usize = i * n;
+        let a_off: usize = i * n;
+        let mut k: usize = 0;
+        while k < n {
+            let aik: f64 = a[a_off + k];
+            let b_off: usize = k * n;
+            let mut j: usize = 0;
+            while j < n {
+                c[c_off + j] = c[c_off + j] + aik * b[b_off + j];
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn run_matmul_f64(c: &mut Vec<f64>, a: &mut Vec<f64>, b: &Vec<f64>, n: usize) -> u64 {
+    let total: usize = n * n;
+    let mut acc: u64 = 0;
+    let mut iter: usize = 0;
+    while iter < 30 {
+        let idx: usize = (iter * 131) & (total - 1);
+        a[idx] = a[idx] + 0.5;
+        matmul_f64(c, a, b, n);
+        acc = acc + blood_float64_to_bits(c[0]);
+        acc = acc + blood_float64_to_bits(c[total / 2 + 13]);
+        acc = acc + blood_float64_to_bits(c[total - 1]);
+        a[idx] = a[idx] - 0.5;
+        iter = iter + 1;
+    }
+    acc
+}
+
+// ============================================================================
+// 4. mandelbrot
+// ============================================================================
+fn run_mandelbrot() -> u64 {
+    let size: usize = 512;
+    let max_iter: u32 = 256;
+    let inv_size: f64 = 1.0 / (size as f64);
+    let mut checksum: u64 = 0xcbf29ce484222325u64;
+    let mut py: usize = 0;
+    while py < size {
+        let ci: f64 = ((py as f64) * inv_size) * 2.5 - 1.25;
+        let mut row_sum: u64 = 0;
+        let mut px: usize = 0;
+        while px < size {
+            let cr: f64 = ((px as f64) * inv_size) * 3.0 - 2.0;
+            let mut zr: f64 = 0.0;
+            let mut zi: f64 = 0.0;
+            let mut it: u32 = 0;
+            while it < max_iter {
+                let zr2: f64 = zr * zr;
+                let zi2: f64 = zi * zi;
+                if zr2 + zi2 > 4.0 { break; }
+                zi = 2.0 * zr * zi + ci;
+                zr = zr2 - zi2 + cr;
+                it = it + 1;
+            }
+            row_sum = row_sum + (it as u64) * ((px as u64) + 1);
+            px = px + 1;
+        }
+        checksum = (checksum ^ row_sum) * 0x100000001b3u64;
+        py = py + 1;
+    }
+    checksum
+}
+
+// ============================================================================
+// 5. crc32_stream
+// ============================================================================
+fn init_crc32_table(table: &mut Vec<u32>) {
+    let mut i: u32 = 0;
+    while i < 256 {
+        let mut c: u32 = i;
+        let mut b: i32 = 0;
+        while b < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xedb88320u32;
+            } else {
+                c = c >> 1;
+            }
+            b = b + 1;
+        }
+        table.push(c);
+        i = i + 1;
+    }
+}
+
+fn init_crc32_buf(buf: &mut Vec<u8>, n: usize) {
+    let mut s: u32 = 0x12345678u32;
+    let mut i: usize = 0;
+    while i < n {
+        s = s * 1664525u32 + 1013904223u32;
+        buf[i] = ((s >> 24) & 0xffu32) as u8;
+        i = i + 1;
+    }
+}
+
+fn crc32_update(table: &Vec<u32>, init_crc: u32, data: &mut Vec<u8>, n: usize) -> u32 {
+    let mut crc: u32 = !init_crc;
+    let mut i: usize = 0;
+    while i < n {
+        let idx: usize = ((crc ^ (data[i] as u32)) & 0xffu32) as usize;
+        crc = (crc >> 8) ^ table[idx];
+        i = i + 1;
+    }
+    !crc
+}
+
+fn run_crc32_stream(table: &Vec<u32>, buf: &mut Vec<u8>, n: usize) -> u64 {
+    let mut acc: u64 = 0;
+    let mut iter: usize = 0;
+    while iter < 2 {
+        buf[iter * 4096] = buf[iter * 4096] ^ ((iter + 1) as u8);
+        let c: u32 = crc32_update(table, (acc & 0xffffffffu64) as u32, buf, n);
+        acc = (acc << 32) ^ (c as u64);
+        iter = iter + 1;
+    }
+    acc
+}
+
+// ============================================================================
+// 6. fnv1a_json_scan
+// ============================================================================
+fn init_json_payload(payload: &mut Vec<u8>, repeats: usize) {
+    let snippet: &str = "{\"id\":1048576,\"service\":\"zest-ssa\",\"ok\":true,\"err\":null,\"tags\":[\"x86_64\",\"avx2\",\"bce\",\"noalias\"],\"metrics\":{\"compile_ms\":14.2,\"rss_mb\":64.5,\"spills\":0},\"note\":\"escaped \\\"quote\\\" and \\\\slash\\\\\"},";
+    let sb: &[u8] = snippet.as_bytes();
+    let slen: usize = sb.len();
+    payload[0] = 91u8; // '['
+    let mut off: usize = 1;
+    let mut r: usize = 0;
+    while r < repeats {
+        let mut k: usize = 0;
+        while k < slen {
+            payload[off + k] = sb[k];
+            k = k + 1;
+        }
+        payload[off + 6] = (48 + (r % 10)) as u8;
+        off = off + slen;
+        r = r + 1;
+    }
+    payload[off] = 93u8; // ']'
+}
+
+fn scan_json_fnv1a(src: &mut Vec<u8>, len: usize) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325u64;
+    let mut pos: usize = 0;
+    let mut depth: u32 = 0;
+    let mut tokens: u64 = 0;
+    while pos < len {
+        let c: u8 = src[pos];
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos = pos + 1;
+        } else if c == 123 || c == 91 {
+            // '{' or '['
+            depth = depth + 1;
+            tokens = tokens + 1;
+            hash = (hash ^ (c as u64) ^ (depth as u64)) * 0x100000001b3u64;
+            pos = pos + 1;
+        } else if c == 125 || c == 93 {
+            // '}' or ']'
+            depth = depth - 1;
+            tokens = tokens + 1;
+            hash = (hash ^ (c as u64) ^ (depth as u64)) * 0x100000001b3u64;
+            pos = pos + 1;
+        } else if c == 58 || c == 44 {
+            // ':' or ','
+            tokens = tokens + 1;
+            hash = (hash ^ (c as u64)) * 0x100000001b3u64;
+            pos = pos + 1;
+        } else if c == 34 {
+            // '"'
+            pos = pos + 1;
+            tokens = tokens + 1;
+            while pos < len {
+                let ch: u8 = src[pos];
+                pos = pos + 1;
+                if ch == 34 { break; }
+                if ch == 92 {
+                    // '\\'
+                    if pos < len {
+                        hash = (hash ^ (src[pos] as u64)) * 0x100000001b3u64;
+                        pos = pos + 1;
+                    }
+                } else {
+                    hash = (hash ^ (ch as u64)) * 0x100000001b3u64;
+                }
+            }
+        } else if c == 45 || (c >= 48 && c <= 57) {
+            // '-' or '0'..'9'
+            tokens = tokens + 1;
+            let mut val: u64 = 0;
+            while pos < len {
+                let ch: u8 = src[pos];
+                if (ch >= 48 && ch <= 57) || ch == 46 || ch == 45 || ch == 43 || ch == 101 || ch == 69 {
+                    val = val * 31u64 + (ch as u64);
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
+            }
+            hash = (hash ^ val) * 0x100000001b3u64;
+        } else if c == 116 || c == 102 || c == 110 {
+            // 't', 'f', 'n'
+            tokens = tokens + 1;
+            while pos < len && src[pos] >= 97 && src[pos] <= 122 {
+                hash = (hash ^ (src[pos] as u64)) * 0x100000001b3u64;
+                pos = pos + 1;
+            }
+        } else {
+            pos = pos + 1;
+        }
+    }
+    hash ^ (tokens * 0x9e3779b97f4a7c15u64)
+}
+
+fn run_fnv1a_json_scan(payload: &mut Vec<u8>, total: usize) -> u64 {
+    let mut acc: u64 = 0;
+    let mut iter: usize = 0;
+    while iter < 4 {
+        payload[7 + iter * 16] = (48 + ((iter + 3) % 10)) as u8;
+        acc = acc ^ (scan_json_fnv1a(payload, total) + (iter as u64));
+        iter = iter + 1;
+    }
+    acc
+}
+
+// ============================================================================
+// 7. quicksort_u64
+// ============================================================================
+fn init_quicksort_buf(buf: &mut Vec<u64>, qsort_n: usize, qsort_iters: usize) {
+    let mut iter: usize = 0;
+    while iter < qsort_iters {
+        let mut s: u64 = 0x9e3779b97f4a7c15u64 ^ ((iter as u64) * 0xbf58476d1ce4e5b9u64);
+        let base: usize = iter * qsort_n;
+        let mut i: usize = 0;
+        while i < qsort_n {
+            s = s ^ (s >> 12);
+            s = s ^ (s << 25);
+            s = s ^ (s >> 27);
+            buf[base + i] = s * 0x2545f4914f6cdd1du64;
+            i = i + 1;
+        }
+        iter = iter + 1;
+    }
+}
+
+fn insertion_sort_u64(data: &mut Vec<u64>, lo: usize, hi: usize) {
+    let mut i: usize = lo + 1;
+    while i <= hi {
+        let key: u64 = data[i];
+        let mut j: usize = i;
+        while j > lo && data[j - 1] > key {
+            data[j] = data[j - 1];
+            j = j - 1;
+        }
+        data[j] = key;
+        i = i + 1;
+    }
+}
+
+fn swap_at(data: &mut Vec<u64>, a: usize, b: usize) {
+    let tmp: u64 = data[a];
+    data[a] = data[b];
+    data[b] = tmp;
+}
+
+fn quicksort_u64(data: &mut Vec<u64>, base: usize, len: usize) {
+    if len <= 1 { return; }
+    let mut lo_stack: [usize; 64] = [0; 64];
+    let mut hi_stack: [usize; 64] = [0; 64];
+    lo_stack[0] = base;
+    hi_stack[0] = base + len - 1;
+    let mut sp: usize = 1;
+
+    while sp > 0 {
+        sp = sp - 1;
+        let mut lo: usize = lo_stack[sp];
+        let mut hi: usize = hi_stack[sp];
+        while hi > lo {
+            if hi - lo < 24 {
+                insertion_sort_u64(data, lo, hi);
+                break;
+            }
+            let mid: usize = lo + ((hi - lo) >> 1);
+            if data[mid] < data[lo] { swap_at(data, mid, lo); }
+            if data[hi] < data[lo] { swap_at(data, hi, lo); }
+            if data[hi] < data[mid] { swap_at(data, hi, mid); }
+            let pivot: u64 = data[mid];
+            let mut i: usize = lo;
+            let mut j: usize = hi;
+            while true {
+                while data[i] < pivot { i = i + 1; }
+                while data[j] > pivot { j = j - 1; }
+                if i >= j { break; }
+                swap_at(data, i, j);
+                i = i + 1;
+                j = j - 1;
+            }
+            let left_len: usize = j - lo;
+            let right_len: usize = hi - (j + 1);
+            if left_len > right_len {
+                if lo < j { lo_stack[sp] = lo; hi_stack[sp] = j; sp = sp + 1; }
+                lo = j + 1;
+            } else {
+                if j + 1 < hi { lo_stack[sp] = j + 1; hi_stack[sp] = hi; sp = sp + 1; }
+                hi = j;
+            }
+        }
+    }
+}
+
+fn run_quicksort_u64(buf: &mut Vec<u64>, qsort_n: usize, qsort_iters: usize) -> u64 {
+    let mut acc: u64 = 0;
+    let mut iter: usize = 0;
+    while iter < qsort_iters {
+        let base: usize = iter * qsort_n;
+        quicksort_u64(buf, base, qsort_n);
+        let mut i: usize = 1;
+        while i < qsort_n {
+            if buf[base + i - 1] > buf[base + i] {
+                panic("not sorted");
+            }
+            i = i + 1;
+        }
+        acc = acc ^ (buf[base] + buf[base + qsort_n / 2] + buf[base + qsort_n - 1]);
+        iter = iter + 1;
+    }
+    acc
+}
+
+// ============================================================================
+// 8. sha256_bench
+// ============================================================================
+fn make_sha256_k() -> Vec<u32> {
+    let mut k: Vec<u32> = Vec.with_capacity(64);
+    k.push(0x428a2f98u32); k.push(0x71374491u32); k.push(0xb5c0fbcfu32); k.push(0xe9b5dba5u32);
+    k.push(0x3956c25bu32); k.push(0x59f111f1u32); k.push(0x923f82a4u32); k.push(0xab1c5ed5u32);
+    k.push(0xd807aa98u32); k.push(0x12835b01u32); k.push(0x243185beu32); k.push(0x550c7dc3u32);
+    k.push(0x72be5d74u32); k.push(0x80deb1feu32); k.push(0x9bdc06a7u32); k.push(0xc19bf174u32);
+    k.push(0xe49b69c1u32); k.push(0xefbe4786u32); k.push(0x0fc19dc6u32); k.push(0x240ca1ccu32);
+    k.push(0x2de92c6fu32); k.push(0x4a7484aau32); k.push(0x5cb0a9dcu32); k.push(0x76f988dau32);
+    k.push(0x983e5152u32); k.push(0xa831c66du32); k.push(0xb00327c8u32); k.push(0xbf597fc7u32);
+    k.push(0xc6e00bf3u32); k.push(0xd5a79147u32); k.push(0x06ca6351u32); k.push(0x14292967u32);
+    k.push(0x27b70a85u32); k.push(0x2e1b2138u32); k.push(0x4d2c6dfcu32); k.push(0x53380d13u32);
+    k.push(0x650a7354u32); k.push(0x766a0abbu32); k.push(0x81c2c92eu32); k.push(0x92722c85u32);
+    k.push(0xa2bfe8a1u32); k.push(0xa81a664bu32); k.push(0xc24b8b70u32); k.push(0xc76c51a3u32);
+    k.push(0xd192e819u32); k.push(0xd6990624u32); k.push(0xf40e3585u32); k.push(0x106aa070u32);
+    k.push(0x19a4c116u32); k.push(0x1e376c08u32); k.push(0x2748774cu32); k.push(0x34b0bcb5u32);
+    k.push(0x391c0cb3u32); k.push(0x4ed8aa4au32); k.push(0x5b9cca4fu32); k.push(0x682e6ff3u32);
+    k.push(0x748f82eeu32); k.push(0x78a5636fu32); k.push(0x84c87814u32); k.push(0x8cc70208u32);
+    k.push(0x90befffau32); k.push(0xa4506cebu32); k.push(0xbef9a3f7u32); k.push(0xc67178f2u32);
+    k
+}
+
+fn init_sha256_buf(buf: &mut Vec<u8>, n: usize) {
+    let mut s: u32 = 0xdeadbeefu32;
+    let mut i: usize = 0;
+    while i < n {
+        s = s * 1103515245u32 + 12345u32;
+        buf[i] = ((s >> 16) & 0xffu32) as u8;
+        i = i + 1;
+    }
+}
+
+fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+fn sha256_compress_block(k: &Vec<u32>, state: &mut [u32; 8], block: &Vec<u8>, base: usize) {
+    let mut w: [u32; 64] = [0; 64];
+    let mut i: usize = 0;
+    while i < 16 {
+        let off: usize = base + i * 4;
+        w[i] = ((block[off] as u32) << 24)
+            | ((block[off + 1] as u32) << 16)
+            | ((block[off + 2] as u32) << 8)
+            | (block[off + 3] as u32);
+        i = i + 1;
+    }
+    i = 16;
+    while i < 64 {
+        let s0: u32 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1: u32 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        i = i + 1;
+    }
+    let mut a: u32 = state[0];
+    let mut b: u32 = state[1];
+    let mut c: u32 = state[2];
+    let mut d: u32 = state[3];
+    let mut e: u32 = state[4];
+    let mut f: u32 = state[5];
+    let mut g: u32 = state[6];
+    let mut h: u32 = state[7];
+    let mut r: usize = 0;
+    while r < 64 {
+        let s1: u32 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch: u32 = (e & f) ^ ((!e) & g);
+        let temp1: u32 = h + s1 + ch + k[r] + w[r];
+        let s0: u32 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+        let temp2: u32 = s0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+        r = r + 1;
+    }
+    state[0] = state[0] + a;
+    state[1] = state[1] + b;
+    state[2] = state[2] + c;
+    state[3] = state[3] + d;
+    state[4] = state[4] + e;
+    state[5] = state[5] + f;
+    state[6] = state[6] + g;
+    state[7] = state[7] + h;
+}
+
+fn run_sha256(k: &Vec<u32>, buf: &Vec<u8>, n: usize) -> u64 {
+    let mut state: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ];
+    let mut off: usize = 0;
+    while off + 64 <= n {
+        sha256_compress_block(k, &mut state, buf, off);
+        off = off + 64;
+    }
+    (((state[0] as u64) << 32) | (state[1] as u64))
+        ^ (((state[2] as u64) << 32) | (state[3] as u64))
+        ^ (((state[4] as u64) << 32) | (state[5] as u64))
+        ^ (((state[6] as u64) << 32) | (state[7] as u64))
+}
+
+fn print_kernel_line(name: &str, ns: u64, hash: u64) {
+    print_str("KERNEL ");
+    print_str(name);
+    print_str(" ");
+    print_str(u64_to_string(ns));
+    print_str(" ");
+    print_hex_u64(hash);
+    print_newline();
+}
+
+fn main() -> i32 {
+    let dot_len: usize = 262144;
+    let saxpy_len: usize = 262144;
+    let matmul_n: usize = 128;
+    let matmul_total: usize = matmul_n * matmul_n;
+    let crc32_len: usize = 8 * 1024 * 1024;
+    let json_repeats: usize = 12000;
+    let json_total_len: usize = json_repeats * 194 + 2;
+    let qsort_n: usize = 100000;
+    let qsort_iters: usize = 3;
+    let qsort_total: usize = qsort_n * qsort_iters;
+    let sha256_len: usize = 4 * 1024 * 1024;
+
+    let mut crc_table: Vec<u32> = Vec.with_capacity(256);
+    init_crc32_table(&mut crc_table);
+    let sha_k: Vec<u32> = make_sha256_k();
+
+    let mut dot_a: Vec<f64> = Vec.with_capacity(dot_len);
+    let mut dot_b: Vec<f64> = Vec.with_capacity(dot_len);
+    let mut i: usize = 0;
+    while i < dot_len { dot_a.push(0.0); dot_b.push(0.0); i = i + 1; }
+
+    let mut sax_x: Vec<f32> = Vec.with_capacity(saxpy_len);
+    let mut sax_y: Vec<f32> = Vec.with_capacity(saxpy_len);
+    i = 0;
+    while i < saxpy_len { sax_x.push(0.0f32); sax_y.push(0.0f32); i = i + 1; }
+
+    let mut mm_a: Vec<f64> = Vec.with_capacity(matmul_total);
+    let mut mm_b: Vec<f64> = Vec.with_capacity(matmul_total);
+    let mut mm_c: Vec<f64> = Vec.with_capacity(matmul_total);
+    i = 0;
+    while i < matmul_total { mm_a.push(0.0); mm_b.push(0.0); mm_c.push(0.0); i = i + 1; }
+
+    let mut crc_buf: Vec<u8> = Vec.with_capacity(crc32_len);
+    i = 0;
+    while i < crc32_len { crc_buf.push(0u8); i = i + 1; }
+
+    let mut json_buf: Vec<u8> = Vec.with_capacity(json_total_len);
+    i = 0;
+    while i < json_total_len { json_buf.push(0u8); i = i + 1; }
+
+    let mut qsort_buf: Vec<u64> = Vec.with_capacity(qsort_total);
+    i = 0;
+    while i < qsort_total { qsort_buf.push(0u64); i = i + 1; }
+
+    let mut sha_buf: Vec<u8> = Vec.with_capacity(sha256_len);
+    i = 0;
+    while i < sha256_len { sha_buf.push(0u8); i = i + 1; }
+
+    let mut samples: Vec<u64> = Vec.with_capacity(48);
+    i = 0;
+    while i < 48 { samples.push(0u64); i = i + 1; }
+
+    let mut hashes: [u64; 8] = [0u64; 8];
+
+    let mut run: usize = 0;
+    while run < 6 {
+        init_dot_f64(&mut dot_a, &mut dot_b, dot_len);
+        let t0: u64 = blood_clock_nanos();
+        hashes[0] = run_dot_f64(&mut dot_a, &dot_b, dot_len);
+        samples[0 * 6 + run] = blood_clock_nanos() - t0;
+
+        init_saxpy_f32(&mut sax_x, &mut sax_y, saxpy_len);
+        let t1: u64 = blood_clock_nanos();
+        hashes[1] = run_saxpy_f32(&mut sax_y, &sax_x, saxpy_len);
+        samples[1 * 6 + run] = blood_clock_nanos() - t1;
+
+        init_matmul_f64(&mut mm_a, &mut mm_b, &mut mm_c, matmul_total);
+        let t2: u64 = blood_clock_nanos();
+        hashes[2] = run_matmul_f64(&mut mm_c, &mut mm_a, &mm_b, matmul_n);
+        samples[2 * 6 + run] = blood_clock_nanos() - t2;
+
+        let t3: u64 = blood_clock_nanos();
+        hashes[3] = run_mandelbrot();
+        samples[3 * 6 + run] = blood_clock_nanos() - t3;
+
+        init_crc32_buf(&mut crc_buf, crc32_len);
+        let t4: u64 = blood_clock_nanos();
+        hashes[4] = run_crc32_stream(&crc_table, &mut crc_buf, crc32_len);
+        samples[4 * 6 + run] = blood_clock_nanos() - t4;
+
+        init_json_payload(&mut json_buf, json_repeats);
+        let t5: u64 = blood_clock_nanos();
+        hashes[5] = run_fnv1a_json_scan(&mut json_buf, json_total_len);
+        samples[5 * 6 + run] = blood_clock_nanos() - t5;
+
+        init_quicksort_buf(&mut qsort_buf, qsort_n, qsort_iters);
+        let t6: u64 = blood_clock_nanos();
+        hashes[6] = run_quicksort_u64(&mut qsort_buf, qsort_n, qsort_iters);
+        samples[6 * 6 + run] = blood_clock_nanos() - t6;
+
+        init_sha256_buf(&mut sha_buf, sha256_len);
+        let t7: u64 = blood_clock_nanos();
+        hashes[7] = run_sha256(&sha_k, &sha_buf, sha256_len);
+        samples[7 * 6 + run] = blood_clock_nanos() - t7;
+
+        run = run + 1;
+    }
+
+    let mut total_ns: u64 = 0;
+    let mut k: usize = 0;
+    while k < 8 {
+        sort_samples_5(&mut samples, k * 6 + 1);
+        let med: u64 = samples[k * 6 + 3];
+        total_ns = total_ns + med;
+        if k == 0 { print_kernel_line("dot_f64        ", med, hashes[0]); }
+        else if k == 1 { print_kernel_line("saxpy_f32      ", med, hashes[1]); }
+        else if k == 2 { print_kernel_line("matmul_f64     ", med, hashes[2]); }
+        else if k == 3 { print_kernel_line("mandelbrot     ", med, hashes[3]); }
+        else if k == 4 { print_kernel_line("crc32_stream   ", med, hashes[4]); }
+        else if k == 5 { print_kernel_line("fnv1a_json_scan", med, hashes[5]); }
+        else if k == 6 { print_kernel_line("quicksort_u64  ", med, hashes[6]); }
+        else { print_kernel_line("sha256_bench   ", med, hashes[7]); }
+        k = k + 1;
+    }
+    print_str("TOTAL  ");
+    println_u64(total_ns);
+    0
+}
