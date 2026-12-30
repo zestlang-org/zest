@@ -92,6 +92,7 @@ const normal_usage =
     \\
     \\  ast-check        Look for simple compile errors in any set of files
     \\  cache            Inspect, clean, or LRU-prune build caches
+    \\  dap              Start Zest Debug Adapter Protocol (DAP) server over stdio
     \\  doctor           Check toolchain, async I/O, cache, workspace, and GPU health
     \\  explain          Explain a Zest diagnostic code with before/after fixes
     \\  fmt              Reformat Zest/Zig source into canonical form
@@ -279,6 +280,7 @@ const Cmd = enum {
     @"translate-c",
     rc,
     cache,
+    dap,
     doctor,
     explain,
     fmt,
@@ -447,6 +449,10 @@ fn mainArgs(
         .lsp => {
             dev.check(.lsp_command);
             return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
+        },
+        .dap => {
+            dev.check(.dap_command);
+            return @import("zest_dap.zig").run(gpa, arena, io, cmd_args, environ_map, build_options.zest_version);
         },
         .tool => {
             dev.check(.tool_command);
