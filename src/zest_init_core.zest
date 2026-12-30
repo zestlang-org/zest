@@ -1,0 +1,488 @@
+//! Pure Core Zest (`.zest`) logic for in-process `zest init`.
+//!
+//! Why: Keeping CLI flag parsing, package name sanitization, package
+//! fingerprint construction/formatting, and template placeholder substitution
+//! in a 100% `-fzest`-verified `.zest` module avoids invoking `jitCmd` on
+//! `Maker.zig` (~27 s cold compile) while statically guaranteeing memory safety,
+//! bounds safety, and zero heap allocations for all pure init logic.
+//!
+//! How:
+//! - `ArgParser` scans CLI flags left-to-right identically to `Maker.zig`.
+//! - `sanitizeExampleName` writes into a fixed 32-byte stack buffer
+//!   (`SanitizedName`) matching `Maker.zig`'s exact character rules, keyword
+//!   validation (`std.zig.isValidId`), and `max_name_len` truncation.
+//! - `Fingerprint` matches `Maker/Package.zig`'s packed `(id: u32, checksum: u32)`
+//!   representation (CRC32-IEEE of package name in the upper 32 bits, non-sentinel
+//!   random ID in the lower 32 bits).
+//! - `expandedLen` + `expandTemplate` perform single-pass `_NAME`/`.NAME`,
+//!   `_FINGERPRINT`/`.FINGERPRINT`, and `_ZIGVER`/`.ZIGVER` substitution into a
+//!   caller-provided buffer so `src/zest_init.zig` allocates at most once per file.
+
+const std = @import("std");
+
+/// Help text printed by `zest init -h` / `zest init --help`.
+/// Kept byte-for-byte identical to `lib/compiler/Maker.zig`.
+pub const usage_init =
+    \\Usage: zest init
+    \\
+    \\   Initializes a `zest build` project in the current working
+    \\   directory.
+    \\
+    \\Options:
+    \\  -m, --minimal          Use minimal init template
+    \\  -z, --zest             Use Core Zest (.zest) starter template
+    \\  -h, --help             Print this help and exit
+    \\
+    \\
+;
+
+/// Maximum length of a sanitized Zest/Zig package identifier in `build.zig.zon`.
+/// Matches `Maker/Package/Manifest.zig:max_name_len`.
+pub const max_name_len: usize = 32;
+
+/// Canonical build manifest file name.
+pub const manifest_basename: []const u8 = "build.zig.zon";
+
+/// Canonical build script file name.
+pub const build_zig_basename: []const u8 = "build.zig";
+
+/// Minimal `build.zig.zon` template used by `zest init -m` / `--minimal`.
+/// Expands identically to `Maker.zig`'s `.minimal` manifest output.
+pub const minimal_build_zig_zon_template =
+    \\.{
+    \\    .name = ._NAME,
+    \\    .version = "0.0.1",
+    \\    .minimum_zig_version = "_ZIGVER",
+    \\    .paths = .{""},
+    \\    .fingerprint = .FINGERPRINT,
+    \\}
+    \\
+;
+
+/// Minimal `build.zig` stub written by `zest init -m` / `--minimal`.
+pub const minimal_build_zig =
+    \\const std = @import("std");
+    \\
+    \\pub fn build(b: *std.Build) void {
+    \\    _ = b; // stub
+    \\}
+    \\
+;
+
+/// Project template variant selected by `zest init` CLI flags.
+pub const TemplateKind = enum {
+    example,
+    minimal,
+    zest,
+
+    /// Returns the subdirectory under `lib/` holding the template files, or
+    /// `null` for `.minimal` which uses inline templates.
+    pub fn templateSubdir(self: TemplateKind) ?[]const u8 {
+        return switch (self) {
+            .example => "init",
+            .zest => "init-zest",
+            .minimal => null,
+        };
+    }
+};
+
+/// Outcome of feeding a single CLI argument to `ArgParser.feed`.
+pub const FeedOutcome = enum {
+    /// Argument accepted; continue scanning remaining arguments.
+    accepted,
+    /// `-h` or `--help` encountered; stop immediately and print usage.
+    help,
+    /// Unrecognized flag starting with `-`; stop and report this argument.
+    unrecognized_flag,
+    /// Unexpected positional argument; stop and report this argument.
+    unexpected_arg,
+};
+
+/// Incremental CLI argument parser for `zest init`.
+///
+/// Why: Feeding one argument slice at a time keeps argument parsing 100% inside
+/// Core `.zest` without requiring nested pointer-to-pointer slices
+/// (`[]const []const u8`) or stored borrowed slices, while preserving
+/// `Maker.zig`'s exact left-to-right precedence and short-circuiting rules.
+pub const ArgParser = struct {
+    template: TemplateKind = .example,
+
+    /// Processes a single argument token in left-to-right order.
+    /// Callers stop on any outcome other than `.accepted` so the earliest
+    /// help request or invalid argument wins.
+    pub fn feed(self: *ArgParser, arg: []const u8) FeedOutcome {
+        if (std.mem.startsWith(u8, arg, "-")) {
+            if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--minimal")) {
+                self.template = .minimal;
+                return .accepted;
+            } else if (std.mem.eql(u8, arg, "-z") or std.mem.eql(u8, arg, "--zest")) {
+                self.template = .zest;
+                return .accepted;
+            } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+                return .help;
+            } else {
+                return .unrecognized_flag;
+            }
+        }
+        return .unexpected_arg;
+    }
+};
+
+/// Fixed-capacity sanitized package identifier (zero heap allocations).
+pub const SanitizedName = struct {
+    buf: [max_name_len]u8 = @splat(0),
+    len: usize = 0,
+
+    /// Returns the initialized identifier slice.
+    pub fn slice(self: *const SanitizedName) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Sanitizes a directory basename into a valid package identifier matching
+/// `Maker.zig:sanitizeExampleName`.
+///
+/// How: Keeps ASCII letters, digits, and `_`, maps `-`/`.`/` ` to `_`, drops
+/// other bytes, prefixes a leading digit (at input index 0) with `_`, and
+/// truncates at `max_name_len` (32 bytes). Because no Zig keyword exceeds 11
+/// bytes, validating `std.zig.isValidId` on the truncated buffer is equivalent
+/// to validating before truncation; invalid results fall back to `"foo"`.
+pub fn sanitizeExampleName(bytes: []const u8) SanitizedName {
+    var out: SanitizedName = .{};
+    for (bytes, 0..) |byte, i| {
+        switch (byte) {
+            '0'...'9' => {
+                if (i == 0 and out.len < max_name_len) {
+                    out.buf[out.len] = '_';
+                    out.len += 1;
+                }
+                if (out.len < max_name_len) {
+                    out.buf[out.len] = byte;
+                    out.len += 1;
+                }
+            },
+            '_', 'a'...'z', 'A'...'Z' => {
+                if (out.len < max_name_len) {
+                    out.buf[out.len] = byte;
+                    out.len += 1;
+                }
+            },
+            '-', '.', ' ' => {
+                if (out.len < max_name_len) {
+                    out.buf[out.len] = '_';
+                    out.len += 1;
+                }
+            },
+            else => continue,
+        }
+    }
+    if (!std.zig.isValidId(out.buf[0..out.len])) {
+        out.buf[0] = 'f';
+        out.buf[1] = 'o';
+        out.buf[2] = 'o';
+        out.len = 3;
+    }
+    return out;
+}
+
+/// Globally unique package fingerprint matching `Maker/Package.zig:Fingerprint`.
+///
+/// Layout: `id` occupies bits `0..31` and `checksum` (CRC32-IEEE of the
+/// package name) occupies bits `32..63`, matching `packed struct(u64)`.
+pub const Fingerprint = struct {
+    id: u32,
+    checksum: u32,
+
+    /// Constructs a fingerprint from a random non-sentinel `id` and package `name`.
+    pub fn fromIdAndName(id: u32, name: []const u8) Fingerprint {
+        return .{
+            .id = id,
+            .checksum = std.hash.Crc32.hash(name),
+        };
+    }
+
+    /// Validates that `id` is neither reserved sentinel (`0`, `0xffffffff`) and
+    /// `checksum` matches CRC32-IEEE of `name`.
+    pub fn isValid(self: Fingerprint, name: []const u8) bool {
+        if (self.id == 0x00000000 or self.id == 0xffffffff) return false;
+        return std.hash.Crc32.hash(name) == self.checksum;
+    }
+
+    /// Returns the canonical 64-bit integer representation (`(checksum << 32) | id`).
+    pub fn int(self: Fingerprint) u64 {
+        return (@as(u64, self.checksum) << 32) | @as(u64, self.id);
+    }
+
+    /// Formats `self.int()` as `"0x<lowercase-hex>"` without leading zeros,
+    /// matching `std.fmt` `"0x{x}"` identically.
+    pub fn formatHex(self: Fingerprint, out: *[18]u8) []const u8 {
+        const digits = "0123456789abcdef";
+        out[0] = '0';
+        out[1] = 'x';
+        var val = self.int();
+        if (val == 0) {
+            out[2] = '0';
+            return out[0..3];
+        }
+        var tmp: [16]u8 = @splat(0);
+        var n: usize = 0;
+        while (val > 0) : (val >>= 4) {
+            tmp[n] = digits[@as(usize, @intCast(val & 0xf))];
+            n += 1;
+        }
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            out[2 + k] = tmp[n - 1 - k];
+        }
+        return out[0 .. 2 + n];
+    }
+};
+
+/// Substitution values applied to `lib/init*` and minimal template files.
+pub const TemplateParams = struct {
+    root_name: []const u8,
+    fingerprint_hex: []const u8,
+    zig_version: []const u8,
+};
+
+const Placeholder = enum {
+    name,
+    fingerprint,
+    zig_version,
+
+    fn consumedLen(self: Placeholder) usize {
+        return switch (self) {
+            .name => "_NAME".len,
+            .fingerprint => "_FINGERPRINT".len,
+            .zig_version => "_ZIGVER".len,
+        };
+    }
+};
+
+/// Returns the replacement slice for `kind`, borrowing from `params` (param 0).
+fn replacementFor(params: TemplateParams, kind: Placeholder) []const u8 {
+    return switch (kind) {
+        .name => params.root_name,
+        .fingerprint => params.fingerprint_hex,
+        .zig_version => params.zig_version,
+    };
+}
+
+/// Matches a `_` or `.` prefixed template placeholder at the start of `rest`.
+/// Both prefixes are supported identically to `Maker.zig:Templates.write`.
+fn matchPlaceholder(rest: []const u8) ?Placeholder {
+    if (rest.len == 0) return null;
+    if (rest[0] != '_' and rest[0] != '.') return null;
+    const after_prefix = rest[1..];
+    if (std.mem.startsWith(u8, after_prefix, "NAME")) {
+        return .name;
+    } else if (std.mem.startsWith(u8, after_prefix, "FINGERPRINT")) {
+        return .fingerprint;
+    } else if (std.mem.startsWith(u8, after_prefix, "ZIGVER")) {
+        return .zig_version;
+    }
+    return null;
+}
+
+/// Computes the exact byte length of `template` after placeholder expansion.
+pub fn expandedLen(template: []const u8, params: TemplateParams) usize {
+    var i: usize = 0;
+    var total: usize = 0;
+    while (i < template.len) {
+        if (matchPlaceholder(template[i..])) |kind| {
+            total += replacementFor(params, kind).len;
+            i += kind.consumedLen();
+        } else {
+            total += 1;
+            i += 1;
+        }
+    }
+    return total;
+}
+
+/// Expands `_NAME`/`.NAME`, `_FINGERPRINT`/`.FINGERPRINT`, and `_ZIGVER`/`.ZIGVER`
+/// placeholders into `out`, returning the number of bytes written.
+///
+/// Precondition: `out.len >= expandedLen(template, params)`.
+pub fn expandTemplate(template: []const u8, params: TemplateParams, out: []u8) usize {
+    var i: usize = 0;
+    var w: usize = 0;
+    while (i < template.len) {
+        if (matchPlaceholder(template[i..])) |kind| {
+            const repl = replacementFor(params, kind);
+            @memcpy(out[w..][0..repl.len], repl);
+            w += repl.len;
+            i += kind.consumedLen();
+        } else {
+            out[w] = template[i];
+            w += 1;
+            i += 1;
+        }
+    }
+    return w;
+}
+
+test "ArgParser matches Maker.zig flag precedence and error handling" {
+    {
+        const p: ArgParser = .{};
+        try std.testing.expectEqual(TemplateKind.example, p.template);
+    }
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("-z"));
+        try std.testing.expectEqual(TemplateKind.zest, p.template);
+    }
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("--zest"));
+        try std.testing.expectEqual(TemplateKind.zest, p.template);
+    }
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("-m"));
+        try std.testing.expectEqual(TemplateKind.minimal, p.template);
+    }
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("--minimal"));
+        try std.testing.expectEqual(TemplateKind.minimal, p.template);
+    }
+    // Last template flag wins.
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("-m"));
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("--zest"));
+        try std.testing.expectEqual(TemplateKind.zest, p.template);
+    }
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("--zest"));
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("-m"));
+        try std.testing.expectEqual(TemplateKind.minimal, p.template);
+    }
+    // Help short-circuits immediately.
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.help, p.feed("-h"));
+        try std.testing.expectEqual(FeedOutcome.help, p.feed("--help"));
+        try std.testing.expectEqual(FeedOutcome.accepted, p.feed("--zest"));
+        try std.testing.expectEqual(FeedOutcome.help, p.feed("-h"));
+    }
+    // Unrecognized flags (including bare "-" and "--").
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.unrecognized_flag, p.feed("--bogus"));
+        try std.testing.expectEqual(FeedOutcome.unrecognized_flag, p.feed("-"));
+        try std.testing.expectEqual(FeedOutcome.unrecognized_flag, p.feed("--"));
+    }
+    // Positional argument is rejected as unexpected extra parameter.
+    {
+        var p: ArgParser = .{};
+        try std.testing.expectEqual(FeedOutcome.unexpected_arg, p.feed("my_dir"));
+    }
+}
+
+test "sanitizeExampleName matches Maker.zig across standard and edge inputs" {
+    const cases = [_]struct { in: []const u8, expected: []const u8 }{
+        .{ .in = "foo bar+", .expected = "foo_bar" },
+        .{ .in = "", .expected = "foo" },
+        .{ .in = "!", .expected = "foo" },
+        .{ .in = "!a", .expected = "a" },
+        .{ .in = "a.b!", .expected = "a_b" },
+        .{ .in = "01234", .expected = "_01234" },
+        .{ .in = "!01234", .expected = "foo" },
+        .{ .in = "error", .expected = "foo" },
+        .{ .in = "test", .expected = "foo" },
+        .{ .in = "tests", .expected = "tests" },
+        .{ .in = "test project", .expected = "test_project" },
+        .{ .in = "my-cool.app", .expected = "my_cool_app" },
+        .{ .in = "0", .expected = "_0" },
+        .{ .in = "_", .expected = "_" },
+        .{ .in = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .expected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        .{ .in = "0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .expected = "_0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        .{ .in = "!0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .expected = "foo" },
+    };
+
+    for (cases) |c| {
+        const sanitized = sanitizeExampleName(c.in);
+        try std.testing.expectEqualStrings(c.expected, sanitized.slice());
+    }
+}
+
+test "Fingerprint matches Package.Fingerprint CRC32 layout and hex formatting" {
+    const fp = Fingerprint.fromIdAndName(0x12345678, "hello_zest");
+    const expected_crc = std.hash.Crc32.hash("hello_zest");
+    try std.testing.expectEqual(@as(u32, 0x12345678), fp.id);
+    try std.testing.expectEqual(expected_crc, fp.checksum);
+    try std.testing.expect(fp.isValid("hello_zest"));
+    try std.testing.expect(!fp.isValid("other_name"));
+
+    const expected_u64 = (@as(u64, expected_crc) << 32) | @as(u64, 0x12345678);
+    try std.testing.expectEqual(expected_u64, fp.int());
+
+    var hex_buf: [18]u8 = @splat(0);
+    const hex = fp.formatHex(&hex_buf);
+    var ref_buf: [32]u8 = @splat(0);
+    const ref_hex = try std.fmt.bufPrint(&ref_buf, "0x{x}", .{expected_u64});
+    try std.testing.expectEqualStrings(ref_hex, hex);
+
+    // Sentinel IDs are invalid.
+    try std.testing.expect(!Fingerprint.fromIdAndName(0x00000000, "hello_zest").isValid("hello_zest"));
+    try std.testing.expect(!Fingerprint.fromIdAndName(0xffffffff, "hello_zest").isValid("hello_zest"));
+
+    // Small value without leading zeros.
+    const small: Fingerprint = .{ .id = 0x5, .checksum = 0x0 };
+    var small_buf: [18]u8 = @splat(0);
+    try std.testing.expectEqualStrings("0x5", small.formatHex(&small_buf));
+}
+
+test "expandTemplate substitutes all prefix variants and preserves trailing punctuation" {
+    const params: TemplateParams = .{
+        .root_name = "demo_pkg",
+        .fingerprint_hex = "0xdeadbeef12345678",
+        .zig_version = "0.17.1",
+    };
+
+    const input =
+        \\.name = ._NAME,
+        \\const _NAME = @import(".NAME");
+        \\.fingerprint = .FINGERPRINT,
+        \\// alt _FINGERPRINT
+        \\.minimum_zig_version = "_ZIGVER",
+        \\// dot .ZIGVER
+        \\literal _FOO .BAR trailing_
+    ;
+    const expected =
+        \\.name = .demo_pkg,
+        \\const demo_pkg = @import("demo_pkg");
+        \\.fingerprint = 0xdeadbeef12345678,
+        \\// alt 0xdeadbeef12345678
+        \\.minimum_zig_version = "0.17.1",
+        \\// dot 0.17.1
+        \\literal _FOO .BAR trailing_
+    ;
+
+    const len = expandedLen(input, params);
+    try std.testing.expectEqual(expected.len, len);
+
+    var out: [512]u8 = @splat(0);
+    const written = expandTemplate(input, params, out[0..len]);
+    try std.testing.expectEqual(expected.len, written);
+    try std.testing.expectEqualStrings(expected, out[0..written]);
+
+    // Minimal build.zig.zon template expands to exact Maker.zig format.
+    const min_expected =
+        \\.{
+        \\    .name = .demo_pkg,
+        \\    .version = "0.0.1",
+        \\    .minimum_zig_version = "0.17.1",
+        \\    .paths = .{""},
+        \\    .fingerprint = 0xdeadbeef12345678,
+        \\}
+        \\
+    ;
+    const min_len = expandedLen(minimal_build_zig_zon_template, params);
+    try std.testing.expectEqual(min_expected.len, min_len);
+    const min_written = expandTemplate(minimal_build_zig_zon_template, params, out[0..min_len]);
+    try std.testing.expectEqualStrings(min_expected, out[0..min_written]);
+}
