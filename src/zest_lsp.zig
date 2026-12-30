@@ -995,12 +995,6 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
         "AllocProfiler",
         "Profile",
         "ProfileBuilder",
-        "Buffer",
-        "GpuBuffer",
-        "Device",
-        "CmdBuf",
-        "GpuArena",
-        "SimGpu",
         "Mutex",
         "AsyncMutex",
         "ArrayListUnmanaged",
@@ -1024,9 +1018,6 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
         "View",
         "Allocator",
         "OutSlice",
-        "GlobalSlice",
-        "ConstGlobalSlice",
-        "ArenaSlice",
     };
     for (view_names) |name| {
         if (containsWord(text, name)) return .view;
@@ -1044,8 +1035,6 @@ pub fn classifyOwnership(text: []const u8) ?OwnershipKind {
         "Cell",
         "Identity",
         "BoundedArray",
-        "DevicePtr",
-        "DispatchDims",
         "bool",
         "void",
         "usize",
@@ -1864,7 +1853,7 @@ pub fn hoverAtPositionEx(gpa: Allocator, source: [:0]const u8, pos: Position, is
 
     // 1. Qualified `std.zest.*` / `std.zest.gpu.*` / `std.zest.pprof.*` member or
     //    instance-method hover (respects user-shadowing so `const gpu = struct { ... };
-    //    gpu.Buffer` returns `.shadowed_user` and falls through to `resolveDecl`).
+    //    gpu.TargetKind` returns `.shadowed_user` and falls through to `resolveDecl`).
     if (member_access) {
         const dot_start = tree.tokenStart(tok - 1);
         const before_dot = mem.trimEnd(u8, source[0..dot_start], " \t");
@@ -1987,9 +1976,9 @@ pub fn definitionAtPositionEx(gpa: Allocator, source: [:0]const u8, pos: Positio
 ///
 /// Why: Core `.zest` owners have three distinct teardown conventions — allocator-taking
 /// `.deinit(alloc)`, zero-arg `.deinit()`, and non-allocator/non-deinit teardowns
-/// (`CpuProfile.stop()`, `Pool`, or GPU resources requiring `dev: *Device`). Separating
-/// `.unsupported` prevents `zest.core.leak` quick-fixes from emitting invalid `.deinit(alloc)`
-/// or `.deinit()` calls that fail to compile.
+/// (`CpuProfile.stop()`, `Pool`, `Mutex`, `AsyncMutex`). Separating
+/// `.unsupported` prevents `zest.core.leak` quick-fixes from emitting invalid
+/// `.deinit(alloc)` or `.deinit()` calls that fail to compile.
 const DeinitStyle = enum {
     one_arg_alloc,
     zero_arg,
@@ -2012,19 +2001,11 @@ const LocalBinding = struct {
 
 /// Returns true when a binding's type/initializer text names an owner whose teardown
 /// cannot be synthesized as `<name>.deinit()` or `<name>.deinit(alloc)` (e.g. `CpuProfile`
-/// only has `.stop()`, `Pool`/`Mutex`/`AsyncMutex` have no `deinit` method, and
-/// `gpu.Buffer`/`gpu.Arena`/`gpu.CmdBuf` require `dev: *Device`).
+/// only has `.stop()`, and `Pool`/`Mutex`/`AsyncMutex` have no `deinit` method).
 fn isUnsupportedDeinitOwnerText(text: []const u8) bool {
-    if (containsWord(text, "Arena") and (containsWord(text, "gpu") or containsWord(text, "initAlloc"))) {
-        return true;
-    }
     const unsupported_names = [_][]const u8{
         "CpuProfile",
         "Pool",
-        "Buffer",
-        "GpuBuffer",
-        "GpuArena",
-        "CmdBuf",
         "Mutex",
         "AsyncMutex",
     };
@@ -2035,21 +2016,16 @@ fn isUnsupportedDeinitOwnerText(text: []const u8) bool {
 }
 
 /// Returns true when a binding's type/initializer text names an `Owner` or linear `Scope`
-/// whose `deinit()` method takes zero arguments (excluding `gpu.Arena` / `initAlloc`, which
-/// takes `dev: *Device`).
+/// whose `deinit()` method takes zero arguments.
 fn isZeroArgDeinitOwnerText(text: []const u8) bool {
     if (isUnsupportedDeinitOwnerText(text)) return false;
-    if (containsWord(text, "Arena") and !containsWord(text, "gpu") and !containsWord(text, "initAlloc")) {
-        return true;
-    }
     const names = [_][]const u8{
+        "Arena",
         "Uring",
         "Iocp",
         "Kqueue",
         "SimIo",
         "Scope",
-        "Device",
-        "SimGpu",
         "AllocProfiler",
         "Profile",
         "ProfileBuilder",
@@ -4036,11 +4012,8 @@ const StdZestEntry = struct {
 const StdZestNs = enum {
     std_root,
     zest,
+    /// Open-Core seam stub (`lib/std/zest/gpu.zig`); GPU backends live in `zest-accel`.
     gpu,
-    gpu_kernel,
-    gpu_dispatch,
-    gpu_intrinsics,
-    gpu_sim_gpu,
     pprof,
     pod,
 };
@@ -4070,15 +4043,7 @@ const StdZestType = enum {
     channel,
     mutex,
     async_mutex,
-    gpu_device,
-    gpu_buffer,
-    gpu_device_ptr,
-    gpu_arena,
-    gpu_cmd_buf,
-    gpu_global_slice,
-    gpu_const_global_slice,
-    gpu_shared_buf,
-    gpu_push_root,
+    gpu_target_kind,
     pprof_cpu_profile,
     pprof_alloc_profiler,
     pprof_profile,
@@ -4482,687 +4447,60 @@ const std_zest_members = [_]StdZestEntry{
     },
 };
 
+/// Open-Core `std.zest.gpu` seam stub (`lib/std/zest/gpu.zig`).
+///
+/// GPU/accelerator compilation and runtimes live in the external `zest-accel`
+/// plugin over the versioned `ZACC`/`ZACR` v1 binary seam; Open-Core Zest only
+/// exposes these 6 availability/ABI declarations so callers can probe support
+/// without failing imports.
 const std_zest_gpu_members = [_]StdZestEntry{
     .{
-        .label = "kernel",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: safe Core .zest GPU kernel substrate wrappers",
-        .signature = "pub const kernel = @import(\"gpu/kernel.zig\")",
-        .doc = "Safe Core `.zest` GPU kernel wrappers (`GlobalSlice`, `ConstGlobalSlice`, `SharedBuf`, `PushRoot`, `Dispatch`).",
-    },
-    .{
-        .label = "intrinsics",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: GPU barrier, subgroup, and MMA intrinsics",
-        .signature = "pub const intrinsics = @import(\"gpu/intrinsics.zig\")",
-        .doc = "Thin GPU barrier, subgroup collective, MMA, and `cp.async` intrinsics lowered directly by ZestSSA.",
-    },
-    .{
-        .label = "layout",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: comptime Layout, Swizzle, and Tile algebra",
-        .signature = "pub const layout = @import(\"gpu/layout.zig\")",
-        .doc = "Pure-Zig comptime CuTe-style `Layout`, `Swizzle`, and `Tile` coordinate algebra.",
-    },
-    .{
-        .label = "sim_gpu",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: deterministic CPU GPU simulator backend",
-        .signature = "pub const sim_gpu = @import(\"gpu/sim_gpu.zig\")",
-        .doc = "Deterministic CPU GPU simulator backend (`SimGpu`, `SimDispatch`, `Options`) with race and barrier hazard detection.",
-    },
-    .{
-        .label = "vulkan",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: dynamic Vulkan 1.2+ bufferDeviceAddress backend",
-        .signature = "pub const vulkan = @import(\"gpu/vulkan.zig\")",
-        .doc = "Pure-Zig dynamic Vulkan 1.2/1.3/1.4 `bufferDeviceAddress` and push-constant compute backend.",
-    },
-    .{
-        .label = "kfd",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: bare-metal AMD /dev/kfd compute runtime",
-        .signature = "pub const kfd = @import(\"gpu/kfd.zig\")",
-        .doc = "Pure-Zig bare-metal AMD `/dev/kfd` userspace compute runtime with zero ROCm/HIP/libc dependencies.",
-    },
-    .{
-        .label = "cuda",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: dynamic NVIDIA CUDA Driver API runtime",
-        .signature = "pub const cuda = @import(\"gpu/cuda.zig\")",
-        .doc = "Pure-Zig dynamic NVIDIA CUDA Driver API (`libcuda.so.1`) compute runtime.",
-    },
-    .{
-        .label = "trace",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: unified CPU+GPU dispatch and Wave64 tracer",
-        .signature = "pub const trace = @import(\"gpu/trace.zest\")",
-        .doc = "Zero-sync unified CPU+GPU dispatch and Wave64 hardware execution tracer written in Core `.zest`.",
-    },
-    .{
-        .label = "schedule",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: DeviceCaps and analytical GEMM schedule ranker",
-        .signature = "pub const schedule = @import(\"gpu/schedule.zest\")",
-        .doc = "Portable hardware capability descriptors (`DeviceCaps`) and analytical GEMM schedule ranker.",
-    },
-    .{
-        .label = "graph",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: lazy compute-graph fusion and GpuArena planner",
-        .signature = "pub const graph = @import(\"gpu/graph.zest\")",
-        .doc = "Lazy compute-graph op-fusion optimizer and static 256-byte `gpu.Arena` lifetime planner.",
-    },
-    .{
-        .label = "autotune",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: disk-cached portable GPU kernel auto-tuner",
-        .signature = "pub const autotune = @import(\"gpu/autotune.zig\")",
-        .doc = "Disk-cached portable GPU kernel auto-tuner with atomic cache writes.",
-    },
-    .{
-        .label = "cpu_exec",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: SIMD CPU executor and heterogeneous split",
-        .signature = "pub const cpu_exec = @import(\"gpu/cpu_exec.zig\")",
-        .doc = "Multi-threaded portable SIMD CPU compute executor and heterogeneous CPU+GPU split coordinator.",
-    },
-    .{
-        .label = "Device",
-        .kind = .@"struct",
-        .universe = .owner,
-        .detail = "Owner: unified Layer 0 compute device (SimGpu or Vulkan)",
-        .signature = "pub const Device = union(BackendKind)",
-        .doc = "Unified Layer 0 compute device dispatching directly to `sim_gpu.SimGpu` or `vulkan.VulkanDevice`.",
-    },
-    .{
-        .label = "Buffer",
-        .kind = .@"struct",
-        .universe = .owner,
-        .detail = "Owner: affine GPU buffer with DevicePtr(T) and host map",
-        .signature = "pub fn Buffer(comptime T: type) type",
-        .doc = "Affine owner for a GPU buffer allocation exposing its 64-bit `PhysicalStorageBuffer64` device pointer and optional host mapping.",
-    },
-    .{
-        .label = "DevicePtr",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: 64-bit PhysicalStorageBuffer64 GPU address",
-        .signature = "pub fn DevicePtr(comptime T: type) type",
-        .doc = "Strongly typed 64-bit `extern struct` GPU virtual address matching SPIR-V `buffer_reference` layout.",
-    },
-    .{
-        .label = "Arena",
-        .kind = .@"struct",
-        .universe = .owner,
-        .detail = "Owner: O(1) GPU bump suballocator over a Buffer(u8) slab",
-        .signature = "pub const Arena = struct",
-        .doc = "O(1) bump suballocator layered over a single pre-allocated `Buffer(u8)` slab returning aligned `ArenaSlice(T)` values.",
-    },
-    .{
-        .label = "ArenaSlice",
-        .kind = .@"struct",
-        .universe = .view,
-        .detail = "View: typed (DevicePtr(T), []T) suballocation from gpu.Arena",
-        .signature = "pub fn ArenaSlice(comptime T: type) type",
-        .doc = "Typed device pointer and optional host slice carved out of a `gpu.Arena` slab.",
-    },
-    .{
-        .label = "BufferUsage",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: packed bitmask controlling GPU buffer allocation",
-        .signature = "pub const BufferUsage = packed struct(u32)",
-        .doc = "Bitmask selecting storage, transfer, host-visible/coherent/cached, and device-local buffer flags.",
-    },
-    .{
-        .label = "RawBuffer",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: backend-neutral raw buffer allocation metadata",
-        .signature = "pub const RawBuffer = struct { handle: u64, device_addr: u64, mapped: ?[]u8 }",
-        .doc = "Backend-neutral handle, 64-bit device address, and optional host mapping returned by raw allocators.",
-    },
-    .{
-        .label = "BackendKind",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: active Layer 0 GPU backend (.sim / .vulkan)",
-        .signature = "pub const BackendKind = enum(u8) { sim, vulkan }",
-        .doc = "Discriminant identifying whether a `Device`, `Buffer`, or `CmdBuf` uses `sim_gpu` or `vulkan`.",
-    },
-    .{
-        .label = "DeviceType",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: physical device class (discrete, integrated, cpu)",
-        .signature = "pub const DeviceType = enum(u8)",
-        .doc = "Physical GPU device class mirroring Vulkan device types.",
-    },
-    .{
-        .label = "DispatchDims",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: 3D dispatch grid or workgroup dimensions",
-        .signature = "pub const DispatchDims = extern struct { x: u32 = 1, y: u32 = 1, z: u32 = 1 }",
-        .doc = "3D `(x, y, z)` dispatch grid or workgroup dimension tuple.",
-    },
-    .{
-        .label = "BarrierScope",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: execution/memory barrier scope between GPU commands",
-        .signature = "pub const BarrierScope = enum(u8)",
-        .doc = "Execution and memory visibility barrier scope recorded via `CmdBuf.barrier`.",
-    },
-    .{
-        .label = "TimelineTicket",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: monotonic timeline semaphore submission ticket",
-        .signature = "pub const TimelineTicket = struct { value: u64 = 0 }",
-        .doc = "Monotonic GPU submission ticket polled or awaited via `Device.pollTimeline` / `awaitTimeline`.",
-    },
-    .{
-        .label = "DeviceInfo",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: static GPU device identity and feature flags",
-        .signature = "pub const DeviceInfo = struct",
-        .doc = "Static capability and identity metadata describing a Layer 0 `Device`.",
-    },
-    .{
-        .label = "PipelineDesc",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: compute pipeline descriptor (.spirv / .sim)",
-        .signature = "pub const PipelineDesc = union(enum)",
-        .doc = "Backend-specific description used by `Device.createComputePipeline`.",
-    },
-    .{
-        .label = "Pipeline",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: opaque compiled compute pipeline handle",
-        .signature = "pub const Pipeline = struct",
-        .doc = "Opaque handle to a descriptor-free compute pipeline with a single push-constant range.",
-    },
-    .{
-        .label = "CmdBuf",
-        .kind = .@"struct",
-        .universe = .owner,
-        .detail = "Owner: Layer 0 command buffer for dispatches and barriers",
-        .signature = "pub const CmdBuf = union(BackendKind)",
-        .doc = "Unified Layer 0 command buffer recording compute dispatches, barriers, and device copies.",
-    },
-};
-
-const std_zest_gpu_sim_gpu_members = [_]StdZestEntry{
-    .{
-        .label = "SimGpu",
-        .kind = .@"struct",
-        .universe = .owner,
-        .detail = "Owner: deterministic CPU GPU compute simulator",
-        .signature = "pub const SimGpu = struct",
-        .doc = "Deterministic CPU GPU simulator enforcing intra-workgroup race checks, uniform barriers, and bounds/UAF checks.",
-    },
-    .{
-        .label = "Options",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: configuration options for SimGpu.init",
-        .signature = "pub const Options = struct",
-        .doc = "Configuration options for `SimGpu.init` and `Device.initSim`.",
-    },
-    .{
-        .label = "CmdBuf",
-        .kind = .@"struct",
-        .universe = .owner,
-        .detail = "Owner: simulated GPU command buffer",
-        .signature = "pub const CmdBuf = struct",
-        .doc = "Command buffer recording dispatches, barriers, and copies for `SimGpu`.",
-    },
-    .{
-        .label = "SimDispatch",
-        .kind = .@"struct",
-        .universe = .view,
-        .detail = "View: per-invocation dispatch context passed to KernelFn",
-        .signature = "pub const SimDispatch = struct",
-        .doc = "Invocation context passed to simulated GPU kernels exposing workgroup IDs, barriers, and shared memory.",
-    },
-    .{
-        .label = "KernelFn",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: simulated GPU kernel callback signature",
-        .signature = "pub const KernelFn = *const fn (d: *SimDispatch) anyerror!void",
-        .doc = "Function pointer signature for kernels executed on `SimGpu`.",
-    },
-    .{
-        .label = "ScheduleStrategy",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: thread interleaving schedule for SimGpu",
-        .signature = "pub const ScheduleStrategy = union(enum)",
-        .doc = "Deterministic workitem scheduling policy used by `SimGpu` to uncover synchronization hazards.",
-    },
-    .{
-        .label = "RawBuffer",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: alias of gpu.RawBuffer",
-        .signature = "pub const RawBuffer = gpu.RawBuffer",
-        .doc = "Backend-neutral raw buffer metadata returned by `SimGpu`.",
-    },
-    .{
-        .label = "SimError",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: hazard and validation error set for SimGpu",
-        .signature = "pub const SimError = error{...}",
-        .doc = "Error set covering race, divergent-barrier, bounds, and use-after-free faults in `SimGpu`.",
-    },
-    .{
-        .label = "min_host_import_align",
+        .label = "available",
         .kind = .constant,
         .universe = .value,
-        .detail = "Value: required 4096-byte alignment for host buffer imports",
-        .signature = "pub const min_host_import_align: u64 = 4096",
-        .doc = "Minimum byte alignment required for `importHostBuffer` in `SimGpu`.",
-    },
-};
-
-const std_zest_gpu_kernel_members = [_]StdZestEntry{
-    .{
-        .label = "Dispatch",
-        .kind = .module,
-        .universe = .namespace,
-        .detail = "Namespace: GPU built-ins, barriers, and subgroup collectives",
-        .signature = "pub const Dispatch = struct",
-        .doc = "Compute-dispatch built-ins, workgroup/subgroup barriers, subgroup/quad reductions, and MMA helpers safe for Core `.zest` kernels.",
+        .detail = "Value: false without the external zest-accel plugin",
+        .signature = "pub const available: bool = false",
+        .doc = "`false` in the Open-Core Zest distribution without the `zest-accel` runtime.",
     },
     .{
-        .label = "GlobalSlice",
-        .kind = .@"struct",
-        .universe = .view,
-        .detail = "View: mutable PhysicalStorageBuffer64 slice for .zest kernels",
-        .signature = "pub fn GlobalSlice(comptime T: type) type",
-        .doc = "Mutable, length-tagged 64-bit `PhysicalStorageBuffer64` slice capability obtained from `PushRoot.field`.",
+        .label = "accel_abi_version",
+        .kind = .constant,
+        .universe = .value,
+        .detail = "Value: ZACC v1 binary plugin protocol version",
+        .signature = "pub const accel_abi_version: u16 = 1",
+        .doc = "Binary wire protocol version spoken by `zest` when invoking `zest-accel compile --abi=1`.",
     },
     .{
-        .label = "ConstGlobalSlice",
-        .kind = .@"struct",
-        .universe = .view,
-        .detail = "View: read-only PhysicalStorageBuffer64 slice for .zest kernels",
-        .signature = "pub fn ConstGlobalSlice(comptime T: type) type",
-        .doc = "Read-only, length-tagged 64-bit `PhysicalStorageBuffer64` slice capability obtained from `PushRoot.field`.",
-    },
-    .{
-        .label = "SharedBuf",
-        .kind = .@"struct",
-        .universe = .namespace,
-        .detail = "Namespace: workgroup-shared SRAM array (addrspace(.shared) [N]T)",
-        .signature = "pub fn SharedBuf(comptime T: type, comptime N: u32, comptime name: []const u8) type",
-        .doc = "Workgroup-shared SRAM array wrapper encapsulating `@extern(*addrspace(.shared) [N]T)` safely for Core `.zest` kernels.",
-    },
-    .{
-        .label = "PushRoot",
-        .kind = .@"struct",
-        .universe = .namespace,
-        .detail = "Namespace: descriptor-free push-constant root wrapper",
-        .signature = "pub fn PushRoot(comptime T: type, comptime name: []const u8) type",
-        .doc = "Descriptor-free Vulkan push-constant root wrapper reading fields safely via `PushRoot.field(\"name\")`.",
-    },
-    .{
-        .label = "LdMatrix4",
+        .label = "Error",
         .kind = .@"struct",
         .universe = .value,
-        .detail = "Value: four packed f16x2 (u32) regs from ldMatrixX4",
-        .signature = "pub const LdMatrix4 = struct { r0: u32, r1: u32, r2: u32, r3: u32 }",
-        .doc = "Four packed `f16x2` (`u32`) registers returned per lane by `SharedBuf.ldMatrixX4*`.",
+        .detail = "Value: error{ AccelPluginNotInstalled }",
+        .signature = "pub const Error = error{ AccelPluginNotInstalled }",
+        .doc = "Canonical error returned when GPU/accelerator support is invoked without `zest-accel`.",
     },
     .{
-        .label = "LdMatrix2",
+        .label = "not_installed_message",
+        .kind = .constant,
+        .universe = .value,
+        .detail = "Value: guidance message matching accel_seam.NOT_INSTALLED_MSG",
+        .signature = "pub const not_installed_message: []const u8",
+        .doc = "Human-readable guidance matching the compiler's `accel_seam.NOT_INSTALLED_MSG`.",
+    },
+    .{
+        .label = "TargetKind",
         .kind = .@"struct",
         .universe = .value,
-        .detail = "Value: two packed f16x2 (u32) regs from ldMatrixX2",
-        .signature = "pub const LdMatrix2 = struct { r0: u32, r1: u32 }",
-        .doc = "Two packed `f16x2` (`u32`) registers returned per lane by `SharedBuf.ldMatrixX2*`.",
+        .detail = "Value: ZACC v1 accelerator target enum",
+        .signature = "pub const TargetKind = enum(u8) { ptx, amdgcn, msl, spirv, tpu }",
+        .doc = "Accelerator targets supported by the `ZACC` v1 plugin protocol.",
     },
     .{
-        .label = "MmaFragA",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: packed FP16 A fragment (4 x f16x2) for mmaM16N8K16F16",
-        .signature = "pub const MmaFragA = struct { a0: u32, a1: u32, a2: u32, a3: u32 }",
-        .doc = "Per-lane packed FP16 `A` fragment for `Dispatch.mmaM16N8K16F16`.",
-    },
-    .{
-        .label = "MmaFragB",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: packed FP16 B fragment (2 x f16x2) for mmaM16N8K16F16",
-        .signature = "pub const MmaFragB = struct { b0: u32, b1: u32 }",
-        .doc = "Per-lane packed FP16 `B` fragment for `Dispatch.mmaM16N8K16F16`.",
-    },
-    .{
-        .label = "MmaAcc4",
-        .kind = .@"struct",
-        .universe = .value,
-        .detail = "Value: FP32 accumulator fragment (4 x f32) for mmaM16N8K16F16",
-        .signature = "pub const MmaAcc4 = struct { c0: f32, c1: f32, c2: f32, c3: f32 }",
-        .doc = "Per-lane FP32 accumulator/output fragment for `Dispatch.mmaM16N8K16F16`.",
-    },
-};
-
-const std_zest_gpu_dispatch_members = [_]StdZestEntry{
-    .{
-        .label = "globalIdX",
+        .label = "requireAvailable",
         .kind = .function,
         .universe = .value,
-        .detail = "pub inline fn globalIdX() u32",
-        .signature = "pub inline fn globalIdX() u32",
-        .doc = "Returns the 1D global invocation index `groupIdX() * workgroupSizeX() + localIdX()`.",
-    },
-    .{
-        .label = "groupIdX",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn groupIdX() u32",
-        .signature = "pub inline fn groupIdX() u32",
-        .doc = "Returns the X workgroup index within the dispatch grid.",
-    },
-    .{
-        .label = "groupIdY",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn groupIdY() u32",
-        .signature = "pub inline fn groupIdY() u32",
-        .doc = "Returns the Y workgroup index within the dispatch grid.",
-    },
-    .{
-        .label = "groupIdZ",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn groupIdZ() u32",
-        .signature = "pub inline fn groupIdZ() u32",
-        .doc = "Returns the Z workgroup index within the dispatch grid (used for Split-K slices).",
-    },
-    .{
-        .label = "localIdX",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn localIdX() u32",
-        .signature = "pub inline fn localIdX() u32",
-        .doc = "Returns the X local invocation index within the current workgroup.",
-    },
-    .{
-        .label = "localIdY",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn localIdY() u32",
-        .signature = "pub inline fn localIdY() u32",
-        .doc = "Returns the Y local invocation index within the current workgroup.",
-    },
-    .{
-        .label = "workgroupSizeX",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn workgroupSizeX() u32",
-        .signature = "pub inline fn workgroupSizeX() u32",
-        .doc = "Returns the X dimension of the workgroup (`LocalSize.x`).",
-    },
-    .{
-        .label = "workgroupSizeY",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn workgroupSizeY() u32",
-        .signature = "pub inline fn workgroupSizeY() u32",
-        .doc = "Returns the Y dimension of the workgroup (`LocalSize.y`).",
-    },
-    .{
-        .label = "barrierWorkgroup",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn barrierWorkgroup() void",
-        .signature = "pub inline fn barrierWorkgroup() void",
-        .doc = "Synchronizes execution and workgroup-shared memory across all invocations in the workgroup (must be group-uniform).",
-    },
-    .{
-        .label = "barrierSubgroup",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn barrierSubgroup() void",
-        .signature = "pub inline fn barrierSubgroup() void",
-        .doc = "Synchronizes execution and subgroup memory across all invocations in the subgroup.",
-    },
-    .{
-        .label = "cpAsyncCommit",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn cpAsyncCommit() void",
-        .signature = "pub inline fn cpAsyncCommit() void",
-        .doc = "Commits all prior uncommitted `cp.async` copies into one async group (`cp.async.commit_group`, warp-uniform).",
-    },
-    .{
-        .label = "cpAsyncWaitGroup",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn cpAsyncWaitGroup(comptime n: u8) void",
-        .signature = "pub inline fn cpAsyncWaitGroup(comptime n: u8) void",
-        .doc = "Waits until at most `n` committed `cp.async` groups remain in flight (`cp.async.wait_group n`, warp-uniform).",
-    },
-    .{
-        .label = "subgroupAdd",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn subgroupAdd(x: f32) f32",
-        .signature = "pub inline fn subgroupAdd(x: f32) f32",
-        .doc = "Reduces `x` via floating-point sum across all active lanes in the current subgroup.",
-    },
-    .{
-        .label = "subgroupMax",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn subgroupMax(x: f32) f32",
-        .signature = "pub inline fn subgroupMax(x: f32) f32",
-        .doc = "Reduces `x` via floating-point maximum across all active lanes in the current subgroup.",
-    },
-    .{
-        .label = "quadAdd",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn quadAdd(x: f32) f32",
-        .signature = "pub inline fn quadAdd(x: f32) f32",
-        .doc = "Reduces `x` via floating-point sum across the caller's 4-lane MMA quad (PTX only).",
-    },
-    .{
-        .label = "quadMax",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn quadMax(x: f32) f32",
-        .signature = "pub inline fn quadMax(x: f32) f32",
-        .doc = "Reduces `x` via floating-point maximum across the caller's 4-lane MMA quad (PTX only).",
-    },
-    .{
-        .label = "laneId",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn laneId() u32",
-        .signature = "pub inline fn laneId() u32",
-        .doc = "Returns the caller's lane index (`0..subgroupSize()-1`) within the current subgroup.",
-    },
-    .{
-        .label = "subgroupId",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn subgroupId() u32",
-        .signature = "pub inline fn subgroupId() u32",
-        .doc = "Returns the caller's subgroup index (`0..numSubgroups()-1`) within the current workgroup.",
-    },
-    .{
-        .label = "numSubgroups",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn numSubgroups() u32",
-        .signature = "pub inline fn numSubgroups() u32",
-        .doc = "Returns the number of subgroups in the current workgroup.",
-    },
-    .{
-        .label = "subgroupSize",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn subgroupSize() u32",
-        .signature = "pub inline fn subgroupSize() u32",
-        .doc = "Returns the hardware subgroup width (e.g. 64 on AMD wave64, 32 on wave32/NVIDIA).",
-    },
-    .{
-        .label = "f16ToF32",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn f16ToF32(bits: u32) f32",
-        .signature = "pub inline fn f16ToF32(bits: u32) f32",
-        .doc = "Converts IEEE-754 binary16 in the low 16 bits of `bits` to `f32` via hardware conversion.",
-    },
-    .{
-        .label = "f16ToF32U16",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn f16ToF32U16(bits: u16) f32",
-        .signature = "pub inline fn f16ToF32U16(bits: u16) f32",
-        .doc = "Converts a `u16` IEEE-754 binary16 bit pattern directly to `f32` without zero-extension.",
-    },
-    .{
-        .label = "packF16x2",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn packF16x2(lo: f32, hi: f32) u32",
-        .signature = "pub inline fn packF16x2(lo: f32, hi: f32) u32",
-        .doc = "Packs two `f32` scalars `(lo, hi)` into one IEEE-754 `f16x2` (`u32`, `sm_80+` PTX only).",
-    },
-    .{
-        .label = "mmaM16N8K16F16",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn mmaM16N8K16F16(a: MmaFragA, b: MmaFragB, c: MmaAcc4) MmaAcc4",
-        .signature = "pub inline fn mmaM16N8K16F16(a: MmaFragA, b: MmaFragB, c: MmaAcc4) MmaAcc4",
-        .doc = "Executes one warp-synchronous Tensor Core `mma.sync.aligned.m16n8k16` FP16->FP32 step.",
-    },
-    .{
-        .label = "mmaM16N8K16F16InPlace",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn mmaM16N8K16F16InPlace(a0..a3, b0..b1, c0..c3: *f32) void",
-        .signature = "pub inline fn mmaM16N8K16F16InPlace(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, c0: *f32, c1: *f32, c2: *f32, c3: *f32) void",
-        .doc = "Scalar-register variant of `mmaM16N8K16F16` updating `c0..c3` in place for clean SROA.",
-    },
-};
-
-const std_zest_gpu_intrinsics_members = [_]StdZestEntry{
-    std_zest_gpu_dispatch_members[8], // barrierWorkgroup
-    std_zest_gpu_dispatch_members[9], // barrierSubgroup
-    std_zest_gpu_dispatch_members[12], // subgroupAdd
-    std_zest_gpu_dispatch_members[13], // subgroupMax
-    std_zest_gpu_dispatch_members[14], // quadAdd
-    std_zest_gpu_dispatch_members[15], // quadMax
-    std_zest_gpu_dispatch_members[16], // laneId
-    std_zest_gpu_dispatch_members[17], // subgroupId
-    std_zest_gpu_dispatch_members[18], // numSubgroups
-    std_zest_gpu_dispatch_members[19], // subgroupSize
-    std_zest_gpu_dispatch_members[20], // f16ToF32
-    std_zest_gpu_dispatch_members[21], // f16ToF32U16
-    std_zest_gpu_dispatch_members[22], // packF16x2
-    .{
-        .label = "mmaM16N8K16F16F32",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn mmaM16N8K16F16F32(a0..a3, b0..b1, c0..c3) u64",
-        .signature = "pub inline fn mmaM16N8K16F16F32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, c0: f32, c1: f32, c2: f32, c3: f32) u64",
-        .doc = "Low-level warp-synchronous `mma.sync.aligned.m16n8k16` returning an opaque token for `mmaExtractF32`.",
-    },
-    .{
-        .label = "mmaExtractF32",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn mmaExtractF32(tok: u64, comptime lane: u32) f32",
-        .signature = "pub inline fn mmaExtractF32(tok: u64, comptime lane: u32) f32",
-        .doc = "Extracts FP32 accumulator lane `0..3` from an `mmaM16N8K16F16F32` token.",
-    },
-    .{
-        .label = "cpAsync16L2_128B",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn cpAsync16L2_128B(dst_shared, src_global) void",
-        .signature = "pub inline fn cpAsync16L2_128B(dst_shared: *addrspace(.shared) u32, src_global: *addrspace(.physical_storage_buffer) const u16) void",
-        .doc = "Issues a 16-byte hardware async global-to-shared DMA copy on NVIDIA `sm_80+`.",
-    },
-    .{
-        .label = "cpAsyncCommitGroup",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn cpAsyncCommitGroup() void",
-        .signature = "pub inline fn cpAsyncCommitGroup() void",
-        .doc = "Seals prior uncommitted `cp.async` transfers into one async group.",
-    },
-    .{
-        .label = "cpAsyncWaitGroup",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn cpAsyncWaitGroup(comptime count: u8) void",
-        .signature = "pub inline fn cpAsyncWaitGroup(comptime count: u8) void",
-        .doc = "Blocks until at most `count` committed `cp.async` groups remain in flight.",
-    },
-    .{
-        .label = "ldmatrixM8N8X4",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn ldmatrixM8N8X4(ptr: *addrspace(.shared) const u32) u64",
-        .signature = "pub inline fn ldmatrixM8N8X4(ptr: *addrspace(.shared) const u32) u64",
-        .doc = "Executes warp-collective `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (`sm_75+`).",
-    },
-    .{
-        .label = "ldmatrixM8N8X4Trans",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn ldmatrixM8N8X4Trans(ptr: *addrspace(.shared) const u32) u64",
-        .signature = "pub inline fn ldmatrixM8N8X4Trans(ptr: *addrspace(.shared) const u32) u64",
-        .doc = "Executes transposed warp-collective `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16`.",
-    },
-    .{
-        .label = "ldmatrixM8N8X2",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn ldmatrixM8N8X2(ptr: *addrspace(.shared) const u32) u64",
-        .signature = "pub inline fn ldmatrixM8N8X2(ptr: *addrspace(.shared) const u32) u64",
-        .doc = "Executes warp-collective `ldmatrix.sync.aligned.m8n8.x2.shared.b16` (`sm_75+`).",
-    },
-    .{
-        .label = "ldmatrixM8N8X2Trans",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn ldmatrixM8N8X2Trans(ptr: *addrspace(.shared) const u32) u64",
-        .signature = "pub inline fn ldmatrixM8N8X2Trans(ptr: *addrspace(.shared) const u32) u64",
-        .doc = "Executes transposed warp-collective `ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16`.",
-    },
-    .{
-        .label = "ldmatrixExtractU32",
-        .kind = .function,
-        .universe = .value,
-        .detail = "pub inline fn ldmatrixExtractU32(tok: u64, comptime lane: u32) u32",
-        .signature = "pub inline fn ldmatrixExtractU32(tok: u64, comptime lane: u32) u32",
-        .doc = "Extracts packed `u32` (`f16x2`) register `lane` from a `.gpu_ldmatrix` token.",
+        .detail = "pub fn requireAvailable() Error!void",
+        .signature = "pub fn requireAvailable() Error!void",
+        .doc = "Helper for callers that want `error.AccelPluginNotInstalled` when `zest-accel` is absent.",
     },
 };
 
@@ -5589,91 +4927,12 @@ const async_mutex_type_members = [_]StdZestEntry{
     .{ .label = "withLockUncancelable", .kind = .method, .universe = .value, .detail = "pub fn withLockUncancelable(self: *Self, io: std.Io, comptime func: anytype, ctx: anytype)", .signature = "pub fn withLockUncancelable(self: *Self, io: std.Io, comptime func: anytype, ctx: anytype)", .doc = "Acquires the async lock without introducing a cancellation point, runs `func`, and unlocks." },
 };
 
-const gpu_device_type_members = [_]StdZestEntry{
-    .{ .label = "initSim", .kind = .function, .universe = .owner, .detail = "pub fn initSim(allocator: std.mem.Allocator, opts: sim_gpu.Options) !Device", .signature = "pub fn initSim(allocator: std.mem.Allocator, opts: sim_gpu.Options) !Device", .doc = "Initializes a deterministic CPU simulation `gpu.Device`." },
-    .{ .label = "initVulkan", .kind = .function, .universe = .owner, .detail = "pub fn initVulkan(allocator: std.mem.Allocator, opts: vulkan.Options) !Device", .signature = "pub fn initVulkan(allocator: std.mem.Allocator, opts: vulkan.Options) !Device", .doc = "Dynamically loads `libvulkan.so.1` and opens a hardware Vulkan compute `Device`." },
-    .{ .label = "deinit", .kind = .method, .universe = .value, .detail = "pub fn deinit(self: *Device) void", .signature = "pub fn deinit(self: *Device) void", .doc = "Releases all backend GPU resources owned by this device." },
-    .{ .label = "deviceInfo", .kind = .method, .universe = .value, .detail = "pub fn deviceInfo(self: *const Device) DeviceInfo", .signature = "pub fn deviceInfo(self: *const Device) DeviceInfo", .doc = "Returns device identity and feature flags." },
-    .{ .label = "deviceCaps", .kind = .method, .universe = .value, .detail = "pub fn deviceCaps(self: *const Device) schedule.DeviceCaps", .signature = "pub fn deviceCaps(self: *const Device) schedule.DeviceCaps", .doc = "Returns portable hardware capability limits for scheduling and auto-tuning." },
-    .{ .label = "allocBuffer", .kind = .method, .universe = .owner, .detail = "pub fn allocBuffer(self: *Device, comptime T: type, count: usize, usage: BufferUsage) !Buffer(T)", .signature = "pub fn allocBuffer(self: *Device, comptime T: type, count: usize, usage: BufferUsage) !Buffer(T)", .doc = "Allocates a GPU `Buffer(T)` naturally aligned to `@alignOf(T)`." },
-    .{ .label = "allocBufferAligned", .kind = .method, .universe = .owner, .detail = "pub fn allocBufferAligned(self: *Device, comptime T: type, count: usize, min_align: usize, usage: BufferUsage) !Buffer(T)", .signature = "pub fn allocBufferAligned(self: *Device, comptime T: type, count: usize, min_align: usize, usage: BufferUsage) !Buffer(T)", .doc = "Allocates a GPU `Buffer(T)` aligned to at least `min_align` bytes." },
-    .{ .label = "importHostBuffer", .kind = .method, .universe = .owner, .detail = "pub fn importHostBuffer(self: *Device, comptime T: type, host_slice: []T, usage: BufferUsage) !Buffer(T)", .signature = "pub fn importHostBuffer(self: *Device, comptime T: type, host_slice: []T, usage: BufferUsage) !Buffer(T)", .doc = "Imports page-aligned host RAM directly into GPU address space without staging copies." },
-    .{ .label = "freeBuffer", .kind = .method, .universe = .value, .detail = "pub fn freeBuffer(self: *Device, comptime T: type, buf: *Buffer(T)) void", .signature = "pub fn freeBuffer(self: *Device, comptime T: type, buf: *Buffer(T)) void", .doc = "Releases `buf` back to the owning backend and zeroes its handle." },
-    .{ .label = "createComputePipeline", .kind = .method, .universe = .value, .detail = "pub fn createComputePipeline(self: *Device, desc: PipelineDesc) !Pipeline", .signature = "pub fn createComputePipeline(self: *Device, desc: PipelineDesc) !Pipeline", .doc = "Creates a descriptor-free compute pipeline with a single push-constant block." },
-    .{ .label = "destroyPipeline", .kind = .method, .universe = .value, .detail = "pub fn destroyPipeline(self: *Device, pipe: *Pipeline) void", .signature = "pub fn destroyPipeline(self: *Device, pipe: *Pipeline) void", .doc = "Destroys a compute pipeline handle and zeroes it." },
-    .{ .label = "beginCmd", .kind = .method, .universe = .owner, .detail = "pub fn beginCmd(self: *Device) !CmdBuf", .signature = "pub fn beginCmd(self: *Device) !CmdBuf", .doc = "Begins recording a new Layer 0 `CmdBuf`." },
-    .{ .label = "endCmd", .kind = .method, .universe = .value, .detail = "pub fn endCmd(self: *Device, cmd: *CmdBuf) !void", .signature = "pub fn endCmd(self: *Device, cmd: *CmdBuf) !void", .doc = "Finalizes recording on `cmd` so it is ready for `submit`." },
-    .{ .label = "submit", .kind = .method, .universe = .value, .detail = "pub fn submit(self: *Device, cmd: *CmdBuf) !TimelineTicket", .signature = "pub fn submit(self: *Device, cmd: *CmdBuf) !TimelineTicket", .doc = "Submits a finalized command buffer and returns its `TimelineTicket`." },
-    .{ .label = "pollTimeline", .kind = .method, .universe = .value, .detail = "pub fn pollTimeline(self: *Device, ticket: TimelineTicket) !bool", .signature = "pub fn pollTimeline(self: *Device, ticket: TimelineTicket) !bool", .doc = "Non-blocking check returning `true` when `ticket` has completed on the device." },
-    .{ .label = "awaitTimeline", .kind = .method, .universe = .value, .detail = "pub fn awaitTimeline(self: *Device, ticket: TimelineTicket) !void", .signature = "pub fn awaitTimeline(self: *Device, ticket: TimelineTicket) !void", .doc = "Blocks until `ticket` has completed on the GPU device." },
-};
-
-const gpu_buffer_type_members = [_]StdZestEntry{
-    .{ .label = "devicePtr", .kind = .method, .universe = .value, .detail = "pub inline fn devicePtr(self: *const Self) DevicePtr(T)", .signature = "pub inline fn devicePtr(self: *const Self) DevicePtr(T)", .doc = "Returns the 64-bit `PhysicalStorageBuffer64` device address of element `0`." },
-    .{ .label = "mappedSlice", .kind = .method, .universe = .view, .detail = "pub inline fn mappedSlice(self: *const Self) []T", .signature = "pub inline fn mappedSlice(self: *const Self) []T", .doc = "Returns the persistent host-mapped slice for CPU reads and writes." },
-    .{ .label = "byteSize", .kind = .method, .universe = .value, .detail = "pub inline fn byteSize(self: *const Self) usize", .signature = "pub inline fn byteSize(self: *const Self) usize", .doc = "Returns the total byte capacity of the GPU buffer allocation." },
-    .{ .label = "deinit", .kind = .method, .universe = .value, .detail = "pub inline fn deinit(self: *Self, dev: *Device) void", .signature = "pub inline fn deinit(self: *Self, dev: *Device) void", .doc = "Releases the GPU buffer back to `dev` and invalidates this owner handle." },
-};
-
-const gpu_device_ptr_type_members = [_]StdZestEntry{
-    .{ .label = "null_ptr", .kind = .constant, .universe = .value, .detail = "pub const null_ptr: Self = .{ .addr = 0 }", .signature = "pub const null_ptr: Self = .{ .addr = 0 }", .doc = "Canonical null 64-bit GPU device pointer sentinel." },
-    .{ .label = "isNull", .kind = .method, .universe = .value, .detail = "pub inline fn isNull(self: Self) bool", .signature = "pub inline fn isNull(self: Self) bool", .doc = "Returns `true` when this device pointer holds address `0`." },
-    .{ .label = "offset", .kind = .method, .universe = .value, .detail = "pub inline fn offset(self: Self, count: usize) Self", .signature = "pub inline fn offset(self: Self, count: usize) Self", .doc = "Returns a device pointer advanced by `count` elements of type `T`." },
-    .{ .label = "cast", .kind = .method, .universe = .value, .detail = "pub inline fn cast(self: Self, comptime U: type) DevicePtr(U)", .signature = "pub inline fn cast(self: Self, comptime U: type) DevicePtr(U)", .doc = "Reinterprets the raw 64-bit GPU address as a `DevicePtr(U)`." },
-};
-
-const gpu_arena_type_members = [_]StdZestEntry{
-    .{ .label = "init", .kind = .function, .universe = .owner, .detail = "pub fn init(slab: Buffer(u8)) Arena", .signature = "pub fn init(slab: Buffer(u8)) Arena", .doc = "Wraps an existing `Buffer(u8)` slab starting at cursor offset `0`." },
-    .{ .label = "initAlloc", .kind = .function, .universe = .owner, .detail = "pub fn initAlloc(dev: *Device, capacity_bytes: usize, slab_align: usize, usage: BufferUsage) !Arena", .signature = "pub fn initAlloc(dev: *Device, capacity_bytes: usize, slab_align: usize, usage: BufferUsage) !Arena", .doc = "Allocates an aligned GPU slab and wraps it in a `gpu.Arena`." },
-    .{ .label = "deinit", .kind = .method, .universe = .value, .detail = "pub fn deinit(self: *Arena, dev: *Device) void", .signature = "pub fn deinit(self: *Arena, dev: *Device) void", .doc = "Frees the underlying GPU slab back to `dev`." },
-    .{ .label = "alloc", .kind = .method, .universe = .view, .detail = "pub fn alloc(self: *Arena, comptime T: type, count: usize) error{OutOfMemory}!ArenaSlice(T)", .signature = "pub fn alloc(self: *Arena, comptime T: type, count: usize) error{OutOfMemory}!ArenaSlice(T)", .doc = "Suballocates `count` elements of `T` naturally aligned inside the GPU slab." },
-    .{ .label = "allocAligned", .kind = .method, .universe = .view, .detail = "pub fn allocAligned(self: *Arena, comptime T: type, count: usize, alignment: usize) !ArenaSlice(T)", .signature = "pub fn allocAligned(self: *Arena, comptime T: type, count: usize, alignment: usize) error{OutOfMemory}!ArenaSlice(T)", .doc = "Suballocates `count` elements of `T` aligned to power-of-two `alignment`." },
-    .{ .label = "reset", .kind = .method, .universe = .value, .detail = "pub inline fn reset(self: *Arena) void", .signature = "pub inline fn reset(self: *Arena) void", .doc = "Rewinds the GPU arena bump cursor to `0`." },
-    .{ .label = "bytesUsed", .kind = .method, .universe = .value, .detail = "pub inline fn bytesUsed(self: *const Arena) usize", .signature = "pub inline fn bytesUsed(self: *const Arena) usize", .doc = "Returns bytes consumed so far including alignment padding." },
-    .{ .label = "bytesRemaining", .kind = .method, .universe = .value, .detail = "pub inline fn bytesRemaining(self: *const Arena) usize", .signature = "pub inline fn bytesRemaining(self: *const Arena) usize", .doc = "Returns remaining bytes available in the GPU slab." },
-    .{ .label = "capacity", .kind = .method, .universe = .value, .detail = "pub inline fn capacity(self: *const Arena) usize", .signature = "pub inline fn capacity(self: *const Arena) usize", .doc = "Returns total byte capacity of the GPU slab." },
-};
-
-const gpu_cmd_buf_type_members = [_]StdZestEntry{
-    .{ .label = "dispatch", .kind = .method, .universe = .value, .detail = "pub fn dispatch(self: *CmdBuf, pipe: Pipeline, grid: DispatchDims, push: anytype) !void", .signature = "pub fn dispatch(self: *CmdBuf, pipe: Pipeline, grid: DispatchDims, push: anytype) !void", .doc = "Records a compute dispatch passing a padding-free POD push-constant struct." },
-    .{ .label = "dispatchBytes", .kind = .method, .universe = .value, .detail = "pub fn dispatchBytes(self: *CmdBuf, pipe: Pipeline, grid: DispatchDims, push_bytes: []const u8) !void", .signature = "pub fn dispatchBytes(self: *CmdBuf, pipe: Pipeline, grid: DispatchDims, push_bytes: []const u8) !void", .doc = "Records a compute dispatch with raw push-constant bytes." },
-    .{ .label = "barrier", .kind = .method, .universe = .value, .detail = "pub fn barrier(self: *CmdBuf, scope: BarrierScope) !void", .signature = "pub fn barrier(self: *CmdBuf, scope: BarrierScope) !void", .doc = "Records an execution and memory visibility barrier covering `scope`." },
-    .{ .label = "copyBytes", .kind = .method, .universe = .value, .detail = "pub fn copyBytes(self: *CmdBuf, dst: DevicePtr(u8), src: DevicePtr(u8), byte_len: usize) !void", .signature = "pub fn copyBytes(self: *CmdBuf, dst: DevicePtr(u8), src: DevicePtr(u8), byte_len: usize) !void", .doc = "Records a device-to-device copy of `byte_len` bytes." },
-    .{ .label = "deinit", .kind = .method, .universe = .value, .detail = "pub fn deinit(self: *CmdBuf, dev: *Device) void", .signature = "pub fn deinit(self: *CmdBuf, dev: *Device) void", .doc = "Releases any unsubmitted command-buffer state back to `dev`." },
-};
-
-const gpu_global_slice_type_members = [_]StdZestEntry{
-    .{ .label = "len", .kind = .method, .universe = .value, .detail = "pub inline fn len(self: Self) u32", .signature = "pub inline fn len(self: Self) u32", .doc = "Returns the number of accessible elements in this GPU global slice." },
-    .{ .label = "length", .kind = .method, .universe = .value, .detail = "pub inline fn length(self: Self) u32", .signature = "pub inline fn length(self: Self) u32", .doc = "Compatibility alias for `len()`." },
-    .{ .label = "isAligned", .kind = .method, .universe = .value, .detail = "pub inline fn isAligned(self: Self, comptime alignment: u32) bool", .signature = "pub inline fn isAligned(self: Self, comptime alignment: u32) bool", .doc = "Checks whether the slice's GPU base address is aligned to `alignment` without exposing raw address bits." },
-    .{ .label = "asConst", .kind = .method, .universe = .view, .detail = "pub inline fn asConst(self: Self) ConstGlobalSlice(T)", .signature = "pub inline fn asConst(self: Self) ConstGlobalSlice(T)", .doc = "Returns a read-only `ConstGlobalSlice(T)` view over the same GPU buffer." },
-    .{ .label = "load", .kind = .method, .universe = .value, .detail = "pub inline fn load(self: Self, idx: u32) T", .signature = "pub inline fn load(self: Self, idx: u32) T", .doc = "Loads element `idx` from global device memory (`PhysicalStorageBuffer64`)." },
-    .{ .label = "store", .kind = .method, .universe = .value, .detail = "pub inline fn store(self: Self, idx: u32, val: T) void", .signature = "pub inline fn store(self: Self, idx: u32, val: T) void", .doc = "Stores `val` into element `idx` of global device memory (`PhysicalStorageBuffer64`)." },
-    .{ .label = "atomicAdd", .kind = .method, .universe = .value, .detail = "pub inline fn atomicAdd(self: Self, idx: u32, val: T) T", .signature = "pub inline fn atomicAdd(self: Self, idx: u32, val: T) T", .doc = "Atomically computes `slot += val` on `u32`/`u64` global memory and returns the previous value." },
-    .{ .label = "atomicMax", .kind = .method, .universe = .value, .detail = "pub inline fn atomicMax(self: Self, idx: u32, val: T) T", .signature = "pub inline fn atomicMax(self: Self, idx: u32, val: T) T", .doc = "Atomically computes unsigned `@max(slot, val)` on `u32`/`u64` global memory and returns the previous value." },
-    .{ .label = "atomicMin", .kind = .method, .universe = .value, .detail = "pub inline fn atomicMin(self: Self, idx: u32, val: T) T", .signature = "pub inline fn atomicMin(self: Self, idx: u32, val: T) T", .doc = "Atomically computes unsigned `@min(slot, val)` on `u32`/`u64` global memory and returns the previous value." },
-};
-
-const gpu_const_global_slice_type_members = [_]StdZestEntry{
-    gpu_global_slice_type_members[0], // len
-    gpu_global_slice_type_members[1], // length
-    gpu_global_slice_type_members[2], // isAligned
-    gpu_global_slice_type_members[4], // load
-};
-
-const gpu_shared_buf_type_members = [_]StdZestEntry{
-    .{ .label = "len", .kind = .constant, .universe = .value, .detail = "pub const len: u32 = N", .signature = "pub const len: u32 = N", .doc = "Compile-time element count of the workgroup-shared array." },
-    .{ .label = "load", .kind = .function, .universe = .value, .detail = "pub inline fn load(idx: u32) T", .signature = "pub inline fn load(idx: u32) T", .doc = "Loads element `idx` from workgroup-shared memory." },
-    .{ .label = "store", .kind = .function, .universe = .value, .detail = "pub inline fn store(idx: u32, val: T) void", .signature = "pub inline fn store(idx: u32, val: T) void", .doc = "Stores `val` into element `idx` of workgroup-shared memory." },
-    .{ .label = "cpAsync16FromGlobal", .kind = .function, .universe = .value, .detail = "pub inline fn cpAsync16FromGlobal(dst_u32_idx: u32, src: ConstGlobalSlice(u16), src_u16_idx: u32) void", .signature = "pub inline fn cpAsync16FromGlobal(dst_u32_idx: u32, src: ConstGlobalSlice(u16), src_u16_idx: u32) void", .doc = "Copies 16 bytes asynchronously from global memory into shared memory via `cp.async` (`sm_80+`)." },
-    .{ .label = "ldMatrixX4", .kind = .function, .universe = .value, .detail = "pub inline fn ldMatrixX4(u32_idx: u32) LdMatrix4", .signature = "pub inline fn ldMatrixX4(u32_idx: u32) LdMatrix4", .doc = "Executes warp-collective `ldmatrix.m8n8.x4` from 16-byte-aligned shared offset `u32_idx`." },
-    .{ .label = "ldMatrixX4Trans", .kind = .function, .universe = .value, .detail = "pub inline fn ldMatrixX4Trans(u32_idx: u32) LdMatrix4", .signature = "pub inline fn ldMatrixX4Trans(u32_idx: u32) LdMatrix4", .doc = "Executes transposed warp-collective `ldmatrix.m8n8.x4.trans` from shared memory." },
-    .{ .label = "ldMatrixX2", .kind = .function, .universe = .value, .detail = "pub inline fn ldMatrixX2(u32_idx: u32) LdMatrix2", .signature = "pub inline fn ldMatrixX2(u32_idx: u32) LdMatrix2", .doc = "Executes warp-collective `ldmatrix.m8n8.x2` from 16-byte-aligned shared offset `u32_idx`." },
-    .{ .label = "ldMatrixX2Trans", .kind = .function, .universe = .value, .detail = "pub inline fn ldMatrixX2Trans(u32_idx: u32) LdMatrix2", .signature = "pub inline fn ldMatrixX2Trans(u32_idx: u32) LdMatrix2", .doc = "Executes transposed warp-collective `ldmatrix.m8n8.x2.trans` from shared memory." },
-};
-
-const gpu_push_root_type_members = [_]StdZestEntry{
-    .{ .label = "field", .kind = .function, .universe = .value, .detail = "pub inline fn field(comptime field_name: []const u8) @FieldType(T, field_name)", .signature = "pub inline fn field(comptime field_name: []const u8) @FieldType(T, field_name)", .doc = "Reads a push-constant field safely without exposing `addrspace(.push_constant)` pointers." },
+const gpu_target_kind_type_members = [_]StdZestEntry{
+    .{ .label = "ptx", .kind = .constant, .universe = .value, .detail = "TargetKind = 0", .signature = "ptx = 0", .doc = "NVIDIA PTX accelerator target (`ZACC` v1)." },
+    .{ .label = "amdgcn", .kind = .constant, .universe = .value, .detail = "TargetKind = 1", .signature = "amdgcn = 1", .doc = "AMD AMDGCN accelerator target (`ZACC` v1)." },
+    .{ .label = "msl", .kind = .constant, .universe = .value, .detail = "TargetKind = 2", .signature = "msl = 2", .doc = "Apple Metal MSL accelerator target (`ZACC` v1)." },
+    .{ .label = "spirv", .kind = .constant, .universe = .value, .detail = "TargetKind = 3", .signature = "spirv = 3", .doc = "Khronos SPIR-V accelerator target (`ZACC` v1)." },
+    .{ .label = "tpu", .kind = .constant, .universe = .value, .detail = "TargetKind = 4", .signature = "tpu = 4", .doc = "TPU accelerator target (`ZACC` v1)." },
 };
 
 const pprof_cpu_profile_type_members = [_]StdZestEntry{
@@ -5719,10 +4978,6 @@ fn stdZestNsEntries(ns: StdZestNs) []const StdZestEntry {
         .std_root => &.{},
         .zest => &std_zest_members,
         .gpu => &std_zest_gpu_members,
-        .gpu_kernel => &std_zest_gpu_kernel_members,
-        .gpu_dispatch => &std_zest_gpu_dispatch_members,
-        .gpu_intrinsics => &std_zest_gpu_intrinsics_members,
-        .gpu_sim_gpu => &std_zest_gpu_sim_gpu_members,
         .pprof => &std_zest_pprof_members,
         .pod => &std_zest_pod_members,
     };
@@ -5753,15 +5008,7 @@ fn stdZestTypeEntries(ty: StdZestType) []const StdZestEntry {
         .channel => &channel_type_members,
         .mutex => &mutex_type_members,
         .async_mutex => &async_mutex_type_members,
-        .gpu_device => &gpu_device_type_members,
-        .gpu_buffer => &gpu_buffer_type_members,
-        .gpu_device_ptr => &gpu_device_ptr_type_members,
-        .gpu_arena => &gpu_arena_type_members,
-        .gpu_cmd_buf => &gpu_cmd_buf_type_members,
-        .gpu_global_slice => &gpu_global_slice_type_members,
-        .gpu_const_global_slice => &gpu_const_global_slice_type_members,
-        .gpu_shared_buf => &gpu_shared_buf_type_members,
-        .gpu_push_root => &gpu_push_root_type_members,
+        .gpu_target_kind => &gpu_target_kind_type_members,
         .pprof_cpu_profile => &pprof_cpu_profile_type_members,
         .pprof_alloc_profiler => &pprof_alloc_profiler_type_members,
         .pprof_profile => &pprof_profile_type_members,
@@ -5835,34 +5082,9 @@ fn stepStdZestTarget(cur: StdZestTarget, seg: []const u8) ?StdZestTarget {
                 .{ .type_ref = .async_mutex }
             else
                 null,
-            .gpu => if (mem.eql(u8, seg, "kernel"))
-                .{ .ns = .gpu_kernel }
-            else if (mem.eql(u8, seg, "intrinsics"))
-                .{ .ns = .gpu_intrinsics }
-            else if (mem.eql(u8, seg, "sim_gpu"))
-                .{ .ns = .gpu_sim_gpu }
-            else if (mem.eql(u8, seg, "Device"))
-                .{ .type_ref = .gpu_device }
-            else if (mem.eql(u8, seg, "Buffer") or mem.eql(u8, seg, "GpuBuffer"))
-                .{ .type_ref = .gpu_buffer }
-            else if (mem.eql(u8, seg, "DevicePtr"))
-                .{ .type_ref = .gpu_device_ptr }
-            else if (mem.eql(u8, seg, "Arena") or mem.eql(u8, seg, "GpuArena"))
-                .{ .type_ref = .gpu_arena }
-            else if (mem.eql(u8, seg, "CmdBuf"))
-                .{ .type_ref = .gpu_cmd_buf }
-            else
-                null,
-            .gpu_kernel => if (mem.eql(u8, seg, "Dispatch"))
-                .{ .ns = .gpu_dispatch }
-            else if (mem.eql(u8, seg, "GlobalSlice"))
-                .{ .type_ref = .gpu_global_slice }
-            else if (mem.eql(u8, seg, "ConstGlobalSlice"))
-                .{ .type_ref = .gpu_const_global_slice }
-            else if (mem.eql(u8, seg, "SharedBuf"))
-                .{ .type_ref = .gpu_shared_buf }
-            else if (mem.eql(u8, seg, "PushRoot"))
-                .{ .type_ref = .gpu_push_root }
+            // Open-Core `std.zest.gpu` only exposes the seam stub; `TargetKind` has enum variants.
+            .gpu => if (mem.eql(u8, seg, "TargetKind"))
+                .{ .type_ref = .gpu_target_kind }
             else
                 null,
             .pprof => if (mem.eql(u8, seg, "CpuProfile"))
@@ -5875,7 +5097,7 @@ fn stepStdZestTarget(cur: StdZestTarget, seg: []const u8) ?StdZestTarget {
                 .{ .type_ref = .pprof_profile_builder }
             else
                 null,
-            .gpu_dispatch, .gpu_intrinsics, .gpu_sim_gpu, .pod => null,
+            .pod => null,
         },
         .type_ref, .instance, .shadowed_user => null,
     };
@@ -5890,8 +5112,6 @@ fn isStdZestGenericTypeCtor(name: []const u8) bool {
         "RefCell",     "OwnedSlice",       "SlotMap",   "Handle",
         "Pool",        "PoolHandle",       "OutSlice",  "BoundedArray",
         "Mutex",       "Future",           "Channel",   "AsyncMutex",
-        "Buffer",      "GpuBuffer",        "DevicePtr", "ArenaSlice",
-        "GlobalSlice", "ConstGlobalSlice", "SharedBuf", "PushRoot",
     };
     for (ctors) |c| {
         if (mem.eql(u8, name, c)) return true;
@@ -6774,9 +5994,9 @@ fn stripTypeOrExprPrefixes(raw: []const u8) []const u8 {
 /// namespace, type reference, runtime instance, or `.shadowed_user`.
 ///
 /// Why/how: Bounded recursion (`depth <= 8`) follows local/top-level aliases
-/// (`const gpu = std.zest.gpu;`, `const kernel = gpu.kernel;`, `const Dispatch = kernel.Dispatch;`)
-/// and constructor/typed bindings (`var a = std.zest.Arena.init(alloc);`,
-/// `g: std.zest.gpu.kernel.GlobalSlice(f32)`), while returning `.shadowed_user`
+/// (`const gpu = std.zest.gpu;`, `const TK = gpu.TargetKind;`)
+/// and constructor/typed bindings (`var a = std.zest.Arena.init(alloc);`),
+/// while returning `.shadowed_user`
 /// whenever the root identifier is bound to a non-`std.zest.*` user declaration.
 fn resolveStdZestChain(
     tree: *const Ast,
@@ -6879,9 +6099,6 @@ fn resolveBindingSnippetTarget(
                 const method = mem.trim(u8, callee[dot + 1 ..], " \t");
                 const is_ctor = mem.eql(u8, method, "init") or
                     mem.eql(u8, method, "initWithCapacity") or
-                    mem.eql(u8, method, "initSim") or
-                    mem.eql(u8, method, "initVulkan") or
-                    mem.eql(u8, method, "initAlloc") or
                     mem.eql(u8, method, "start") or
                     mem.eql(u8, method, "dupe") or
                     mem.eql(u8, method, "fromArrayList") or
@@ -6901,7 +6118,7 @@ fn resolveBindingSnippetTarget(
         }
     }
 
-    // 3. Direct namespace or type alias (`const gpu = std.zest.gpu;`, `const Tile = kernel.SharedBuf(...);`).
+    // 3. Direct namespace or type alias (`const gpu = std.zest.gpu;`, `const TK = gpu.TargetKind;`).
     if (resolveStdZestChainDepth(tree, source, cleaned, cursor_offset, depth)) |t| {
         return t;
     }
@@ -10240,11 +9457,10 @@ fn unwindDelimStack(stack: *std.ArrayList(OpenDelim), kind: @FieldType(OpenDelim
     }
 }
 
-/// Curated signature record for Core `.zest` standard library and GPU kernel APIs.
+/// Curated signature record for Core `.zest` standard library and `std.zest.gpu` seam APIs.
 const CuratedSignature = struct {
-    /// Enclosing type/namespace name (e.g. `"Box"`, `"SlotMap"`, `"kernel"`), or
-    /// `null` for bare/top-level GPU intrinsics exposed via `Dispatch` / `intrinsics`.
-    owner_type: ?[]const u8,
+    /// Enclosing type/namespace name (e.g. `"Box"`, `"SlotMap"`, `"gpu"`).
+    owner_type: []const u8,
     method: []const u8,
     label: []const u8,
     documentation: []const u8,
@@ -10485,189 +9701,24 @@ const curated_zest_signatures = [_]CuratedSignature{
         .documentation = "Returns a non-dereferenceable `Identity` token for a single pointer or Core `.zest` interface.",
         .params = &.{"val: anytype"},
     },
-    // std.zest.gpu & std.zest.gpu.kernel / intrinsics / Dispatch
+    // Open-Core `std.zest.gpu` seam stub (`lib/std/zest/gpu.zig`); GPU/accelerator APIs
+    // live in the external `zest-accel` plugin over `ZACC`/`ZACR` v1.
     .{
         .owner_type = "gpu",
-        .method = "DevicePtr",
-        .label = "pub fn DevicePtr(comptime T: type) type",
-        .documentation = "Strongly typed 64-bit GPU virtual address (`PhysicalStorageBuffer64` pointer).",
-        .params = &.{"comptime T: type"},
-    },
-    .{
-        .owner_type = "gpu",
-        .method = "Buffer",
-        .label = "pub fn Buffer(comptime T: type) type",
-        .documentation = "Affine owner for a GPU buffer allocation exposing its device pointer and optional host mapping.",
-        .params = &.{"comptime T: type"},
-    },
-    .{
-        .owner_type = "SimGpu",
-        .method = "init",
-        .label = "pub fn SimGpu.init(allocator: std.mem.Allocator, opts: Options) !SimGpu",
-        .documentation = "Initializes a deterministic CPU GPU compute simulator with race and barrier hazard checks.",
-        .params = &.{ "allocator: std.mem.Allocator", "opts: Options" },
-    },
-    .{
-        .owner_type = "kernel",
-        .method = "GlobalSlice",
-        .label = "pub fn GlobalSlice(comptime T: type) type",
-        .documentation = "Mutable GPU global-memory slice descriptor for Core .zest kernels.",
-        .params = &.{"comptime T: type"},
-    },
-    .{
-        .owner_type = "kernel",
-        .method = "ConstGlobalSlice",
-        .label = "pub fn ConstGlobalSlice(comptime T: type) type",
-        .documentation = "Read-only GPU global-memory slice descriptor for Core .zest kernels.",
-        .params = &.{"comptime T: type"},
-    },
-    .{
-        .owner_type = "kernel",
-        .method = "SharedBuf",
-        .label = "pub fn SharedBuf(comptime T: type, comptime N: u32, comptime name: []const u8) type",
-        .documentation = "Workgroup-shared (LDS/shared) GPU tile buffer descriptor.",
-        .params = &.{ "comptime T: type", "comptime N: u32", "comptime name: []const u8" },
-    },
-    .{
-        .owner_type = "kernel",
-        .method = "PushRoot",
-        .label = "pub fn PushRoot(comptime T: type, comptime name: []const u8) type",
-        .documentation = "GPU push-constant root parameter descriptor.",
-        .params = &.{ "comptime T: type", "comptime name: []const u8" },
-    },
-    .{
-        .owner_type = "GlobalSlice",
-        .method = "load",
-        .label = "pub inline fn GlobalSlice(T).load(self: Self, idx: u32) T",
-        .documentation = "Loads element `idx` from global device memory (`PhysicalStorageBuffer64`).",
-        .params = &.{ "self: Self", "idx: u32" },
-        .has_self = true,
-    },
-    .{
-        .owner_type = "GlobalSlice",
-        .method = "store",
-        .label = "pub inline fn GlobalSlice(T).store(self: Self, idx: u32, val: T) void",
-        .documentation = "Stores `val` into element `idx` of global device memory (`PhysicalStorageBuffer64`).",
-        .params = &.{ "self: Self", "idx: u32", "val: T" },
-        .has_self = true,
-    },
-    .{
-        .owner_type = "GlobalSlice",
-        .method = "atomicAdd",
-        .label = "pub inline fn GlobalSlice(T).atomicAdd(self: Self, idx: u32, val: T) T",
-        .documentation = "Atomically adds `val` to global element `idx` (`u32`/`u64`) and returns the previous value.",
-        .params = &.{ "self: Self", "idx: u32", "val: T" },
-        .has_self = true,
-    },
-    .{
-        .owner_type = "GlobalSlice",
-        .method = "atomicMax",
-        .label = "pub inline fn GlobalSlice(T).atomicMax(self: Self, idx: u32, val: T) T",
-        .documentation = "Atomically computes unsigned max at global element `idx` (`u32`/`u64`) and returns the previous value.",
-        .params = &.{ "self: Self", "idx: u32", "val: T" },
-        .has_self = true,
-    },
-    .{
-        .owner_type = "GlobalSlice",
-        .method = "atomicMin",
-        .label = "pub inline fn GlobalSlice(T).atomicMin(self: Self, idx: u32, val: T) T",
-        .documentation = "Atomically computes unsigned min at global element `idx` (`u32`/`u64`) and returns the previous value.",
-        .params = &.{ "self: Self", "idx: u32", "val: T" },
-        .has_self = true,
-    },
-    .{
-        .owner_type = "ConstGlobalSlice",
-        .method = "load",
-        .label = "pub inline fn ConstGlobalSlice(T).load(self: Self, idx: u32) T",
-        .documentation = "Loads element `idx` from read-only global device memory (`PhysicalStorageBuffer64`).",
-        .params = &.{ "self: Self", "idx: u32" },
-        .has_self = true,
-    },
-    .{
-        .owner_type = null,
-        .method = "barrierWorkgroup",
-        .label = "pub inline fn barrierWorkgroup() void",
-        .documentation = "Synchronizes execution and workgroup-shared memory across all invocations in the workgroup.",
+        .method = "requireAvailable",
+        .label = "pub fn requireAvailable() Error!void",
+        .documentation = "Returns `error.AccelPluginNotInstalled` when the external `zest-accel` plugin is absent.",
         .params = &.{},
-    },
-    .{
-        .owner_type = null,
-        .method = "barrierSubgroup",
-        .label = "pub inline fn barrierSubgroup() void",
-        .documentation = "Synchronizes execution and subgroup memory across all invocations in the subgroup.",
-        .params = &.{},
-    },
-    .{
-        .owner_type = null,
-        .method = "subgroupAdd",
-        .label = "pub inline fn subgroupAdd(x: f32) f32",
-        .documentation = "Reduces `x` via floating-point sum across all active lanes in the current subgroup.",
-        .params = &.{"x: f32"},
-    },
-    .{
-        .owner_type = null,
-        .method = "subgroupMax",
-        .label = "pub inline fn subgroupMax(x: f32) f32",
-        .documentation = "Reduces `x` via floating-point maximum across all active lanes in the current subgroup.",
-        .params = &.{"x: f32"},
-    },
-    .{
-        .owner_type = null,
-        .method = "quadAdd",
-        .label = "pub inline fn quadAdd(x: f32) f32",
-        .documentation = "Reduces `x` via floating-point sum across the caller's 4-lane MMA quad.",
-        .params = &.{"x: f32"},
-    },
-    .{
-        .owner_type = null,
-        .method = "quadMax",
-        .label = "pub inline fn quadMax(x: f32) f32",
-        .documentation = "Reduces `x` via floating-point maximum across the caller's 4-lane MMA quad.",
-        .params = &.{"x: f32"},
-    },
-    .{
-        .owner_type = null,
-        .method = "laneId",
-        .label = "pub inline fn laneId() u32",
-        .documentation = "Returns the caller's lane index (`0..subgroupSize()-1`) within the current subgroup.",
-        .params = &.{},
-    },
-    .{
-        .owner_type = null,
-        .method = "f16ToF32",
-        .label = "pub inline fn f16ToF32(bits: u32) f32",
-        .documentation = "Converts IEEE-754 binary16 in the low 16 bits of `bits` to `f32`.",
-        .params = &.{"bits: u32"},
-    },
-    .{
-        .owner_type = null,
-        .method = "packF16x2",
-        .label = "pub inline fn packF16x2(lo: f32, hi: f32) u32",
-        .documentation = "Packs two `f32` scalars `(lo, hi)` into one IEEE-754 `f16x2` (`u32`).",
-        .params = &.{ "lo: f32", "hi: f32" },
     },
 };
 
-/// Looks up a curated `std.zest.*` / `std.zest.gpu.*` signature by optional owner
-/// type/namespace name and method/function name. Bare entries (`owner_type == null`)
-/// only match bare calls or explicit `gpu`/`kernel`/`intrinsics`/`Dispatch`/`zest`
-/// namespaces so arbitrary user structs never inherit GPU intrinsic signatures.
-fn lookupCuratedSignature(owner_type: ?[]const u8, method: []const u8) ?*const CuratedSignature {
-    if (owner_type) |ot| {
-        for (&curated_zest_signatures) |*entry| {
-            if (entry.owner_type) |eot| {
-                if (mem.eql(u8, eot, ot) and mem.eql(u8, entry.method, method)) return entry;
-            }
-        }
-        const allow_bare_ns = mem.eql(u8, ot, "kernel") or
-            mem.eql(u8, ot, "gpu") or
-            mem.eql(u8, ot, "intrinsics") or
-            mem.eql(u8, ot, "Dispatch") or
-            mem.eql(u8, ot, "zest");
-        if (!allow_bare_ns) return null;
-    }
+/// Looks up a curated `std.zest.*` signature by enclosing type/namespace name
+/// and method/function name.
+fn lookupCuratedSignature(owner_type: []const u8, method: []const u8) ?*const CuratedSignature {
     for (&curated_zest_signatures) |*entry| {
-        if (entry.owner_type == null and mem.eql(u8, entry.method, method)) return entry;
+        if (mem.eql(u8, entry.owner_type, owner_type) and mem.eql(u8, entry.method, method)) {
+            return entry;
+        }
     }
     return null;
 }
@@ -11430,10 +10481,8 @@ const ZestNsKind = enum(u8) {
     none,
     std_root,
     zest,
+    /// Open-Core seam stub (`lib/std/zest/gpu.zig`); GPU backends live in `zest-accel`.
     gpu,
-    kernel,
-    intrinsics,
-    dispatch,
 };
 
 /// Per-token classification override stored in a flat array indexed by `Ast.TokenIndex`
@@ -11503,42 +10552,24 @@ fn stepZestNs(ns: ZestNsKind, seg: []const u8) ZestNsKind {
     return switch (ns) {
         .std_root => if (mem.eql(u8, seg, "zest")) .zest else .none,
         .zest => if (mem.eql(u8, seg, "gpu")) .gpu else .none,
-        .gpu => if (mem.eql(u8, seg, "kernel"))
-            .kernel
-        else if (mem.eql(u8, seg, "intrinsics"))
-            .intrinsics
-        else if (mem.eql(u8, seg, "Dispatch"))
-            .dispatch
-        else
-            .none,
-        .kernel => if (mem.eql(u8, seg, "Dispatch"))
-            .dispatch
-        else if (mem.eql(u8, seg, "intrinsics"))
-            .intrinsics
-        else
-            .none,
-        .intrinsics, .dispatch, .none => .none,
+        .gpu, .none => .none,
     };
 }
 
 /// Maps an undeclared canonical `std.zest.*` namespace identifier (`std`,
-/// `zest`, `gpu`, `kernel`, `intrinsics`, `Dispatch`) to its `ZestNsKind` for
-/// partial-snippet fallback. Returns `.none` for any other identifier.
+/// `zest`, `gpu`) to its `ZestNsKind` for partial-snippet fallback. Returns
+/// `.none` for any other identifier.
 fn canonicalZestNsKind(name: []const u8) ZestNsKind {
     if (mem.eql(u8, name, "std")) return .std_root;
     if (mem.eql(u8, name, "zest")) return .zest;
     if (mem.eql(u8, name, "gpu")) return .gpu;
-    if (mem.eql(u8, name, "kernel")) return .kernel;
-    if (mem.eql(u8, name, "intrinsics")) return .intrinsics;
-    if (mem.eql(u8, name, "Dispatch")) return .dispatch;
     return .none;
 }
 
 /// Classifies the leaf segment `leaf` accessed under a resolved `std.zest.*`
 /// namespace `ns` for a `const` alias binding (`const Alias = ...`).
-/// Namespace leaves (`zest`, `gpu`, `kernel`, `intrinsics`, `Dispatch`) are
-/// checked before symbol leaves so `const Dispatch = kernel.Dispatch;` stays a
-/// `.namespace` and enables `Dispatch.barrierWorkgroup()` highlighting.
+/// Namespace leaves (`zest`, `gpu`) are checked before symbol leaves so aliases
+/// preserve namespace propagation.
 fn classifyZestAliasLeaf(ns: ZestNsKind, leaf: []const u8) ?SemanticSymInfo {
     const next_ns = stepZestNs(ns, leaf);
     if (next_ns != .none) {
@@ -11557,11 +10588,9 @@ fn classifyZestAliasLeaf(ns: ZestNsKind, leaf: []const u8) ?SemanticSymInfo {
             .{ .ty = .owner, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.owner }
         else if (isZestViewTypeName(leaf))
             .{ .ty = .view, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.view }
-        else if (isZestGpuSymbolName(leaf))
-            .{ .ty = .gpu, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.gpu }
         else
             null,
-        .gpu, .kernel, .intrinsics, .dispatch => if (isZestGpuSymbolName(leaf))
+        .gpu => if (isZestGpuMemberName(leaf))
             .{ .ty = .gpu, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.gpu }
         else
             null,
@@ -11597,12 +10626,9 @@ fn classifyZestAliasInit(
         const leaf = rev[0];
         const maybe_zest_leaf = mem.eql(u8, leaf, "zest") or
             mem.eql(u8, leaf, "gpu") or
-            mem.eql(u8, leaf, "kernel") or
-            mem.eql(u8, leaf, "intrinsics") or
-            mem.eql(u8, leaf, "Dispatch") or
             isZestOwnerTypeName(leaf) or
             isZestViewTypeName(leaf) or
-            isZestGpuSymbolName(leaf);
+            isZestGpuMemberName(leaf);
         if (!maybe_zest_leaf) return null;
     }
 
@@ -11659,8 +10685,8 @@ fn classifyZestAliasInit(
 
 /// Resolves whether the token `base_tok` immediately preceding `.ident` evaluates
 /// to `std` or a `std.zest.*` namespace in O(1) bounded steps (`max_member_chain_depth`).
-/// Respects local and top-level shadowing so `obj.zest.Box`, `other.gpu.Buffer`,
-/// and `const Dispatch = struct {}; Dispatch.laneId()` all return `.none`.
+/// Respects local and top-level shadowing so `obj.zest.Box` and `other.gpu.TargetKind`
+/// return `.none`.
 fn resolveZestNsAtToken(
     tree: *const Ast,
     base_tok: Ast.TokenIndex,
@@ -11751,35 +10777,18 @@ fn isZestViewTypeName(ident: []const u8) bool {
     return false;
 }
 
-/// Returns true if `ident` is a real Core `.zest` GPU kernel type or intrinsic
-/// symbol from `lib/std/zest/gpu.zig`, `gpu/kernel.zig`, or `gpu/intrinsics.zig`.
-fn isZestGpuSymbolName(ident: []const u8) bool {
+/// Returns true if `ident` is one of the 6 public declarations exported by the
+/// Open-Core `lib/std/zest/gpu.zig` seam stub. Callers must only check this when
+/// qualified under `std.zest.gpu` so common names like `Error` or `available`
+/// never misclassify bare user identifiers.
+fn isZestGpuMemberName(ident: []const u8) bool {
     const names = [_][]const u8{
-        "GlobalSlice",
-        "ConstGlobalSlice",
-        "SharedBuf",
-        "PushRoot",
-        "Dispatch",
-        "DevicePtr",
-        "Buffer",
-        "SimGpu",
-        "barrierWorkgroup",
-        "barrierSubgroup",
-        "subgroupAdd",
-        "subgroupMax",
-        "quadAdd",
-        "quadMax",
-        "laneId",
-        "subgroupId",
-        "numSubgroups",
-        "subgroupSize",
-        "f16ToF32",
-        "f16ToF32U16",
-        "packF16x2",
-        "mmaM16N8K16F16",
-        "mmaM16N8K16F16F32",
-        "cpAsyncCommit",
-        "cpAsyncWaitGroup",
+        "available",
+        "accel_abi_version",
+        "Error",
+        "not_installed_message",
+        "TargetKind",
+        "requireAvailable",
     };
     for (names) |n| {
         if (mem.eql(u8, ident, n)) return true;
@@ -11875,7 +10884,6 @@ fn zestBindingModifierFromNode(
                     .owner => SemanticTokenModifier.owner,
                     .view => SemanticTokenModifier.view,
                     .gpu => SemanticTokenModifier.gpu,
-                    .namespace => if (sym.zest_ns == .dispatch) SemanticTokenModifier.gpu else 0,
                     else => 0,
                 };
             }
@@ -11884,7 +10892,6 @@ fn zestBindingModifierFromNode(
 
         if (isZestOwnerTypeName(root_name)) return SemanticTokenModifier.owner;
         if (isZestViewTypeName(root_name)) return SemanticTokenModifier.view;
-        if (isZestGpuSymbolName(root_name)) return SemanticTokenModifier.gpu;
         return 0;
     }
 
@@ -11924,11 +10931,9 @@ fn zestBindingModifierFromNode(
             SemanticTokenModifier.owner
         else if (isZestViewTypeName(leaf))
             SemanticTokenModifier.view
-        else if (isZestGpuSymbolName(leaf))
-            SemanticTokenModifier.gpu
         else
             0,
-        .gpu, .kernel, .intrinsics, .dispatch => if (isZestGpuSymbolName(leaf))
+        .gpu => if (isZestGpuMemberName(leaf))
             SemanticTokenModifier.gpu
         else
             0,
@@ -13012,9 +12017,9 @@ pub fn collectSemanticTokens(gpa: Allocator, source: [:0]const u8, is_zest: bool
 ///
 /// Precedence (why):
 /// 1. `prev_is_dot` member accesses FIRST so enum literals (`.void`, `.bool`, `.null`)
-///    and field/method accesses (`node.type`, `obj.Buffer`, `my_obj.laneId()`) are never
+///    and field/method accesses (`node.type`, `obj.TargetKind`) are never
 ///    shadowed by keywords, primitive types, or `std.zest.*` names; only known namespace
-///    qualifiers (`std.zest`, `zest.*`, `gpu.*`, `kernel.*`, `intrinsics.*`, `Dispatch.*`)
+///    qualifiers (`std.zest`, `zest.*`, `gpu.*`)
 ///    that aren't shadowed by a non-namespace symbol trigger Core `.zest` classification.
 /// 2. Bare identifiers check `top_syms` BEFORE `std.zest.*` / primitive types so user
 ///    declarations like `const Box: u32 = 1;` always win over stdlib names.
@@ -13062,18 +12067,9 @@ fn classifySemanticIdentifier(
                         if (isZestViewTypeName(ident)) {
                             return .{ .ty = .view, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.view };
                         }
-                        if (isZestGpuSymbolName(ident)) {
-                            return .{ .ty = .gpu, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.gpu };
-                        }
                     },
-                    .gpu, .kernel, .intrinsics, .dispatch => {
-                        if (stepZestNs(base_ns, ident) != .none and !mem.eql(u8, ident, "Dispatch")) {
-                            return .{
-                                .ty = .namespace,
-                                .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.gpu,
-                            };
-                        }
-                        if (isZestGpuSymbolName(ident)) {
+                    .gpu => {
+                        if (isZestGpuMemberName(ident)) {
                             return .{ .ty = .gpu, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.gpu };
                         }
                     },
@@ -13115,15 +12111,12 @@ fn classifySemanticIdentifier(
         return info;
     }
 
-    // 3. Core .zest Owner, View, and GPU types/intrinsics (bare imported aliases).
+    // 3. Core .zest Owner and View types (bare imported aliases).
     if (isZestOwnerTypeName(ident)) {
         return .{ .ty = .owner, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.owner };
     }
     if (isZestViewTypeName(ident)) {
         return .{ .ty = .view, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.view };
-    }
-    if (isZestGpuSymbolName(ident)) {
-        return .{ .ty = .gpu, .mods = SemanticTokenModifier.default_library | SemanticTokenModifier.gpu };
     }
 
     // 4. Boolean / null / undefined literals, primitive types, `std`, and `_`.
@@ -15114,7 +14107,7 @@ pub const Server = struct {
 
             // 2a. Explicit `std.zest.*` / `std.zest.gpu.*` / `zest.*` curated signatures.
             if (mem.eql(u8, base_name, "std") or mem.eql(u8, base_name, "zest") or
-                mem.eql(u8, owner_seg, "kernel") or mem.eql(u8, owner_seg, "zest"))
+                mem.eql(u8, owner_seg, "zest"))
             {
                 if (lookupCuratedSignature(owner_seg, fn_name)) |cur| {
                     return try buildSignatureHelpFromCurated(self.gpa, cur, callee.comma_count, false);
@@ -15122,7 +14115,7 @@ pub const Server = struct {
             }
 
             // 2b. Cross-file `@import` alias (`const math = @import("math.zest"); math.add(...)`,
-            //     `const Greeter = math.Greeter; Greeter.greet(...)`, `const Dispatch = std.zest.gpu.kernel.Dispatch;`)
+            //     `const Greeter = math.Greeter; Greeter.greet(...)`, `const gpu = std.zest.gpu;`)
             //     or same-file container / type-alias static call (`Counter.add(...)`, `Alias.add(...)`).
             if (findBindingInitNode(&tree, base_name, callee.call_offset)) |init_node| {
                 if (extractImportFromExpr(&tree, init_node)) |imp| {
@@ -15150,7 +14143,14 @@ pub const Server = struct {
                     switch (imp_chain.import) {
                         .external => |ext_name| {
                             if (mem.eql(u8, ext_name, "std") or mem.eql(u8, ext_name, "zest")) {
-                                if (lookupCuratedSignature(owner_seg, fn_name)) |cur| {
+                                // Map non-canonical aliases to their target stdlib segment so
+                                // `const g = std.zest.gpu; g.requireAvailable()` resolves `"gpu"`
+                                // and `const MyBox = std.zest.Box; MyBox(u32).init(...)` resolves `"Box"`.
+                                const resolved_owner = if (callee.len == 2 and imp_chain.len > 0)
+                                    imp_chain.members[imp_chain.len - 1]
+                                else
+                                    owner_seg;
+                                if (lookupCuratedSignature(resolved_owner, fn_name)) |cur| {
                                     return try buildSignatureHelpFromCurated(self.gpa, cur, callee.comma_count, false);
                                 }
                             }
@@ -15281,7 +14281,7 @@ pub const Server = struct {
                     return null;
                 }
 
-                // Curated `std.zest.*` instance method (`m.insert(...)` on `SlotMap`, `g.atomicAdd(...)` on `GlobalSlice`).
+                // Curated `std.zest.*` instance method (`m.insert(...)` on `SlotMap`).
                 if (lookupCuratedSignature(ty_last, fn_name)) |cur| {
                     return try buildSignatureHelpFromCurated(self.gpa, cur, callee.comma_count, true);
                 }
@@ -15289,10 +14289,17 @@ pub const Server = struct {
                 if (callee.len > 2) return null;
             }
 
-            // 2e. Direct curated fallback (`Box(u32).init(...)`, `Dispatch.barrierWorkgroup(...)`).
-            if (callee.len == 2) {
-                if (lookupCuratedSignature(owner_seg, fn_name)) |cur| {
-                    return try buildSignatureHelpFromCurated(self.gpa, cur, callee.comma_count, false);
+            // 2e. Direct curated fallback (`Box(u32).init(...)`, `gpu.requireAvailable(...)`)
+            //     for undeclared partial-snippet receivers only. Any local parameter, capture,
+            //     variable, typed binding, or top-level declaration named `base_name` shadows
+            //     the curated stdlib namespace so `fn f(gpu: anytype)` never inherits `std.zest.gpu`.
+            if (callee.len == 2 and type_chain.len == 0) {
+                const is_shadowed = resolveLocalWithScope(&tree, tree.rootDecls(), base_name, callee.call_offset) != null or
+                    findBindingInitNode(&tree, base_name, callee.call_offset) != null;
+                if (!is_shadowed) {
+                    if (lookupCuratedSignature(owner_seg, fn_name)) |cur| {
+                        return try buildSignatureHelpFromCurated(self.gpa, cur, callee.comma_count, false);
+                    }
                 }
             }
 
@@ -15307,7 +14314,7 @@ pub const Server = struct {
             return null;
         }
 
-        // 3. Bare function call (`compute(...)`, `inner(...)`, `barrierWorkgroup(...)`).
+        // 3. Bare function call (`compute(...)`, `inner(...)`).
         if (findBindingInitNode(&tree, fn_name, callee.call_offset)) |init_node| {
             if (resolveImportChainFromExpr(&tree, init_node, callee.call_offset)) |imp_chain| {
                 if (imp_chain.import == .relative and imp_chain.len > 0) {
@@ -15332,11 +14339,29 @@ pub const Server = struct {
             return try buildSignatureHelpFromProto(self.gpa, &tree, found, callee.comma_count, false);
         }
 
-        if (lookupCuratedSignature(null, fn_name)) |cur| {
-            return try buildSignatureHelpFromCurated(self.gpa, cur, callee.comma_count, false);
-        }
-
         return null;
+    }
+
+    /// Returns true if `path` equals `root` or lies strictly inside `root` on a
+    /// directory-separator boundary (so `/tmp/foo` never matches `/tmp/foobar`),
+    /// treating `/` and `\` equivalently so Windows `rootPath` (`C:\repo\ws`)
+    /// matches URI-derived forward-slash paths (`C:/repo/ws/src/main.zest`).
+    /// An empty `root` always returns `false` (never conflated with `/`).
+    fn isPathWithinOrEqual(path: []const u8, root: []const u8) bool {
+        if (root.len == 0) return false;
+        const isSep = struct {
+            fn f(c: u8) bool {
+                return c == '/' or c == '\\';
+            }
+        }.f;
+        const clean_root = mem.trimEnd(u8, root, "/\\");
+        if (clean_root.len == 0) return path.len > 0 and isSep(path[0]);
+        if (path.len < clean_root.len) return false;
+        for (clean_root, path[0..clean_root.len]) |rc, pc| {
+            if (isSep(rc) and isSep(pc)) continue;
+            if (rc != pc) return false;
+        }
+        return path.len == clean_root.len or isSep(path[clean_root.len]);
     }
 
     /// Searches all open documents plus a bounded workspace directory walk for symbols
@@ -15362,6 +14387,12 @@ pub const Server = struct {
             root_dirs.deinit(self.gpa);
         }
 
+        const norm_workspace_root: ?[]u8 = if (self.workspace_root_path) |wr|
+            try fs.path.resolve(self.gpa, &.{wr})
+        else
+            null;
+        defer if (norm_workspace_root) |nwr| self.gpa.free(nwr);
+
         if (self.workspace_root_path) |wr| {
             try appendUniqueRootDir(self.gpa, &root_dirs, wr);
         }
@@ -15375,12 +14406,14 @@ pub const Server = struct {
             if (try uriToPath(self.gpa, uri)) |raw_path| {
                 defer self.gpa.free(raw_path);
                 const norm_path = try fs.path.resolve(self.gpa, &.{raw_path});
-                if (!visited_paths.contains(norm_path)) {
+                const norm_key: []const u8 = if (visited_paths.getKey(norm_path)) |existing| blk: {
+                    self.gpa.free(norm_path);
+                    break :blk existing;
+                } else blk: {
                     errdefer self.gpa.free(norm_path);
                     try visited_paths.put(self.gpa, norm_path, {});
-                } else {
-                    self.gpa.free(norm_path);
-                }
+                    break :blk norm_path;
+                };
 
                 // Also canonicalize existing paths so symlinked disk paths don't duplicate open docs.
                 // Dupe as plain `[]u8` before inserting since `realPathFileAlloc` allocates `[:0]u8`.
@@ -15396,11 +14429,23 @@ pub const Server = struct {
                     else => {},
                 }
 
-                if (fs.path.dirname(raw_path)) |doc_dir| {
-                    const candidate_root = (try findNearestBuildZigDir(self.gpa, self.io, doc_dir)) orelse
-                        try self.gpa.dupe(u8, doc_dir);
-                    defer self.gpa.free(candidate_root);
-                    try appendUniqueRootDir(self.gpa, &root_dirs, candidate_root);
+                // Use the resolved `norm_key` (not `raw_path`) so `..` segments like
+                // `/tmp/ws/../outside/a.zest` cannot falsely pass `isPathWithinOrEqual`.
+                if (fs.path.dirname(norm_key)) |doc_dir| {
+                    // When the client explicitly initialized a workspace root and this resolved
+                    // document already lives inside it, do not walk upward for an ancestor
+                    // `build.zig` (which would escape an isolated workspace nested inside a
+                    // repo, e.g. a test tmpDir inside `.tmp/lsp-cache/`).
+                    const inside_workspace_root = if (norm_workspace_root) |nwr|
+                        isPathWithinOrEqual(doc_dir, nwr)
+                    else
+                        false;
+                    if (!inside_workspace_root) {
+                        const candidate_root = (try findNearestBuildZigDir(self.gpa, self.io, doc_dir)) orelse
+                            try self.gpa.dupe(u8, doc_dir);
+                        defer self.gpa.free(candidate_root);
+                        try appendUniqueRootDir(self.gpa, &root_dirs, candidate_root);
+                    }
                 }
             }
 
@@ -19410,7 +18455,7 @@ test "signatureHelp: cross-file @import and curated std.zest / std.zest.gpu sign
         \\    _ = try m.insert(alloc, 7);
         \\    var a = std.zest.Arena.init(alloc);
         \\    _ = std.zest.Cell(u32).init(9);
-        \\    _ = std.zest.gpu.kernel.SharedBuf(f32, 64, "tile");
+        \\    _ = std.zest.gpu.requireAvailable();
         \\    _ = b; _ = s; _ = a;
         \\}
         \\
@@ -19481,12 +18526,12 @@ test "signatureHelp: cross-file @import and curated std.zest / std.zest.gpu sign
         try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "Cell") != null);
     }
 
-    // Curated GPU `std.zest.gpu.kernel.SharedBuf(f32, 64, |"tile")` (line 12, col 47)
+    // Curated Open-Core `std.zest.gpu.requireAvailable(|)` (line 12, col 38)
     {
-        const help = (try server.signatureHelpAt(app_uri, .{ .line = 12, .character = 47 })).?;
+        const help = (try server.signatureHelpAt(app_uri, .{ .line = 12, .character = 38 })).?;
         defer help.deinit(gpa);
-        try std.testing.expectEqual(@as(?u32, 2), help.active_parameter);
-        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "SharedBuf") != null);
+        try std.testing.expectEqual(@as(?u32, null), help.active_parameter);
+        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "requireAvailable") != null);
     }
 }
 
@@ -19525,13 +18570,13 @@ test "semanticTokens/full: legend alignment, Core .zest types, monotonicity, and
         \\pub const Point = struct {
         \\    x: i32,
         \\};
-        \\pub fn demo(p: Point, out: OutSlice(u8), g: GlobalSlice(f32)) void {
+        \\pub fn demo(p: Point, out: OutSlice(u8), g: std.zest.gpu.TargetKind) void {
         \\    const imm: u32 = 42;
         \\    var mut_v: u32 = imm;
         \\    _ = std.zest.Box;
         \\    _ = std.zest.gpu;
-        \\    _ = Dispatch.f16ToF32;
-        \\    _ = Dispatch.barrierWorkgroup;
+        \\    _ = std.zest.gpu.available;
+        \\    _ = std.zest.gpu.requireAvailable;
         \\    _ = p.x;
         \\    _ = Color.red;
         \\    _ = out;
@@ -19641,11 +18686,11 @@ test "semanticTokens/full: legend alignment, Core .zest types, monotonicity, and
     const tok_prop = Helper.findAt(decoded.items, 8, 4).?;
     try std.testing.expectEqual(SemanticTokenType.property, tok_prop.ty);
 
-    // Line 10: `OutSlice` -> view + view mod, `GlobalSlice` -> gpu + gpu mod
+    // Line 10: `OutSlice` -> view + view mod, `TargetKind` -> gpu + gpu mod
     const tok_view = Helper.findAt(decoded.items, 10, 27).?;
     try std.testing.expectEqual(SemanticTokenType.view, tok_view.ty);
     try std.testing.expect((tok_view.mods & SemanticTokenModifier.view) != 0);
-    const tok_gpu_ty = Helper.findAt(decoded.items, 10, 44).?;
+    const tok_gpu_ty = Helper.findAt(decoded.items, 10, 57).?;
     try std.testing.expectEqual(SemanticTokenType.gpu, tok_gpu_ty.ty);
     try std.testing.expect((tok_gpu_ty.mods & SemanticTokenModifier.gpu) != 0);
 
@@ -19657,19 +18702,19 @@ test "semanticTokens/full: legend alignment, Core .zest types, monotonicity, and
     try std.testing.expectEqual(SemanticTokenType.variable, tok_mut.ty);
     try std.testing.expect((tok_mut.mods & SemanticTokenModifier.readonly) == 0);
 
-    // Line 13..16: `Box` -> owner + owner mod, `gpu` -> gpu + gpu mod, `Dispatch.f16ToF32` -> gpu, `Dispatch.barrierWorkgroup` -> gpu
+    // Line 13..16: `Box` -> owner, `gpu` -> gpu, `gpu.available` -> gpu, `gpu.requireAvailable` -> gpu
     const tok_box = Helper.findAt(decoded.items, 13, 17).?;
     try std.testing.expectEqual(SemanticTokenType.owner, tok_box.ty);
     try std.testing.expect((tok_box.mods & SemanticTokenModifier.owner) != 0);
     const tok_gpu = Helper.findAt(decoded.items, 14, 17).?;
     try std.testing.expectEqual(SemanticTokenType.gpu, tok_gpu.ty);
     try std.testing.expect((tok_gpu.mods & SemanticTokenModifier.gpu) != 0);
-    const tok_f16 = Helper.findAt(decoded.items, 15, 17).?;
-    try std.testing.expectEqual(SemanticTokenType.gpu, tok_f16.ty);
-    try std.testing.expect((tok_f16.mods & SemanticTokenModifier.gpu) != 0);
-    const tok_bar = Helper.findAt(decoded.items, 16, 17).?;
-    try std.testing.expectEqual(SemanticTokenType.gpu, tok_bar.ty);
-    try std.testing.expect((tok_bar.mods & SemanticTokenModifier.gpu) != 0);
+    const tok_avail = Helper.findAt(decoded.items, 15, 21).?;
+    try std.testing.expectEqual(SemanticTokenType.gpu, tok_avail.ty);
+    try std.testing.expect((tok_avail.mods & SemanticTokenModifier.gpu) != 0);
+    const tok_req = Helper.findAt(decoded.items, 16, 21).?;
+    try std.testing.expectEqual(SemanticTokenType.gpu, tok_req.ty);
+    try std.testing.expect((tok_req.mods & SemanticTokenModifier.gpu) != 0);
 
     // Line 17/18: `p.x` -> property, `Color.red` -> enum_member
     try std.testing.expectEqual(SemanticTokenType.property, Helper.findAt(decoded.items, 17, 10).?.ty);
@@ -19899,7 +18944,7 @@ test "edge cases: signatureHelp isolation, semanticTokens UTF-16/nested-scopes/.
     const io = std.testing.io;
 
     // 1. signatureHelp: typed receiver on struct A lacking `onlyB` must NOT fall back to struct B.onlyB
-    //    or bare GPU intrinsics.
+    //    or curated `std.zest.*` / `std.zest.gpu.*` signatures.
     {
         var server = Server.init(gpa, io, .{});
         defer server.deinit();
@@ -19911,12 +18956,14 @@ test "edge cases: signatureHelp isolation, semanticTokens UTF-16/nested-scopes/.
             \\};
             \\pub fn f(a: *A) void {
             \\    a.onlyB(1);
-            \\    a.subgroupAdd(1.0);
+            \\    a.requireAvailable();
+            \\    a.insert(1);
             \\}
             \\
         , 1);
         try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 5, .character = 12 })) == null);
-        try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 6, .character = 18 })) == null);
+        try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 6, .character = 23 })) == null);
+        try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 7, .character = 13 })) == null);
     }
 
     // 2. semanticTokens: UTF-16 column shift after emoji on same line, nested container param vs outer local,
@@ -20050,17 +19097,16 @@ test "regression R1-1 & R1-7a: curated std.zest / std.zest.gpu signatures & inli
     const uri = "file:///virtual/reg_curated.zest";
     const src =
         \\const std = @import("std");
-        \\const Dispatch = std.zest.gpu.kernel.Dispatch;
-        \\pub fn check(alloc: std.mem.Allocator, buf: []u8, g: std.zest.gpu.kernel.GlobalSlice(u32)) !void {
+        \\const gpu = std.zest.gpu;
+        \\pub fn check(alloc: std.mem.Allocator, buf: []u8) !void {
         \\    _ = try std.zest.Iocp.init(alloc, .{});
         \\    _ = try std.zest.Kqueue.init(alloc, .{});
         \\    _ = std.zest.SimIo.init(alloc, .{});
         \\    _ = std.zest.AllocBudget.init(alloc, .{});
         \\    _ = try std.zest.splitAt(u8, buf, 4);
-        \\    Dispatch.barrierWorkgroup();
-        \\    _ = Dispatch.f16ToF32(0);
-        \\    _ = Dispatch.packF16x2(1.0, 2.0);
-        \\    _ = g.atomicAdd(0, 1);
+        \\    _ = gpu.requireAvailable();
+        \\    _ = std.zest.gpu.requireAvailable();
+        \\    _ = std.zest.gpu.kernel.Dispatch.barrierWorkgroup();
         \\    _ = try @import("std").zest.Box(u32).init(alloc, 0);
         \\    _ = pkFmaF16(1, 2, 3);
         \\    _ = workgroupAtomicAdd(0, 1);
@@ -20115,49 +19161,72 @@ test "regression R1-1 & R1-7a: curated std.zest / std.zest.gpu signatures & inli
         try std.testing.expectEqualStrings("mid: usize", help.signatures[0].parameters[2].label);
     }
 
-    // Dispatch.barrierWorkgroup() -> zero params -> active_parameter == null
+    // Aliased Open-Core `gpu.requireAvailable()` -> zero params -> active_parameter == null
     {
-        const help = (try server.signatureHelpAt(uri, .{ .line = 8, .character = 30 })).?;
+        const help = (try server.signatureHelpAt(uri, .{ .line = 8, .character = 29 })).?;
         defer help.deinit(gpa);
-        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "barrierWorkgroup") != null);
+        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "requireAvailable") != null);
         try std.testing.expectEqual(@as(?u32, null), help.active_parameter);
     }
 
-    // Dispatch.f16ToF32(bits: u32)
+    // Qualified Open-Core `std.zest.gpu.requireAvailable()` -> zero params -> active_parameter == null
     {
-        const help = (try server.signatureHelpAt(uri, .{ .line = 9, .character = 26 })).?;
+        const help = (try server.signatureHelpAt(uri, .{ .line = 9, .character = 38 })).?;
         defer help.deinit(gpa);
-        try std.testing.expectEqual(@as(?u32, 0), help.active_parameter);
-        try std.testing.expectEqualStrings("bits: u32", help.signatures[0].parameters[0].label);
+        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "requireAvailable") != null);
+        try std.testing.expectEqual(@as(?u32, null), help.active_parameter);
     }
 
-    // Dispatch.packF16x2(lo: f32, hi: f32)
-    {
-        const help = (try server.signatureHelpAt(uri, .{ .line = 10, .character = 32 })).?;
-        defer help.deinit(gpa);
-        try std.testing.expectEqual(@as(?u32, 1), help.active_parameter);
-        try std.testing.expectEqualStrings("hi: f32", help.signatures[0].parameters[1].label);
-    }
-
-    // GlobalSlice.atomicAdd(self: Self, idx: u32, val: T) — instance call skips self -> arg 1 (`val`) is param 2
-    {
-        const help = (try server.signatureHelpAt(uri, .{ .line = 11, .character = 23 })).?;
-        defer help.deinit(gpa);
-        try std.testing.expectEqual(@as(?u32, 2), help.active_parameter);
-        try std.testing.expectEqualStrings("val: T", help.signatures[0].parameters[2].label);
-    }
+    // Stripped pre-split GPU intrinsic must NOT resolve!
+    try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 10, .character = 54 })) == null);
 
     // Minor 7a: Inline `@import("std").zest.Box(u32).init(alloc, |0)`
     {
-        const help = (try server.signatureHelpAt(uri, .{ .line = 12, .character = 53 })).?;
+        const help = (try server.signatureHelpAt(uri, .{ .line = 11, .character = 53 })).?;
         defer help.deinit(gpa);
         try std.testing.expectEqual(@as(?u32, 1), help.active_parameter);
         try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "Box") != null);
     }
 
     // Fabricated GPU intrinsics must NOT resolve!
-    try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 13, .character = 17 })) == null);
-    try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 14, .character = 27 })) == null);
+    try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 12, .character = 17 })) == null);
+    try std.testing.expect((try server.signatureHelpAt(uri, .{ .line = 13, .character = 27 })) == null);
+
+    // Non-canonical `std.zest.*` aliases MUST resolve curated signatures through the alias chain,
+    // and user-shadowed `gpu` parameters/locals MUST NOT inherit `std.zest.gpu.requireAvailable()`.
+    const alias_uri = "file:///virtual/reg_curated_alias.zest";
+    const alias_src =
+        \\const std = @import("std");
+        \\const g = std.zest.gpu;
+        \\const MyBox = std.zest.Box;
+        \\pub fn aliased(alloc: std.mem.Allocator) !void {
+        \\    _ = g.requireAvailable();
+        \\    _ = try MyBox(u32).init(alloc, 7);
+        \\}
+        \\pub fn shadowedParam(gpu: anytype) void {
+        \\    _ = gpu.requireAvailable();
+        \\}
+        \\pub fn shadowedLocal() void {
+        \\    const gpu: u32 = 1;
+        \\    _ = gpu.requireAvailable();
+        \\}
+        \\
+    ;
+    try server.putDocument(alias_uri, alias_src, 1);
+    {
+        const help = (try server.signatureHelpAt(alias_uri, .{ .line = 4, .character = 27 })).?;
+        defer help.deinit(gpa);
+        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "requireAvailable") != null);
+        try std.testing.expectEqual(@as(?u32, null), help.active_parameter);
+    }
+    {
+        const help = (try server.signatureHelpAt(alias_uri, .{ .line = 5, .character = 35 })).?;
+        defer help.deinit(gpa);
+        try std.testing.expect(mem.indexOf(u8, help.signatures[0].label, "Box") != null);
+        try std.testing.expectEqual(@as(?u32, 1), help.active_parameter);
+    }
+    try std.testing.expect((try server.signatureHelpAt(alias_uri, .{ .line = 8, .character = 29 })) == null);
+    try std.testing.expect((try server.signatureHelpAt(alias_uri, .{ .line = 12, .character = 29 })) == null);
 }
 
 test "regression R1-2: multi-segment member chains (w.inner.deinit, self.inner.add, a.b().c) & type-alias static calls" {
@@ -20338,7 +19407,7 @@ test "regression R1-4, R1-5, R1-6: semanticTokens precedence, block scoping, loc
         }
     };
 
-    // 1. Defect 4: precedence (`const Box: u32 = 1;`, `.void`, `.bool`, `.null`, `node.type`, `obj.Buffer`, `my_obj.laneId()`)
+    // 1. Defect 4: precedence (`const Box: u32 = 1;`, `.void`, `.bool`, `.null`, `node.type`, `obj.Box`, `obj.TargetKind`, `my_obj.requireAvailable()`)
     {
         const src =
             \\const Box: u32 = 1;
@@ -20353,8 +19422,9 @@ test "regression R1-4, R1-5, R1-6: semanticTokens precedence, block scoping, loc
             \\        else => {},
             \\    }
             \\    _ = node.type;
-            \\    _ = obj.Buffer;
-            \\    _ = my_obj.laneId();
+            \\    _ = obj.Box;
+            \\    _ = obj.TargetKind;
+            \\    _ = my_obj.requireAvailable();
             \\    return Box;
             \\}
             \\
@@ -20372,12 +19442,14 @@ test "regression R1-4, R1-5, R1-6: semanticTokens precedence, block scoping, loc
         try std.testing.expectEqual(SemanticTokenType.enum_member, Decode.at(toks, 8, 9).?.ty);
         // Line 11: `    _ = node.type;` -> `type` at col 13 is property, NOT type
         try std.testing.expectEqual(SemanticTokenType.property, Decode.at(toks, 11, 13).?.ty);
-        // Line 12: `    _ = obj.Buffer;` -> `Buffer` at col 12 is property, NOT gpu
+        // Line 12: `    _ = obj.Box;` -> `Box` at col 12 is property, NOT owner
         try std.testing.expectEqual(SemanticTokenType.property, Decode.at(toks, 12, 12).?.ty);
-        // Line 13: `    _ = my_obj.laneId();` -> `laneId` at col 15 is method, NOT gpu
-        try std.testing.expectEqual(SemanticTokenType.method, Decode.at(toks, 13, 15).?.ty);
-        // Line 14: `    return Box;` -> `Box` at col 11 is variable (user top_syms beats owner!), NOT owner
-        try std.testing.expectEqual(SemanticTokenType.variable, Decode.at(toks, 14, 11).?.ty);
+        // Line 13: `    _ = obj.TargetKind;` -> `TargetKind` at col 12 is property, NOT gpu
+        try std.testing.expectEqual(SemanticTokenType.property, Decode.at(toks, 13, 12).?.ty);
+        // Line 14: `    _ = my_obj.requireAvailable();` -> `requireAvailable` at col 15 is method, NOT gpu
+        try std.testing.expectEqual(SemanticTokenType.method, Decode.at(toks, 14, 15).?.ty);
+        // Line 15: `    return Box;` -> `Box` at col 11 is variable (user top_syms beats owner!), NOT owner
+        try std.testing.expectEqual(SemanticTokenType.variable, Decode.at(toks, 15, 11).?.ty);
     }
 
     // 2. Defect 5: block scoping (no backward leak, no sibling leak, local container type)
@@ -20486,18 +19558,17 @@ test "regression R2: semanticTokens std.zest.* namespace and symbol aliases (top
             \\const Box = std.zest.Box;
             \\const OutSlice = std.zest.OutSlice;
             \\const gpu = std.zest.gpu;
-            \\const kernel = std.zest.gpu.kernel;
-            \\const Dispatch = kernel.Dispatch;
-            \\const GlobalSlice = kernel.GlobalSlice;
+            \\const TargetKind = gpu.TargetKind;
+            \\const requireAvailable = gpu.requireAvailable;
             \\
-            \\pub fn useTopAliases(out: OutSlice(u8), g: GlobalSlice(f32)) void {
+            \\pub fn useTopAliases(out: OutSlice(u8), tk: TargetKind) void {
             \\    _ = Box(u32);
             \\    _ = zest.Box;
             \\    _ = out;
-            \\    _ = g;
-            \\    _ = gpu.Buffer;
-            \\    _ = kernel.GlobalSlice;
-            \\    Dispatch.barrierWorkgroup();
+            \\    _ = tk;
+            \\    _ = gpu.available;
+            \\    _ = gpu.TargetKind;
+            \\    _ = requireAvailable();
             \\}
             \\
             \\pub fn shadowedParam(zest: anytype) void {
@@ -20511,7 +19582,7 @@ test "regression R2: semanticTokens std.zest.* namespace and symbol aliases (top
         const toks = try Decode.all(gpa, data);
         defer gpa.free(toks);
 
-        // Declarations on lines 1..7
+        // Declarations on lines 1..6
         const decl_zest = Decode.at(toks, 1, 6).?;
         try std.testing.expectEqual(SemanticTokenType.namespace, decl_zest.ty);
         try std.testing.expect((decl_zest.mods & (SemanticTokenModifier.readonly | SemanticTokenModifier.default_library)) ==
@@ -20532,61 +19603,58 @@ test "regression R2: semanticTokens std.zest.* namespace and symbol aliases (top
         try std.testing.expect((decl_gpu.mods & (SemanticTokenModifier.readonly | SemanticTokenModifier.default_library | SemanticTokenModifier.gpu)) ==
             (SemanticTokenModifier.readonly | SemanticTokenModifier.default_library | SemanticTokenModifier.gpu));
 
-        const decl_kernel = Decode.at(toks, 5, 6).?;
-        try std.testing.expectEqual(SemanticTokenType.namespace, decl_kernel.ty);
-        try std.testing.expect((decl_kernel.mods & SemanticTokenModifier.gpu) != 0);
-
-        const decl_dispatch = Decode.at(toks, 6, 6).?;
-        try std.testing.expectEqual(SemanticTokenType.namespace, decl_dispatch.ty);
-        try std.testing.expect((decl_dispatch.mods & SemanticTokenModifier.gpu) != 0);
-
-        const decl_gslice = Decode.at(toks, 7, 6).?;
-        try std.testing.expectEqual(SemanticTokenType.gpu, decl_gslice.ty);
-        try std.testing.expect((decl_gslice.mods & (SemanticTokenModifier.default_library | SemanticTokenModifier.gpu)) ==
+        const decl_tk = Decode.at(toks, 5, 6).?;
+        try std.testing.expectEqual(SemanticTokenType.gpu, decl_tk.ty);
+        try std.testing.expect((decl_tk.mods & (SemanticTokenModifier.default_library | SemanticTokenModifier.gpu)) ==
             (SemanticTokenModifier.default_library | SemanticTokenModifier.gpu));
 
-        // Line 9: `pub fn useTopAliases(out: OutSlice(u8), g: GlobalSlice(f32)) void {`
-        // `OutSlice` at col 26 -> .view; `GlobalSlice` at col 43 -> .gpu
-        const use_out = Decode.at(toks, 9, 26).?;
+        const decl_req = Decode.at(toks, 6, 6).?;
+        try std.testing.expectEqual(SemanticTokenType.gpu, decl_req.ty);
+        try std.testing.expect((decl_req.mods & (SemanticTokenModifier.default_library | SemanticTokenModifier.gpu)) ==
+            (SemanticTokenModifier.default_library | SemanticTokenModifier.gpu));
+
+        // Line 8: `pub fn useTopAliases(out: OutSlice(u8), tk: TargetKind) void {`
+        // `OutSlice` at col 26 -> .view; `TargetKind` at col 44 -> .gpu
+        const use_out = Decode.at(toks, 8, 26).?;
         try std.testing.expectEqual(SemanticTokenType.view, use_out.ty);
         try std.testing.expect((use_out.mods & SemanticTokenModifier.view) != 0);
-        const use_gslice = Decode.at(toks, 9, 43).?;
-        try std.testing.expectEqual(SemanticTokenType.gpu, use_gslice.ty);
-        try std.testing.expect((use_gslice.mods & SemanticTokenModifier.gpu) != 0);
+        const use_tk = Decode.at(toks, 8, 44).?;
+        try std.testing.expectEqual(SemanticTokenType.gpu, use_tk.ty);
+        try std.testing.expect((use_tk.mods & SemanticTokenModifier.gpu) != 0);
 
-        // Line 10: `    _ = Box(u32);` -> `Box` at col 8 -> .owner
-        const use_box = Decode.at(toks, 10, 8).?;
+        // Line 9: `    _ = Box(u32);` -> `Box` at col 8 -> .owner
+        const use_box = Decode.at(toks, 9, 8).?;
         try std.testing.expectEqual(SemanticTokenType.owner, use_box.ty);
         try std.testing.expect((use_box.mods & SemanticTokenModifier.owner) != 0);
 
-        // Line 11: `    _ = zest.Box;` -> `Box` at col 13 -> .owner
-        const use_zest_box = Decode.at(toks, 11, 13).?;
+        // Line 10: `    _ = zest.Box;` -> `Box` at col 13 -> .owner
+        const use_zest_box = Decode.at(toks, 10, 13).?;
         try std.testing.expectEqual(SemanticTokenType.owner, use_zest_box.ty);
         try std.testing.expect((use_zest_box.mods & SemanticTokenModifier.owner) != 0);
 
-        // Line 14: `    _ = gpu.Buffer;` -> `Buffer` at col 12 -> .gpu
-        const use_gpu_buf = Decode.at(toks, 14, 12).?;
-        try std.testing.expectEqual(SemanticTokenType.gpu, use_gpu_buf.ty);
-        try std.testing.expect((use_gpu_buf.mods & SemanticTokenModifier.gpu) != 0);
+        // Line 13: `    _ = gpu.available;` -> `available` at col 12 -> .gpu
+        const use_gpu_avail = Decode.at(toks, 13, 12).?;
+        try std.testing.expectEqual(SemanticTokenType.gpu, use_gpu_avail.ty);
+        try std.testing.expect((use_gpu_avail.mods & SemanticTokenModifier.gpu) != 0);
 
-        // Line 15: `    _ = kernel.GlobalSlice;` -> `GlobalSlice` at col 15 -> .gpu
-        const use_kern_gs = Decode.at(toks, 15, 15).?;
-        try std.testing.expectEqual(SemanticTokenType.gpu, use_kern_gs.ty);
-        try std.testing.expect((use_kern_gs.mods & SemanticTokenModifier.gpu) != 0);
+        // Line 14: `    _ = gpu.TargetKind;` -> `TargetKind` at col 12 -> .gpu
+        const use_gpu_tk = Decode.at(toks, 14, 12).?;
+        try std.testing.expectEqual(SemanticTokenType.gpu, use_gpu_tk.ty);
+        try std.testing.expect((use_gpu_tk.mods & SemanticTokenModifier.gpu) != 0);
 
-        // Line 16: `    Dispatch.barrierWorkgroup();` -> `barrierWorkgroup` at col 13 -> .gpu
-        const use_disp_bar = Decode.at(toks, 16, 13).?;
-        try std.testing.expectEqual(SemanticTokenType.gpu, use_disp_bar.ty);
-        try std.testing.expect((use_disp_bar.mods & SemanticTokenModifier.gpu) != 0);
+        // Line 15: `    _ = requireAvailable();` -> `requireAvailable` at col 8 -> .gpu
+        const use_req = Decode.at(toks, 15, 8).?;
+        try std.testing.expectEqual(SemanticTokenType.gpu, use_req.ty);
+        try std.testing.expect((use_req.mods & SemanticTokenModifier.gpu) != 0);
 
-        // Line 20: `    const LocalAlias = zest.Box;` (zest shadowed by param!) -> `LocalAlias` at col 10 is .variable, `Box` at col 28 is .property
+        // Line 19: `    const LocalAlias = zest.Box;` (zest shadowed by param!) -> `LocalAlias` at col 10 is .variable, `Box` at col 28 is .property
         const zest_mod_mask = SemanticTokenModifier.owner | SemanticTokenModifier.view | SemanticTokenModifier.gpu;
-        const local_alias_decl = Decode.at(toks, 20, 10).?;
+        const local_alias_decl = Decode.at(toks, 19, 10).?;
         try std.testing.expectEqual(SemanticTokenType.variable, local_alias_decl.ty);
         try std.testing.expectEqual(@as(u32, 0), local_alias_decl.mods & zest_mod_mask);
-        try std.testing.expectEqual(SemanticTokenType.property, Decode.at(toks, 20, 28).?.ty);
-        // Line 21: `    _ = LocalAlias;` -> .variable (NOT .owner)
-        const local_alias_use = Decode.at(toks, 21, 8).?;
+        try std.testing.expectEqual(SemanticTokenType.property, Decode.at(toks, 19, 28).?.ty);
+        // Line 20: `    _ = LocalAlias;` -> .variable (NOT .owner)
+        const local_alias_use = Decode.at(toks, 20, 8).?;
         try std.testing.expectEqual(SemanticTokenType.variable, local_alias_use.ty);
         try std.testing.expectEqual(@as(u32, 0), local_alias_use.mods & zest_mod_mask);
     }
@@ -20603,13 +19671,11 @@ test "regression R2: semanticTokens std.zest.* namespace and symbol aliases (top
             \\    _ = OutSlice(u8);
             \\    if (cond) {
             \\        const g = z.gpu;
-            \\        const k = g.kernel;
-            \\        const D = k.Dispatch;
-            \\        const GS = k.GlobalSlice;
-            \\        _ = g.Buffer;
-            \\        _ = k.GlobalSlice;
-            \\        _ = GS(f32);
-            \\        D.barrierWorkgroup();
+            \\        const TK = g.TargetKind;
+            \\        _ = g.available;
+            \\        _ = g.TargetKind;
+            \\        _ = TK;
+            \\        _ = g.requireAvailable();
             \\    }
             \\}
             \\
@@ -20625,29 +19691,29 @@ test "regression R2: semanticTokens std.zest.* namespace and symbol aliases (top
         try std.testing.expectEqual(SemanticTokenType.owner, Decode.at(toks, 5, 10).?.ty);
         // Line 6: `    _ = OutSlice(u8);` -> col 8 .view
         try std.testing.expectEqual(SemanticTokenType.view, Decode.at(toks, 6, 8).?.ty);
-        // Line 12: `        _ = g.Buffer;` -> col 14 .gpu
-        try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 12, 14).?.ty);
-        // Line 13: `        _ = k.GlobalSlice;` -> col 14 .gpu
+        // Line 10: `        _ = g.available;` -> col 14 .gpu
+        try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 10, 14).?.ty);
+        // Line 11: `        _ = g.TargetKind;` -> col 14 .gpu
+        try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 11, 14).?.ty);
+        // Line 12: `        _ = TK;` -> col 12 .gpu
+        try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 12, 12).?.ty);
+        // Line 13: `        _ = g.requireAvailable();` -> col 14 .gpu
         try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 13, 14).?.ty);
-        // Line 14: `        _ = GS(f32);` -> col 12 .gpu
-        try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 14, 12).?.ty);
-        // Line 15: `        D.barrierWorkgroup();` -> col 10 .gpu
-        try std.testing.expectEqual(SemanticTokenType.gpu, Decode.at(toks, 15, 10).?.ty);
     }
 
     // 3. User-shadowing & non-std imports must NOT classify as Core .zest types/namespaces
     {
         const src =
             \\const Box: u32 = 1;
-            \\const Dispatch = struct {
-            \\    pub fn laneId() u32 { return 0; }
+            \\const TargetKind = struct {
+            \\    pub fn requireAvailable() u32 { return 0; }
             \\};
             \\const other = @import("other.zest");
             \\const FakeBox = other.Box;
             \\pub fn shadowed() u32 {
-            \\    _ = Dispatch.laneId();
+            \\    _ = TargetKind.requireAvailable();
             \\    _ = FakeBox;
-            \\    _ = other.gpu.Buffer;
+            \\    _ = other.gpu.TargetKind;
             \\    return Box;
             \\}
             \\
@@ -20662,13 +19728,13 @@ test "regression R2: semanticTokens std.zest.* namespace and symbol aliases (top
         const fake_box_decl = Decode.at(toks, 5, 6).?;
         try std.testing.expectEqual(SemanticTokenType.variable, fake_box_decl.ty);
         try std.testing.expectEqual(@as(u32, 0), fake_box_decl.mods & zest_mod_mask);
-        // Line 7: `    _ = Dispatch.laneId();` -> `laneId` at col 17 is .method (NOT .gpu)
-        try std.testing.expectEqual(SemanticTokenType.method, Decode.at(toks, 7, 17).?.ty);
+        // Line 7: `    _ = TargetKind.requireAvailable();` -> `requireAvailable` at col 19 is .method (NOT .gpu)
+        try std.testing.expectEqual(SemanticTokenType.method, Decode.at(toks, 7, 19).?.ty);
         // Line 8: `    _ = FakeBox;` -> `FakeBox` at col 8 is .variable (NOT .owner) with NO owner/view/gpu modifier
         const fake_box_use = Decode.at(toks, 8, 8).?;
         try std.testing.expectEqual(SemanticTokenType.variable, fake_box_use.ty);
         try std.testing.expectEqual(@as(u32, 0), fake_box_use.mods & zest_mod_mask);
-        // Line 9: `    _ = other.gpu.Buffer;` -> `Buffer` at col 18 is .property (NOT .gpu)
+        // Line 9: `    _ = other.gpu.TargetKind;` -> `TargetKind` at col 18 is .property (NOT .gpu)
         try std.testing.expectEqual(SemanticTokenType.property, Decode.at(toks, 9, 18).?.ty);
         // Line 10: `    return Box;` -> `Box` at col 11 is .variable (NOT .owner)
         try std.testing.expectEqual(SemanticTokenType.variable, Decode.at(toks, 10, 11).?.ty);
@@ -20719,15 +19785,15 @@ test "regression R3: semanticTokens binding modifiers respect shadowing and std.
     {
         const src =
             \\const Box: u32 = 1;
-            \\const Dispatch = struct {
-            \\    pub fn laneId() u32 { return 0; }
+            \\const TargetKind = struct {
+            \\    pub fn requireAvailable() u32 { return 0; }
             \\};
             \\const other = @import("other.zest");
             \\const FakeBox = other.Box;
-            \\pub fn shadowed(zest: anytype, d: Dispatch, comptime s: type, b2: s.Box) u32 {
+            \\pub fn shadowed(zest: anytype, d: TargetKind, comptime s: type, b2: s.Box) u32 {
             \\    const LocalAlias = zest.Box;
             \\    const x = Box;
-            \\    const id = Dispatch.laneId();
+            \\    const id = TargetKind.requireAvailable();
             \\    const fake_init = try other.Box(u32).init();
             \\    _ = LocalAlias;
             \\    _ = FakeBox;
@@ -20746,15 +19812,15 @@ test "regression R3: semanticTokens binding modifiers respect shadowing and std.
 
         // Line 5: `const FakeBox = other.Box;` -> FakeBox decl at col 6
         try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 5, 6).?.mods & zest_mod_mask);
-        // Line 6: `pub fn shadowed(zest: anytype, d: Dispatch, comptime s: type, b2: s.Box) u32 {`
-        // `d` decl at col 31, `b2` decl at col 62
+        // Line 6: `pub fn shadowed(zest: anytype, d: TargetKind, comptime s: type, b2: s.Box) u32 {`
+        // `d` decl at col 31, `b2` decl at col 64
         try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 6, 31).?.mods & zest_mod_mask);
-        try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 6, 62).?.mods & zest_mod_mask);
+        try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 6, 64).?.mods & zest_mod_mask);
         // Line 7: `    const LocalAlias = zest.Box;` -> decl at col 10
         try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 7, 10).?.mods & zest_mod_mask);
         // Line 8: `    const x = Box;` -> decl at col 10
         try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 8, 10).?.mods & zest_mod_mask);
-        // Line 9: `    const id = Dispatch.laneId();` -> decl at col 10
+        // Line 9: `    const id = TargetKind.requireAvailable();` -> decl at col 10
         try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 9, 10).?.mods & zest_mod_mask);
         // Line 10: `    const fake_init = try other.Box(u32).init();` -> decl at col 10
         try std.testing.expectEqual(@as(u32, 0), Decode.at(toks, 10, 10).?.mods & zest_mod_mask);
@@ -20773,19 +19839,19 @@ test "regression R3: semanticTokens binding modifiers respect shadowing and std.
         const src =
             \\const std = @import("std");
             \\const Box = std.zest.Box;
-            \\const Dispatch = std.zest.gpu.kernel.Dispatch;
-            \\pub fn realBindings(alloc: anytype, dev: anytype, buf: anytype, d: Dispatch) !void {
+            \\const TargetKind = std.zest.gpu.TargetKind;
+            \\pub fn realBindings(alloc: anytype, buf: anytype, tk: TargetKind) !void {
             \\    var b = try Box(u32).init(alloc, 42);
-            \\    var g = try std.zest.gpu.Buffer.init(dev, 64);
+            \\    const av = std.zest.gpu.available;
             \\    const w = std.zest.OutSlice(u8).init(buf);
             \\    var b_imp = try @import("std").zest.Box(u32).init(alloc, 1);
-            \\    const id = Dispatch.laneId();
-            \\    _ = d;
+            \\    const req = std.zest.gpu.requireAvailable;
+            \\    _ = tk;
             \\    _ = b;
-            \\    _ = g;
+            \\    _ = av;
             \\    _ = w;
             \\    _ = b_imp;
-            \\    _ = id;
+            \\    _ = req;
             \\}
             \\
         ;
@@ -20794,36 +19860,36 @@ test "regression R3: semanticTokens binding modifiers respect shadowing and std.
         const toks = try Decode.all(gpa, data);
         defer gpa.free(toks);
 
-        // Line 3: `d` param at col 64 -> .gpu
-        try std.testing.expect((Decode.at(toks, 3, 64).?.mods & SemanticTokenModifier.gpu) != 0);
+        // Line 3: `tk` param at col 50 -> .gpu
+        try std.testing.expect((Decode.at(toks, 3, 50).?.mods & SemanticTokenModifier.gpu) != 0);
         // Line 4: `var b = try Box(u32).init(alloc, 42);` -> `b` at col 8 -> .owner
         try std.testing.expect((Decode.at(toks, 4, 8).?.mods & SemanticTokenModifier.owner) != 0);
-        // Line 5: `var g = try std.zest.gpu.Buffer.init(dev, 64);` -> `g` at col 8 -> .gpu
-        try std.testing.expect((Decode.at(toks, 5, 8).?.mods & SemanticTokenModifier.gpu) != 0);
+        // Line 5: `const av = std.zest.gpu.available;` -> `av` at col 10 -> .gpu
+        try std.testing.expect((Decode.at(toks, 5, 10).?.mods & SemanticTokenModifier.gpu) != 0);
         // Line 6: `const w = std.zest.OutSlice(u8).init(buf);` -> `w` at col 10 -> .view
         try std.testing.expect((Decode.at(toks, 6, 10).?.mods & SemanticTokenModifier.view) != 0);
         // Line 7: `var b_imp = try @import("std").zest.Box(u32).init(alloc, 1);` -> `b_imp` at col 8 -> .owner
         try std.testing.expect((Decode.at(toks, 7, 8).?.mods & SemanticTokenModifier.owner) != 0);
-        // Line 8: `const id = Dispatch.laneId();` -> `id` at col 10 -> .gpu
+        // Line 8: `const req = std.zest.gpu.requireAvailable;` -> `req` at col 10 -> .gpu
         try std.testing.expect((Decode.at(toks, 8, 10).?.mods & SemanticTokenModifier.gpu) != 0);
         // Uses on lines 9..14
-        try std.testing.expect((Decode.at(toks, 9, 8).?.mods & SemanticTokenModifier.gpu) != 0); // d
+        try std.testing.expect((Decode.at(toks, 9, 8).?.mods & SemanticTokenModifier.gpu) != 0); // tk
         try std.testing.expect((Decode.at(toks, 10, 8).?.mods & SemanticTokenModifier.owner) != 0); // b
-        try std.testing.expect((Decode.at(toks, 11, 8).?.mods & SemanticTokenModifier.gpu) != 0); // g
+        try std.testing.expect((Decode.at(toks, 11, 8).?.mods & SemanticTokenModifier.gpu) != 0); // av
         try std.testing.expect((Decode.at(toks, 12, 8).?.mods & SemanticTokenModifier.view) != 0); // w
         try std.testing.expect((Decode.at(toks, 13, 8).?.mods & SemanticTokenModifier.owner) != 0); // b_imp
-        try std.testing.expect((Decode.at(toks, 14, 8).?.mods & SemanticTokenModifier.gpu) != 0); // id
+        try std.testing.expect((Decode.at(toks, 14, 8).?.mods & SemanticTokenModifier.gpu) != 0); // req
     }
 
     // 3. Partial snippets with undeclared canonical names still get .owner/.gpu/.view.
     {
         const src =
-            \\pub fn partial(alloc: anytype, dev: anytype, buf: anytype) !void {
+            \\pub fn partial(alloc: anytype, buf: anytype) !void {
             \\    var b = try Box(u32).init(alloc, 42);
-            \\    var g = try std.zest.gpu.Buffer.init(dev, 64);
+            \\    const av = std.zest.gpu.available;
             \\    const w = std.zest.OutSlice(u8).init(buf);
             \\    _ = b;
-            \\    _ = g;
+            \\    _ = av;
             \\    _ = w;
             \\}
             \\
@@ -20834,12 +19900,12 @@ test "regression R3: semanticTokens binding modifiers respect shadowing and std.
         defer gpa.free(toks);
 
         try std.testing.expect((Decode.at(toks, 1, 8).?.mods & SemanticTokenModifier.owner) != 0);
-        try std.testing.expect((Decode.at(toks, 2, 8).?.mods & SemanticTokenModifier.gpu) != 0);
+        try std.testing.expect((Decode.at(toks, 2, 10).?.mods & SemanticTokenModifier.gpu) != 0);
         try std.testing.expect((Decode.at(toks, 3, 10).?.mods & SemanticTokenModifier.view) != 0);
     }
 }
 
-test "0.3/0.4 std.zest.*, gpu.*, kernel.*, Dispatch.*, pprof.*, and pod.* completions" {
+test "0.3/0.4 std.zest.*, std.zest.gpu.* Open-Core stub, pprof.*, and pod.* completions" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -20872,72 +19938,61 @@ test "0.3/0.4 std.zest.*, gpu.*, kernel.*, Dispatch.*, pprof.*, and pod.* comple
         try std.testing.expect(mem.indexOf(u8, hasLabel(items, "Arena").?.detail.?, "Owner") != null);
         try std.testing.expect(mem.indexOf(u8, hasLabel(items, "OutSlice").?.detail.?, "View") != null);
         try std.testing.expect(mem.indexOf(u8, hasLabel(items, "Cell").?.detail.?, "Value") != null);
-        try std.testing.expect(mem.indexOf(u8, hasLabel(items, "gpu").?.detail.?, "Namespace") != null);
+        try std.testing.expect(mem.indexOf(u8, hasLabel(items, "gpu").?.detail.?, "zest-accel") != null);
     }
 
-    // 2. std.zest.gpu. real exports from lib/std/zest/gpu.zig
+    // 2. std.zest.gpu. ONLY exports the 6 Open-Core seam stub declarations from lib/std/zest/gpu.zig
     {
         const src: [:0]const u8 = "const x = std.zest.gpu.\n";
         const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 23 }, null);
         defer freeCompletionItems(gpa, items);
         const expected = [_][]const u8{
-            "kernel",       "intrinsics",   "sim_gpu",  "Device",
-            "Buffer",       "DevicePtr",    "Arena",    "CmdBuf",
-            "DispatchDims", "BarrierScope", "Pipeline", "BufferUsage",
+            "available",
+            "accel_abi_version",
+            "Error",
+            "not_installed_message",
+            "TargetKind",
+            "requireAvailable",
         };
+        try std.testing.expectEqual(expected.len, items.len);
         for (expected) |name| {
             try std.testing.expect(hasLabel(items, name) != null);
         }
-        // `SimGpu` lives under `std.zest.gpu.sim_gpu`, NOT directly on `std.zest.gpu`.
-        try std.testing.expect(hasLabel(items, "SimGpu") == null);
-    }
-
-    // 3. std.zest.gpu.sim_gpu. real exports
-    {
-        const src: [:0]const u8 = "const x = std.zest.gpu.sim_gpu.\n";
-        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 31 }, null);
-        defer freeCompletionItems(gpa, items);
-        try std.testing.expect(hasLabel(items, "SimGpu") != null);
-        try std.testing.expect(hasLabel(items, "SimDispatch") != null);
-        try std.testing.expect(hasLabel(items, "Options") != null);
-    }
-
-    // 4. std.zest.gpu.kernel. real exports from lib/std/zest/gpu/kernel.zig
-    {
-        const src: [:0]const u8 = "const x = std.zest.gpu.kernel.\n";
-        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 30 }, null);
-        defer freeCompletionItems(gpa, items);
-        const expected = [_][]const u8{
-            "Dispatch", "GlobalSlice", "ConstGlobalSlice", "SharedBuf", "PushRoot",
-            "MmaFragA", "MmaFragB",    "MmaAcc4",          "LdMatrix4", "LdMatrix2",
+        // Stripped pre-split GPU/zest-accel symbols MUST NOT leak into Open-Core completions.
+        const forbidden = [_][]const u8{
+            "kernel",    "sim_gpu", "Dispatch", "MmaFragA", "LdMatrix4",
+            "Device",    "Buffer",  "DevicePtr", "CmdBuf",  "intrinsics",
+            "SimGpu",    "vulkan",  "kfd",      "cuda",
         };
-        for (expected) |name| {
-            try std.testing.expect(hasLabel(items, name) != null);
-        }
-    }
-
-    // 5. std.zest.gpu.kernel.Dispatch. real intrinsics + prefix filter
-    {
-        const src: [:0]const u8 = "const x = std.zest.gpu.kernel.Dispatch.\n";
-        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 39 }, null);
-        defer freeCompletionItems(gpa, items);
-        const expected = [_][]const u8{
-            "globalIdX",        "groupIdX",        "localIdX",      "workgroupSizeX",
-            "barrierWorkgroup", "barrierSubgroup", "subgroupAdd",   "subgroupMax",
-            "quadAdd",          "quadMax",         "laneId",        "subgroupId",
-            "numSubgroups",     "subgroupSize",    "f16ToF32",      "f16ToF32U16",
-            "packF16x2",        "mmaM16N8K16F16",  "cpAsyncCommit", "cpAsyncWaitGroup",
-        };
-        for (expected) |name| {
-            try std.testing.expect(hasLabel(items, name) != null);
+        for (forbidden) |name| {
+            try std.testing.expect(hasLabel(items, name) == null);
         }
 
-        const pref_src: [:0]const u8 = "const x = std.zest.gpu.kernel.Dispatch.sub\n";
-        const pref_items = try completeAtPosition(gpa, io, pref_src, .{ .line = 0, .character = 42 }, null);
+        const pref_src: [:0]const u8 = "const x = std.zest.gpu.req\n";
+        const pref_items = try completeAtPosition(gpa, io, pref_src, .{ .line = 0, .character = 26 }, null);
         defer freeCompletionItems(gpa, pref_items);
-        try std.testing.expect(hasLabel(pref_items, "subgroupAdd") != null);
-        try std.testing.expect(hasLabel(pref_items, "subgroupMax") != null);
-        try std.testing.expect(hasLabel(pref_items, "barrierWorkgroup") == null);
+        try std.testing.expect(hasLabel(pref_items, "requireAvailable") != null);
+        try std.testing.expect(hasLabel(pref_items, "TargetKind") == null);
+    }
+
+    // 3. std.zest.gpu.TargetKind. real enum variants
+    {
+        const src: [:0]const u8 = "const x = std.zest.gpu.TargetKind.\n";
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 0, .character = 34 }, null);
+        defer freeCompletionItems(gpa, items);
+        const expected = [_][]const u8{ "ptx", "amdgcn", "msl", "spirv", "tpu" };
+        try std.testing.expectEqual(expected.len, items.len);
+        for (expected) |name| {
+            try std.testing.expect(hasLabel(items, name) != null);
+        }
+    }
+
+    // 4. Stripped pre-split GPU sub-namespaces return zero completions
+    {
+        const stripped_src: [:0]const u8 = "const x = std.zest.gpu.kernel.Dispatch.\n";
+        const stripped_items = try completeAtPosition(gpa, io, stripped_src, .{ .line = 0, .character = 39 }, null);
+        defer freeCompletionItems(gpa, stripped_items);
+        try std.testing.expectEqual(@as(usize, 0), stripped_items.len);
     }
 
     // 6. std.zest.pprof. and std.zest.pod. real exports + inline @import("std").zest.pprof.
@@ -20981,60 +20036,53 @@ test "0.3/0.4 alias and type/instance member completions with user-shadowing pro
         }
     }.check;
 
-    // 1. Top-level and chained aliases: gpu., kernel., Dispatch., pprof.
+    // 1. Top-level and chained aliases: gpu., TargetKind., pprof.
     {
         const src: [:0]const u8 =
             \\const std = @import("std");
             \\const gpu = std.zest.gpu;
-            \\const kernel = gpu.kernel;
-            \\const Dispatch = kernel.Dispatch;
+            \\const TargetKind = gpu.TargetKind;
             \\const pprof = std.zest.pprof;
             \\pub fn f() void {
             \\    _ = gpu.
             \\}
             \\
         ;
-        const items = try completeAtPosition(gpa, io, src, .{ .line = 6, .character = 12 }, null);
+        const items = try completeAtPosition(gpa, io, src, .{ .line = 5, .character = 12 }, null);
         defer freeCompletionItems(gpa, items);
-        try std.testing.expect(hasLabel(items, "Buffer"));
-        try std.testing.expect(hasLabel(items, "kernel"));
-        try std.testing.expect(hasLabel(items, "DevicePtr"));
+        try std.testing.expect(hasLabel(items, "available"));
+        try std.testing.expect(hasLabel(items, "TargetKind"));
+        try std.testing.expect(hasLabel(items, "requireAvailable"));
+        try std.testing.expect(!hasLabel(items, "Buffer"));
+        try std.testing.expect(!hasLabel(items, "kernel"));
     }
     {
         const src: [:0]const u8 =
             \\const std = @import("std");
-            \\const kernel = std.zest.gpu.kernel;
-            \\const Dispatch = kernel.Dispatch;
+            \\const TK = std.zest.gpu.TargetKind;
             \\const pprof = std.zest.pprof;
             \\pub fn f() void {
-            \\    const local_k = std.zest.gpu.kernel;
-            \\    _ = local_k.
-            \\    _ = Dispatch.
+            \\    _ = TK.
             \\    _ = pprof.
             \\}
             \\
         ;
-        const k_items = try completeAtPosition(gpa, io, src, .{ .line = 6, .character = 16 }, null);
-        defer freeCompletionItems(gpa, k_items);
-        try std.testing.expect(hasLabel(k_items, "GlobalSlice"));
-        try std.testing.expect(hasLabel(k_items, "Dispatch"));
+        const tk_items = try completeAtPosition(gpa, io, src, .{ .line = 4, .character = 11 }, null);
+        defer freeCompletionItems(gpa, tk_items);
+        try std.testing.expect(hasLabel(tk_items, "ptx"));
+        try std.testing.expect(hasLabel(tk_items, "amdgcn"));
 
-        const d_items = try completeAtPosition(gpa, io, src, .{ .line = 7, .character = 17 }, null);
-        defer freeCompletionItems(gpa, d_items);
-        try std.testing.expect(hasLabel(d_items, "barrierWorkgroup"));
-        try std.testing.expect(hasLabel(d_items, "laneId"));
-
-        const p_items = try completeAtPosition(gpa, io, src, .{ .line = 8, .character = 14 }, null);
+        const p_items = try completeAtPosition(gpa, io, src, .{ .line = 5, .character = 14 }, null);
         defer freeCompletionItems(gpa, p_items);
         try std.testing.expect(hasLabel(p_items, "CpuProfile"));
         try std.testing.expect(hasLabel(p_items, "AllocProfiler"));
     }
 
-    // 2. Instance and static type-method completions for Arena, Cell, AllocBudget, Uring, Iocp, Kqueue, Box, Rc, OwnedSlice, SlotMap, GlobalSlice, CpuProfile, AllocProfiler
+    // 2. Instance and static type-method completions for Arena, Cell, AllocBudget, Uring, Iocp, Kqueue, Box, Rc, OwnedSlice, SlotMap, TargetKind, CpuProfile, AllocProfiler
     {
         const src: [:0]const u8 =
             \\const std = @import("std");
-            \\pub fn f(alloc: std.mem.Allocator, g: std.zest.gpu.kernel.GlobalSlice(f32)) !void {
+            \\pub fn f(alloc: std.mem.Allocator) !void {
             \\    var arena = std.zest.Arena.init(alloc);
             \\    var cell = std.zest.Cell(u32).init(0);
             \\    var budget = std.zest.AllocBudget.init(alloc, .{});
@@ -21057,7 +20105,7 @@ test "0.3/0.4 alias and type/instance member completions with user-shadowing pro
             \\    _ = rc.
             \\    _ = os.
             \\    _ = sm.
-            \\    _ = g.
+            \\    _ = std.zest.gpu.TargetKind.
             \\    _ = cp.
             \\    _ = ap.
             \\    _ = std.zest.Arena.
@@ -21077,7 +20125,7 @@ test "0.3/0.4 alias and type/instance member completions with user-shadowing pro
             .{ .line = 21, .col = 11, .must_have = "strongCount" },
             .{ .line = 22, .col = 11, .must_have = "constSlice" },
             .{ .line = 23, .col = 11, .must_have = "getTwoMut" },
-            .{ .line = 24, .col = 10, .must_have = "atomicAdd" },
+            .{ .line = 24, .col = 32, .must_have = "ptx" },
             .{ .line = 25, .col = 11, .must_have = "stop" },
             .{ .line = 26, .col = 11, .must_have = "snapshot" },
             .{ .line = 27, .col = 23, .must_have = "initWithCapacity" },
@@ -21104,8 +20152,8 @@ test "0.3/0.4 alias and type/instance member completions with user-shadowing pro
         const items = try completeAtPosition(gpa, io, shadow_gpu, .{ .line = 4, .character = 12 }, null);
         defer freeCompletionItems(gpa, items);
         try std.testing.expect(hasLabel(items, "custom_field"));
-        try std.testing.expect(!hasLabel(items, "Buffer"));
-        try std.testing.expect(!hasLabel(items, "kernel"));
+        try std.testing.expect(!hasLabel(items, "TargetKind"));
+        try std.testing.expect(!hasLabel(items, "requireAvailable"));
 
         const shadow_std: [:0]const u8 =
             \\const std = struct {
@@ -21130,90 +20178,96 @@ test "0.3/0.4 hover docs for std.zest.*, gpu.*, pprof.*, aliases, instance metho
     const src: [:0]const u8 =
         \\const std = @import("std");
         \\const gpu = std.zest.gpu;
-        \\const kernel = gpu.kernel;
-        \\const Dispatch = kernel.Dispatch;
-        \\pub fn demo(alloc: std.mem.Allocator, x: f32) !void {
+        \\pub fn demo(alloc: std.mem.Allocator) !void {
         \\    var arena = std.zest.Arena.init(alloc);
         \\    defer arena.deinit();
         \\    const p = try arena.create(u32, 7);
         \\    _ = std.zest.interfaceEql;
         \\    _ = std.zest.pprof.CpuProfile;
-        \\    _ = gpu.Buffer;
-        \\    std.zest.gpu.kernel.Dispatch.barrierWorkgroup();
-        \\    _ = Dispatch.subgroupAdd(x);
+        \\    _ = gpu.TargetKind;
+        \\    _ = std.zest.gpu.requireAvailable();
+        \\    _ = gpu.available;
+        \\    _ = gpu.TargetKind.ptx;
         \\    _ = p;
         \\}
         \\
     ;
 
-    // Hover on `Arena` in `std.zest.Arena.init` (line 5, col 27)
+    // Hover on `Arena` in `std.zest.Arena.init` (line 3, col 27)
     {
-        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 5, .character = 27 }, true)).?;
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 3, .character = 27 }, true)).?;
         defer h.deinit(gpa);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "pub const Arena") != null);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "`Owner`") != null);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "bump") != null);
     }
 
-    // Hover on `create` in `arena.create(u32, 7)` (line 7, col 26)
+    // Hover on `create` in `arena.create(u32, 7)` (line 5, col 26)
     {
-        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 7, .character = 26 }, true)).?;
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 5, .character = 26 }, true)).?;
         defer h.deinit(gpa);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "pub fn create(") != null);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "scope-bound") != null);
     }
 
-    // Hover on `interfaceEql` in `std.zest.interfaceEql` (line 8, col 20)
+    // Hover on `interfaceEql` in `std.zest.interfaceEql` (line 6, col 20)
     {
-        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 8, .character = 20 }, true)).?;
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 6, .character = 20 }, true)).?;
         defer h.deinit(gpa);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "pub fn interfaceEql(") != null);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "`Value`") != null);
     }
 
-    // Hover on `CpuProfile` in `std.zest.pprof.CpuProfile` (line 9, col 25)
+    // Hover on `CpuProfile` in `std.zest.pprof.CpuProfile` (line 7, col 25)
     {
-        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 9, .character = 25 }, true)).?;
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 7, .character = 25 }, true)).?;
         defer h.deinit(gpa);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "CpuProfile") != null);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "`Owner`") != null);
         try std.testing.expect(mem.indexOf(u8, h.markdown, "SIGPROF") != null);
     }
 
-    // Hover on `Buffer` via alias `gpu.Buffer` (line 10, col 14)
+    // Hover on `TargetKind` via alias `gpu.TargetKind` (line 8, col 14)
+    {
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 8, .character = 14 }, true)).?;
+        defer h.deinit(gpa);
+        try std.testing.expect(mem.indexOf(u8, h.markdown, "pub const TargetKind") != null);
+        try std.testing.expect(mem.indexOf(u8, h.markdown, "`Value`") != null);
+    }
+
+    // Hover on `requireAvailable` in `std.zest.gpu.requireAvailable()` (line 9, col 25)
+    {
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 9, .character = 25 }, true)).?;
+        defer h.deinit(gpa);
+        try std.testing.expect(mem.indexOf(u8, h.markdown, "pub fn requireAvailable() Error!void") != null);
+        try std.testing.expect(mem.indexOf(u8, h.markdown, "AccelPluginNotInstalled") != null);
+    }
+
+    // Hover on `available` via alias `gpu.available` (line 10, col 14)
     {
         const h = (try hoverAtPositionEx(gpa, src, .{ .line = 10, .character = 14 }, true)).?;
         defer h.deinit(gpa);
-        try std.testing.expect(mem.indexOf(u8, h.markdown, "pub fn Buffer(comptime T: type) type") != null);
-        try std.testing.expect(mem.indexOf(u8, h.markdown, "`Owner`") != null);
+        try std.testing.expect(mem.indexOf(u8, h.markdown, "pub const available: bool = false") != null);
     }
 
-    // Hover on `barrierWorkgroup` in `std.zest.gpu.kernel.Dispatch.barrierWorkgroup()` (line 11, col 38)
+    // Hover on `ptx` in `gpu.TargetKind.ptx` (line 11, col 24)
     {
-        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 11, .character = 38 }, true)).?;
+        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 11, .character = 24 }, true)).?;
         defer h.deinit(gpa);
-        try std.testing.expect(mem.indexOf(u8, h.markdown, "pub inline fn barrierWorkgroup() void") != null);
-        try std.testing.expect(mem.indexOf(u8, h.markdown, "workgroup") != null);
+        try std.testing.expect(mem.indexOf(u8, h.markdown, "ptx = 0") != null);
     }
 
-    // Hover on `subgroupAdd` via alias `Dispatch.subgroupAdd` (line 12, col 20)
-    {
-        const h = (try hoverAtPositionEx(gpa, src, .{ .line = 12, .character = 20 }, true)).?;
-        defer h.deinit(gpa);
-        try std.testing.expect(mem.indexOf(u8, h.markdown, "pub inline fn subgroupAdd(x: f32) f32") != null);
-    }
-
-    // User-shadowing precedence: local `const Box: u32 = 1;`, `const Box = 1;`, and shadowed `gpu.Buffer` MUST show user decl!
+    // User-shadowing precedence: local `const Box: u32 = 1;`, `const Box = 1;`, and shadowed `gpu.TargetKind` MUST show user decl!
     {
         const shadow_src: [:0]const u8 =
             \\const Box: u32 = 1;
             \\const gpu = struct {
-            \\    pub const Buffer: u32 = 99;
+            \\    pub const TargetKind: u32 = 99;
             \\};
             \\pub fn f() u32 {
             \\    const Arena = 1;
             \\    _ = Arena;
-            \\    return Box + gpu.Buffer;
+            \\    return Box + gpu.TargetKind;
             \\}
             \\
         ;
@@ -21223,11 +20277,11 @@ test "0.3/0.4 hover docs for std.zest.*, gpu.*, pprof.*, aliases, instance metho
         try std.testing.expect(mem.indexOf(u8, h_box.markdown, "const Box: u32 = 1") != null);
         try std.testing.expect(mem.indexOf(u8, h_box.markdown, "`Owner`") == null);
 
-        // Hover on `Buffer` in `gpu.Buffer` (line 7, col 23) -> user decl `pub const Buffer: u32 = 99`, NOT std.zest.gpu.Buffer!
-        const h_buf = (try hoverAtPositionEx(gpa, shadow_src, .{ .line = 7, .character = 23 }, true)).?;
-        defer h_buf.deinit(gpa);
-        try std.testing.expect(mem.indexOf(u8, h_buf.markdown, "pub const Buffer: u32 = 99") != null);
-        try std.testing.expect(mem.indexOf(u8, h_buf.markdown, "PhysicalStorageBuffer64") == null);
+        // Hover on `TargetKind` in `gpu.TargetKind` (line 7, col 23) -> user decl `pub const TargetKind: u32 = 99`, NOT std.zest.gpu.TargetKind!
+        const h_tk = (try hoverAtPositionEx(gpa, shadow_src, .{ .line = 7, .character = 23 }, true)).?;
+        defer h_tk.deinit(gpa);
+        try std.testing.expect(mem.indexOf(u8, h_tk.markdown, "pub const TargetKind: u32 = 99") != null);
+        try std.testing.expect(mem.indexOf(u8, h_tk.markdown, "ZACC") == null);
 
         // Hover on untyped shadowed `Arena` (line 6, col 10) -> user decl `const Arena = 1`, MUST NOT claim `Owner`!
         const h_arena = (try hoverAtPositionEx(gpa, shadow_src, .{ .line = 6, .character = 10 }, true)).?;
@@ -21578,15 +20632,15 @@ test "0.3/0.4 JSON-RPC completion, hover, codeAction protocol round-trip and OOM
         try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
         try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
         try appendFramed(gpa, &in_buf,
-            \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///v04.zest","version":1,"text":"const std = @import(\"std\");\nconst pprof = std.zest.pprof;\npub fn run() void {\n    const c = std.zest.Cell(u32).init(0);\n    c.set(1);\n    std.zest.gpu.kernel.Dispatch.barrierWorkgroup();\n    _ = pprof.CpuProfile;\n}\n"}}}
+            \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///v04.zest","version":1,"text":"const std = @import(\"std\");\nconst pprof = std.zest.pprof;\npub fn run() void {\n    const c = std.zest.Cell(u32).init(0);\n    c.set(1);\n    _ = std.zest.gpu.requireAvailable();\n    _ = pprof.CpuProfile;\n}\n"}}}
         );
-        // Hover on `barrierWorkgroup` (line 5, col 38)
-        try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///v04.zest\"},\"position\":{\"line\":5,\"character\":38}}}");
+        // Hover on `requireAvailable` (line 5, col 25)
+        try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///v04.zest\"},\"position\":{\"line\":5,\"character\":25}}}");
         // CodeAction for `zest.core.const_interior_mut` on line 4 (`c.set(1);`)
         try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///v04.zest\"},\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":12}},\"context\":{\"diagnostics\":[]}}}");
         // Edit line 6 to incomplete `pprof.` and request completion
         try appendFramed(gpa, &in_buf,
-            \\{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///v04.zest","version":2},"contentChanges":[{"text":"const std = @import(\"std\");\nconst pprof = std.zest.pprof;\npub fn run() void {\n    const c = std.zest.Cell(u32).init(0);\n    c.set(1);\n    std.zest.gpu.kernel.Dispatch.barrierWorkgroup();\n    _ = pprof.\n}\n"}]}}
+            \\{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///v04.zest","version":2},"contentChanges":[{"text":"const std = @import(\"std\");\nconst pprof = std.zest.pprof;\npub fn run() void {\n    const c = std.zest.Cell(u32).init(0);\n    c.set(1);\n    _ = std.zest.gpu.requireAvailable();\n    _ = pprof.\n}\n"}]}}
         );
         try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///v04.zest\"},\"position\":{\"line\":6,\"character\":14}}}");
         try appendFramed(gpa, &in_buf, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}");
@@ -21606,7 +20660,7 @@ test "0.3/0.4 JSON-RPC completion, hover, codeAction protocol round-trip and OOM
         }
         // 0: initialize, 1: publishDiagnostics(v1), 2: hover, 3: codeAction, 4: publishDiagnostics(v2), 5: completion, 6: shutdown
         try std.testing.expectEqual(@as(usize, 7), msgs.len);
-        try std.testing.expect(mem.indexOf(u8, msgs[2], "barrierWorkgroup") != null);
+        try std.testing.expect(mem.indexOf(u8, msgs[2], "requireAvailable") != null);
         try std.testing.expect(mem.indexOf(u8, msgs[3], "\"newText\":\"var\"") != null);
         try std.testing.expect(mem.indexOf(u8, msgs[5], "CpuProfile") != null);
     }
@@ -21635,13 +20689,13 @@ test "0.3/0.4 JSON-RPC completion, hover, codeAction protocol round-trip and OOM
                 \\const std = @import("std");
                 \\const gpu = std.zest.gpu;
                 \\pub fn f() void {
-                \\    _ = gpu.Buffer;
-                \\    std.zest.gpu.kernel.Dispatch.barrierWorkgroup();
+                \\    _ = gpu.TargetKind;
+                \\    _ = std.zest.gpu.requireAvailable();
                 \\}
                 \\
             ;
             if (try hoverAtPositionEx(alloc, src, .{ .line = 3, .character = 14 }, true)) |h| h.deinit(alloc);
-            if (try hoverAtPositionEx(alloc, src, .{ .line = 4, .character = 38 }, true)) |h| h.deinit(alloc);
+            if (try hoverAtPositionEx(alloc, src, .{ .line = 4, .character = 25 }, true)) |h| h.deinit(alloc);
         }
 
         fn runCodeActions(alloc: Allocator) !void {
@@ -21898,8 +20952,8 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items = try completeAtPosition(gpa, null, src, .{ .line = 3, .character = 8 }, null);
         defer freeCompletionItems(gpa, items);
-        try std.testing.expect(!hasCompletionLabel(items, "Buffer"));
-        try std.testing.expect(!hasCompletionLabel(items, "Device"));
+        try std.testing.expect(!hasCompletionLabel(items, "TargetKind"));
+        try std.testing.expect(!hasCompletionLabel(items, "requireAvailable"));
     }
 
     // (b) Multiline `fn f(\n    gpu: u32,\n)` parameter list
@@ -21915,8 +20969,8 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items = try completeAtPosition(gpa, null, src, .{ .line = 6, .character = 8 }, null);
         defer freeCompletionItems(gpa, items);
-        try std.testing.expect(!hasCompletionLabel(items, "Buffer"));
-        try std.testing.expect(!hasCompletionLabel(items, "Device"));
+        try std.testing.expect(!hasCompletionLabel(items, "TargetKind"));
+        try std.testing.expect(!hasCompletionLabel(items, "requireAvailable"));
     }
 
     // (c) Indented method in a struct after an earlier method with a local `const gpu: u32 = 1;`
@@ -21935,8 +20989,8 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items = try completeAtPosition(gpa, null, src, .{ .line = 8, .character = 12 }, null);
         defer freeCompletionItems(gpa, items);
-        try std.testing.expect(hasCompletionLabel(items, "Buffer"));
-        try std.testing.expect(hasCompletionLabel(items, "Device"));
+        try std.testing.expect(hasCompletionLabel(items, "TargetKind"));
+        try std.testing.expect(hasCompletionLabel(items, "requireAvailable"));
     }
 
     // (d) Container-scoped `const gpu = struct ...;` shadowing top-level `std.zest.gpu`
@@ -21956,8 +21010,8 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items_closed = try completeAtPosition(gpa, null, src_closed, .{ .line = 7, .character = 16 }, null);
         defer freeCompletionItems(gpa, items_closed);
-        try std.testing.expect(!hasCompletionLabel(items_closed, "Buffer"));
-        try std.testing.expect(!hasCompletionLabel(items_closed, "Device"));
+        try std.testing.expect(!hasCompletionLabel(items_closed, "TargetKind"));
+        try std.testing.expect(!hasCompletionLabel(items_closed, "requireAvailable"));
 
         const src_eof: [:0]const u8 =
             \\const std = @import("std");
@@ -21971,8 +21025,8 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items_eof = try completeAtPosition(gpa, null, src_eof, .{ .line = 7, .character = 12 }, null);
         defer freeCompletionItems(gpa, items_eof);
-        try std.testing.expect(!hasCompletionLabel(items_eof, "Buffer"));
-        try std.testing.expect(!hasCompletionLabel(items_eof, "Device"));
+        try std.testing.expect(!hasCompletionLabel(items_eof, "TargetKind"));
+        try std.testing.expect(!hasCompletionLabel(items_eof, "requireAvailable"));
     }
 
     // (e) `if (opt) |gpu| { gpu. }`, `catch |gpu| { gpu. }`, and `switch` capture shadowing
@@ -21989,8 +21043,8 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items_if = try completeAtPosition(gpa, null, src_if, .{ .line = 4, .character = 12 }, null);
         defer freeCompletionItems(gpa, items_if);
-        try std.testing.expect(!hasCompletionLabel(items_if, "Buffer"));
-        try std.testing.expect(!hasCompletionLabel(items_if, "Device"));
+        try std.testing.expect(!hasCompletionLabel(items_if, "TargetKind"));
+        try std.testing.expect(!hasCompletionLabel(items_if, "requireAvailable"));
 
         const src_catch: [:0]const u8 =
             \\const std = @import("std");
@@ -22004,7 +21058,7 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items_catch = try completeAtPosition(gpa, null, src_catch, .{ .line = 4, .character = 16 }, null);
         defer freeCompletionItems(gpa, items_catch);
-        try std.testing.expect(!hasCompletionLabel(items_catch, "Buffer"));
+        try std.testing.expect(!hasCompletionLabel(items_catch, "TargetKind"));
 
         const src_switch: [:0]const u8 =
             \\const std = @import("std");
@@ -22020,7 +21074,7 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         ;
         const items_switch = try completeAtPosition(gpa, null, src_switch, .{ .line = 5, .character = 20 }, null);
         defer freeCompletionItems(gpa, items_switch);
-        try std.testing.expect(!hasCompletionLabel(items_switch, "Buffer"));
+        try std.testing.expect(!hasCompletionLabel(items_switch, "TargetKind"));
 
         // Valid-AST hover (`tree.errors.len == 0`) inside `if (opt) |gpu|` MUST also be shadowed!
         const src_valid_if: [:0]const u8 =
@@ -22028,7 +21082,7 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
             \\const gpu = std.zest.gpu;
             \\pub fn f(opt: ?u32) void {
             \\    if (opt) |gpu| {
-            \\        _ = gpu.Buffer;
+            \\        _ = gpu.TargetKind;
             \\    }
             \\}
             \\
@@ -22036,7 +21090,7 @@ test "regression: resolveStdZestChain user-shadowing across incomplete EOF, mult
         const h_opt = try hoverAtPositionEx(gpa, src_valid_if, .{ .line = 4, .character = 18 }, true);
         if (h_opt) |h| {
             defer h.deinit(gpa);
-            try std.testing.expect(mem.indexOf(u8, h.markdown, "PhysicalStorageBuffer64") == null);
+            try std.testing.expect(mem.indexOf(u8, h.markdown, "ZACC") == null);
         }
     }
 }
@@ -22135,94 +21189,67 @@ test "regression: zest.core.leak 1c duplicate defer suppression, multi-try witho
         try std.testing.expectEqual(@as(u32, 2), acts[0].edit.range.start.line);
     }
 
-    // 3. Ownership classification for 0.3/0.4 GPU & concurrency owners
-    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.gpu.Buffer(f32)"));
-    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.gpu.GpuBuffer(f32)"));
-    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.gpu.Device"));
-    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.gpu.CmdBuf"));
-    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.gpu.GpuArena"));
-    try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.gpu.SimGpu"));
+    // 3. Ownership classification for 0.3/0.4 concurrency owners (no stripped GPU types)
     try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.Mutex(u32)"));
     try std.testing.expectEqual(OwnershipKind.owner, classifyOwnership("std.zest.AsyncMutex(u32)"));
     try std.testing.expectEqual(OwnershipKind.linear, classifyOwnership("std.zest.Mutex.Guard"));
-    try std.testing.expectEqual(OwnershipKind.value, classifyOwnership("std.zest.gpu.DevicePtr"));
 
-    // 4. `SimGpu`, `Device`, and `Scope` -> 0-arg `deinit()`
+    // 4. `Scope` and `Arena` -> 0-arg `deinit()`
     {
         const src: [:0]const u8 =
-            \\pub fn zeroArgOwners(alloc: std.mem.Allocator) !void {
-            \\    var sim = try std.zest.gpu.SimGpu.init(alloc);
-            \\    _ = &sim;
-            \\}
-            \\pub fn devOwner(alloc: std.mem.Allocator) !void {
-            \\    var dev = try std.zest.gpu.Device.init(alloc);
-            \\    _ = &dev;
-            \\}
             \\pub fn scopeOwner(alloc: std.mem.Allocator) !void {
             \\    var scope = try std.zest.Scope.init(alloc);
             \\    _ = &scope;
+            \\}
+            \\pub fn arenaOwner(alloc: std.mem.Allocator) void {
+            \\    var arena = std.zest.Arena.init(alloc);
+            \\    _ = &arena;
             \\}
             \\
         ;
         const diags = [_]Diagnostic{
             .{
-                .range = .{ .start = .{ .line = 2, .character = 4 }, .end = .{ .line = 2, .character = 13 } },
-                .severity = .err,
-                .code = @constCast("zest.core.leak"),
-                .source = @constCast("zest"),
-                .message = @constCast("zest.core.leak: affine owner 'SimGpu' is still live"),
-                .init_line = 1,
-            },
-            .{
-                .range = .{ .start = .{ .line = 6, .character = 4 }, .end = .{ .line = 6, .character = 13 } },
-                .severity = .err,
-                .code = @constCast("zest.core.leak"),
-                .source = @constCast("zest"),
-                .message = @constCast("zest.core.leak: affine owner 'Device' is still live"),
-                .init_line = 5,
-            },
-            .{
-                .range = .{ .start = .{ .line = 10, .character = 4 }, .end = .{ .line = 10, .character = 15 } },
+                .range = .{ .start = .{ .line = 2, .character = 4 }, .end = .{ .line = 2, .character = 15 } },
                 .severity = .err,
                 .code = @constCast("zest.core.leak"),
                 .source = @constCast("zest"),
                 .message = @constCast("zest.core.leak: linear resource 'Scope' is still live"),
+            },
+            .{
+                .range = .{ .start = .{ .line = 6, .character = 4 }, .end = .{ .line = 6, .character = 15 } },
+                .severity = .err,
+                .code = @constCast("zest.core.leak"),
+                .source = @constCast("zest"),
+                .message = @constCast("zest.core.leak: affine owner 'Arena' is still live"),
+                .init_line = 5,
             },
         };
         const acts = try codeActionsAtRange(
             gpa,
             "file:///zero_arg.zest",
             src,
-            .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 12, .character = 0 } },
+            .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 8, .character = 0 } },
             &diags,
         );
         defer {
             for (acts) |*a| a.deinit(gpa);
             gpa.free(acts);
         }
-        try std.testing.expectEqual(@as(usize, 3), acts.len);
-        try std.testing.expectEqualStrings("    defer sim.deinit();\n", acts[0].edit.new_text);
-        try std.testing.expectEqualStrings("    defer dev.deinit();\n", acts[1].edit.new_text);
-        try std.testing.expectEqualStrings("    defer scope.deinit();\n", acts[2].edit.new_text);
+        try std.testing.expectEqual(@as(usize, 2), acts.len);
+        try std.testing.expectEqualStrings("    defer scope.deinit();\n", acts[0].edit.new_text);
+        try std.testing.expectEqualStrings("    defer arena.deinit();\n", acts[1].edit.new_text);
     }
 
-    // 5. `CpuProfile`, `Pool`, `gpu.Buffer`, `gpu.Arena.initAlloc`, `Arena.initAlloc`, `gpu.CmdBuf`,
-    //    `Mutex`, and `AsyncMutex` MUST NOT emit invalid `.deinit(alloc)` or `.deinit()`!
+    // 5. `CpuProfile`, `Pool`, `Mutex`, and `AsyncMutex` MUST NOT emit invalid `.deinit(alloc)` or `.deinit()`!
     {
         const src: [:0]const u8 =
-            \\pub fn unsupported(alloc: std.mem.Allocator, dev: *std.zest.gpu.Device) !void {
+            \\pub fn unsupported(alloc: std.mem.Allocator) !void {
             \\    var prof = try std.zest.pprof.CpuProfile.start(alloc);
             \\    var pool = std.zest.Pool(u32).init(alloc);
-            \\    var buf: std.zest.gpu.Buffer(f32) = try dev.allocBuffer(f32, 16);
-            \\    var garena = try Arena.initAlloc(dev, 4096);
-            \\    var cmd = try std.zest.gpu.CmdBuf.init(dev);
             \\    var m = std.zest.Mutex(std.zest.Box(u32)).init(try std.zest.Box(u32).init(alloc, 1));
             \\    var am: std.zest.AsyncMutex(std.zest.Box(u32)) = .init(try std.zest.Box(u32).init(alloc, 2));
             \\    _ = &prof;
             \\    _ = &pool;
-            \\    _ = &buf;
-            \\    _ = &garena;
-            \\    _ = &cmd;
             \\    _ = &m;
             \\    _ = &am;
             \\}
@@ -22230,7 +21257,7 @@ test "regression: zest.core.leak 1c duplicate defer suppression, multi-try witho
         ;
         const diags = [_]Diagnostic{
             .{
-                .range = .{ .start = .{ .line = 8, .character = 4 }, .end = .{ .line = 8, .character = 13 } },
+                .range = .{ .start = .{ .line = 5, .character = 4 }, .end = .{ .line = 5, .character = 13 } },
                 .severity = .err,
                 .code = @constCast("zest.core.leak"),
                 .source = @constCast("zest"),
@@ -22238,7 +21265,7 @@ test "regression: zest.core.leak 1c duplicate defer suppression, multi-try witho
                 .init_line = 1,
             },
             .{
-                .range = .{ .start = .{ .line = 9, .character = 4 }, .end = .{ .line = 9, .character = 13 } },
+                .range = .{ .start = .{ .line = 6, .character = 4 }, .end = .{ .line = 6, .character = 13 } },
                 .severity = .err,
                 .code = @constCast("zest.core.leak"),
                 .source = @constCast("zest"),
@@ -22246,51 +21273,27 @@ test "regression: zest.core.leak 1c duplicate defer suppression, multi-try witho
                 .init_line = 2,
             },
             .{
-                .range = .{ .start = .{ .line = 10, .character = 4 }, .end = .{ .line = 10, .character = 12 } },
-                .severity = .err,
-                .code = @constCast("zest.core.leak"),
-                .source = @constCast("zest"),
-                .message = @constCast("zest.core.leak: Buffer live"),
-                .init_line = 3,
-            },
-            .{
-                .range = .{ .start = .{ .line = 11, .character = 4 }, .end = .{ .line = 11, .character = 15 } },
-                .severity = .err,
-                .code = @constCast("zest.core.leak"),
-                .source = @constCast("zest"),
-                .message = @constCast("zest.core.leak: gpu.Arena live"),
-                .init_line = 4,
-            },
-            .{
-                .range = .{ .start = .{ .line = 12, .character = 4 }, .end = .{ .line = 12, .character = 12 } },
-                .severity = .err,
-                .code = @constCast("zest.core.leak"),
-                .source = @constCast("zest"),
-                .message = @constCast("zest.core.leak: CmdBuf live"),
-                .init_line = 5,
-            },
-            .{
-                .range = .{ .start = .{ .line = 13, .character = 4 }, .end = .{ .line = 13, .character = 10 } },
+                .range = .{ .start = .{ .line = 7, .character = 4 }, .end = .{ .line = 7, .character = 10 } },
                 .severity = .err,
                 .code = @constCast("zest.core.leak"),
                 .source = @constCast("zest"),
                 .message = @constCast("zest.core.leak: Mutex live"),
-                .init_line = 6,
+                .init_line = 3,
             },
             .{
-                .range = .{ .start = .{ .line = 14, .character = 4 }, .end = .{ .line = 14, .character = 11 } },
+                .range = .{ .start = .{ .line = 8, .character = 4 }, .end = .{ .line = 8, .character = 11 } },
                 .severity = .err,
                 .code = @constCast("zest.core.leak"),
                 .source = @constCast("zest"),
                 .message = @constCast("zest.core.leak: AsyncMutex live"),
-                .init_line = 7,
+                .init_line = 4,
             },
         };
         const acts = try codeActionsAtRange(
             gpa,
             "file:///unsup.zest",
             src,
-            .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 16, .character = 0 } },
+            .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 10, .character = 0 } },
             &diags,
         );
         defer {
@@ -22414,4 +21417,79 @@ test "LSP initialize reports default and custom serverInfo.version" {
         const version = parsed.value.object.get("result").?.object.get("serverInfo").?.object.get("version").?.string;
         try std.testing.expectEqualStrings(server.server_version, version);
     }
+}
+
+test "Server.isPathWithinOrEqual edge cases and workspaceSymbols dotdot escape" {
+    // Empty root must never match anything (never conflated with `/`).
+    try std.testing.expect(!Server.isPathWithinOrEqual("/tmp/a", ""));
+    try std.testing.expect(!Server.isPathWithinOrEqual("", ""));
+    try std.testing.expect(!Server.isPathWithinOrEqual("relative/a", ""));
+
+    // Linux root `/`.
+    try std.testing.expect(Server.isPathWithinOrEqual("/", "/"));
+    try std.testing.expect(Server.isPathWithinOrEqual("/tmp/a", "/"));
+    try std.testing.expect(!Server.isPathWithinOrEqual("relative/a", "/"));
+
+    // Exact match, trailing slashes, and sibling prefix isolation.
+    try std.testing.expect(Server.isPathWithinOrEqual("/tmp/foo", "/tmp/foo"));
+    try std.testing.expect(Server.isPathWithinOrEqual("/tmp/foo", "/tmp/foo/"));
+    try std.testing.expect(Server.isPathWithinOrEqual("/tmp/foo/", "/tmp/foo"));
+    try std.testing.expect(Server.isPathWithinOrEqual("/tmp/foo/bar", "/tmp/foo"));
+    try std.testing.expect(Server.isPathWithinOrEqual("/tmp/foo/bar", "/tmp/foo///"));
+    try std.testing.expect(!Server.isPathWithinOrEqual("/tmp/foobar", "/tmp/foo"));
+    try std.testing.expect(!Server.isPathWithinOrEqual("/tmp/foobar/baz", "/tmp/foo"));
+
+    // Windows mixed separators (`\` from rootPath vs `/` from URI conversion).
+    try std.testing.expect(Server.isPathWithinOrEqual("C:/repo/ws/src", "C:\\repo\\ws"));
+    try std.testing.expect(Server.isPathWithinOrEqual("C:/repo/ws", "C:\\repo\\ws\\"));
+    try std.testing.expect(Server.isPathWithinOrEqual("C:/foo", "C:\\"));
+    try std.testing.expect(!Server.isPathWithinOrEqual("C:/repo/ws2", "C:\\repo\\ws"));
+    try std.testing.expect(!Server.isPathWithinOrEqual("C:/repo/ws2/src", "C:\\repo\\ws"));
+    try std.testing.expect(!Server.isPathWithinOrEqual("C:relative", "C:\\"));
+
+    // workspaceSymbols must resolve `..` segments before comparing against `workspace_root_path`,
+    // so an open URI like `<ws>/../outside/other.zest` is NOT falsely treated as inside `<ws>`.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/build.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside/escape.zest",
+        .data = "pub fn outsideDiskSym() void {}\n",
+    });
+
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_root);
+    const ws_path = try fs.path.join(gpa, &.{ tmp_root, "ws" });
+    defer gpa.free(ws_path);
+    const ws_uri = try pathToUri(gpa, ws_path);
+    defer gpa.free(ws_uri);
+    const dotdot_raw = try std.fmt.allocPrint(gpa, "{s}/../outside/other.zest", .{ws_path});
+    defer gpa.free(dotdot_raw);
+    const dotdot_uri = try pathToUri(gpa, dotdot_raw);
+    defer gpa.free(dotdot_uri);
+
+    var server = Server.init(gpa, io, .{});
+    defer server.deinit();
+
+    const init_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{s}\",\"capabilities\":{{}}}}}}",
+        .{ws_uri},
+    );
+    defer gpa.free(init_req);
+    var out_alloc: Io.Writer.Allocating = .init(gpa);
+    defer out_alloc.deinit();
+    try server.handlePayload(init_req, &out_alloc.writer);
+
+    try server.putDocument(dotdot_uri, "pub fn openOtherSym() void {}\n", 1);
+
+    const syms = try server.workspaceSymbols("outsideDisk");
+    defer freeWorkspaceSymbols(gpa, syms);
+    try std.testing.expectEqual(@as(usize, 1), syms.len);
+    try std.testing.expectEqualStrings("outsideDiskSym", syms[0].name);
 }

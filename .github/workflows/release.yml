@@ -1,0 +1,119 @@
+# Atomic Cross-Platform Release Orchestrator
+#
+# Why this exists:
+# Individual OS workflows (Linux, macOS, Windows) previously each had their own
+# `release` job, allowing a passing OS to publish a partial GitHub Release even
+# when another OS failed unit tests or runner allocation. This orchestrator runs
+# all three OS CI/test/package suites in parallel via `workflow_call` and only
+# publishes the GitHub Release once EVERY platform and test suite passes.
+name: Release (All Platforms)
+
+on:
+  push:
+    tags:
+      - "zest-*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux x86_64 CI & Package
+    uses: ./.github/workflows/ci-linux-x86_64.yml
+
+  macos:
+    name: macOS Apple Silicon CI & Package
+    uses: ./.github/workflows/ci-macos-aarch64.yml
+
+  windows:
+    name: Windows x86_64 CI & Package
+    uses: ./.github/workflows/ci-windows-x86_64.yml
+
+  publish-release:
+    name: Publish Atomic GitHub Release
+    needs: [linux, macos, windows]
+    if: startsWith(github.ref, 'refs/tags/zest-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Linux x86_64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-x86_64-linux-release
+          path: dist
+
+      - name: Download macOS aarch64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-aarch64-macos-release
+          path: dist
+
+      - name: Download Windows x86_64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zest-x86_64-windows-release
+          path: dist
+
+      - name: Verify all 3 platform archives and checksums are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          LINUX=(dist/zest-*-x86_64-linux.tar.xz)
+          MACOS=(dist/zest-*-aarch64-macos.tar.xz)
+          WIN=(dist/zest-*-x86_64-windows.zip)
+          if (( ${#LINUX[@]} != 1 || ${#MACOS[@]} != 1 || ${#WIN[@]} != 1 )); then
+            echo "ERROR: expected exactly 1 archive per platform in dist/" >&2
+            ls -la dist/ >&2 || true
+            exit 1
+          fi
+          for f in \
+            dist/SHA256SUMS-x86_64-linux.txt \
+            dist/SHA256SUMS-aarch64-macos.txt \
+            dist/SHA256SUMS-x86_64-windows.txt; do
+            if [[ ! -f "${f}" ]]; then
+              echo "ERROR: missing ${f}" >&2
+              exit 1
+            fi
+          done
+          ls -lh dist/
+
+      - name: Create draft release, upload all assets, and publish atomically
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TAG="${GITHUB_REF_NAME}"
+          ASSETS=(
+            dist/zest-*-x86_64-linux.tar.xz
+            dist/SHA256SUMS-x86_64-linux.txt
+            dist/zest-*-aarch64-macos.tar.xz
+            dist/SHA256SUMS-aarch64-macos.txt
+            dist/zest-*-x86_64-windows.zip
+            dist/SHA256SUMS-x86_64-windows.txt
+          )
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --draft --verify-tag --title "${TAG}" --generate-notes
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" "${ASSETS[@]}" --clobber; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "ERROR: failed to upload release assets after ${attempt} attempts" >&2
+              exit 1
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 3s..." >&2
+            sleep 3
+          done
+
+          gh release edit "${TAG}" --draft=false

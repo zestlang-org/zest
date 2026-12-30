@@ -61,6 +61,9 @@ cp -rf source dest          # NOT: cp -r source dest
 
 Keep unsafe `.zig` substrates as thin as possible and move all non-syscall logic into `-fzest`-verified `.zest` modules.
 
+- **Use Zest structural `interface` (see `skills/zest/SKILL.md`)** instead of C/Zig-style `user_ctx: ?*anyopaque` callbacks, manual vtable structs, or `*const anyopaque` parameter erasure — pair `interface` / `I.Const` / `Box(I)` / `Rc(I)` with typed tagged unions so polymorphic dispatch stays 100% `-fzest`-verified.
+- **Prefer descriptive `enum`s over raw `bool` parameters** in function signatures and config structs.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker
 
