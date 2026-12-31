@@ -37,7 +37,9 @@ const Module = @import("Module.zig");
 
 test {
     _ = @import("codegen.zig");
+    _ = @import("dev.zig");
     _ = link.MappedFile;
+    _ = @import("link/MachO.zig");
     _ = @import("link/Wasm/Archive.zig");
     _ = @import("zest_init.zig");
     _ = @import("zest_version.zig");

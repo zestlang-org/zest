@@ -84,12 +84,18 @@ zig_text_seg_index: ?u8 = null,
 zig_const_seg_index: ?u8 = null,
 zig_data_seg_index: ?u8 = null,
 zig_bss_seg_index: ?u8 = null,
+/// Optional low range-extension thunk segment placed immediately below
+/// `__TEXT_ZIG` when `__text_zig` exceeds `max_allowed_distance`.
+zig_thunk_seg_index: ?u8 = null,
 
 /// Tracked section headers with incremental updates to Zig object.
 zig_text_sect_index: ?u8 = null,
 zig_const_sect_index: ?u8 = null,
 zig_data_sect_index: ?u8 = null,
 zig_bss_sect_index: ?u8 = null,
+/// Optional `__THUNK_ZIG,__thunk_zig` section serving the lower half of
+/// `__TEXT_ZIG,__text_zig` on ARM64 dual-thunk links.
+zig_thunk_sect_index: ?u8 = null,
 
 /// Tracked DWARF section headers that apply only when we emit relocatable.
 /// For executable and loadable images, DWARF is tracked directly by dSYM bundle object.
@@ -1655,10 +1661,19 @@ fn getSegmentProt(segname: []const u8) macho.vm_prot_t {
     return .{ .READ = true, .WRITE = true };
 }
 
+/// Assigns segment sort order for Mach-O load commands.
+///
+/// `__THUNK_ZIG` gets its own dedicated rank (`0xe`) strictly above all other
+/// `*ZIG*` segments (`0xd`) and below `__LINKEDIT` (`0xf`). Because
+/// `createZigTextThunks` runs after `sortSections()` and appends
+/// `__THUNK_ZIG,__thunk_zig` to `self.sections`, giving it a strictly higher
+/// rank guarantees it stays ordered last among Zig sections even if a custom
+/// `"__ZIG_*"` segment is present.
 fn getSegmentRank(segname: []const u8) u8 {
     if (mem.eql(u8, segname, "__PAGEZERO")) return 0x0;
     if (mem.eql(u8, segname, "__LINKEDIT")) return 0xf;
-    if (mem.find(u8, segname, "ZIG")) |_| return 0xe;
+    if (mem.eql(u8, segname, "__THUNK_ZIG")) return 0xe;
+    if (mem.find(u8, segname, "ZIG")) |_| return 0xd;
     if (mem.startsWith(u8, segname, "__TEXT")) return 0x1;
     if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x2;
     if (mem.startsWith(u8, segname, "__DATA")) return 0x3;
@@ -1757,6 +1772,7 @@ pub fn sortSections(self: *MachO) !void {
         &self.zig_const_sect_index,
         &self.zig_data_sect_index,
         &self.zig_bss_sect_index,
+        &self.zig_thunk_sect_index,
         &self.stubs_sect_index,
         &self.stubs_helper_sect_index,
         &self.la_symbol_ptr_sect_index,
@@ -2085,6 +2101,7 @@ fn initSegments(self: *MachO) !void {
         &self.zig_const_seg_index,
         &self.zig_data_seg_index,
         &self.zig_bss_seg_index,
+        &self.zig_thunk_seg_index,
     }) |maybe_index| {
         if (maybe_index.*) |*index| {
             index.* = backlinks[index.*];
@@ -2118,7 +2135,15 @@ fn initSegments(self: *MachO) !void {
     }
 }
 
+/// Returns true when the page-aligned end of non-Zig segments would overlap
+/// the start virtual address of the lowest Zig code segment (`__THUNK_ZIG` when
+/// present, otherwise `__TEXT_ZIG`).
+fn nonZigCollidesWithZigSegment(non_zig_end_vmaddr: u64, zig_seg_vmaddr: u64, page_size: u64) bool {
+    return mem.alignForward(u64, non_zig_end_vmaddr, page_size) > zig_seg_vmaddr;
+}
+
 fn allocateSections(self: *MachO) !void {
+    const diags = &self.base.comp.link_diags;
     const header_size = try load_commands.calcMinHeaderSize(self);
     self.header_size = header_size;
     var vmaddr: u64 = if (self.pagezero_seg_index) |index|
@@ -2154,6 +2179,17 @@ fn allocateSections(self: *MachO) !void {
         }
 
         prev_seg_id = curr_seg_id;
+    }
+
+    if (self.zig_thunk_seg_index orelse self.zig_text_seg_index) |seg_id| {
+        const seg = self.segments.items[seg_id];
+        if (nonZigCollidesWithZigSegment(vmaddr, seg.vmaddr, page_size)) {
+            const next_vmaddr = mem.alignForward(u64, vmaddr, page_size);
+            return diags.fail(
+                "fatal linker error: non-Zig segments (end 0x{x}) collide with {s} (start 0x{x})",
+                .{ next_vmaddr, seg.segName(), seg.vmaddr },
+            );
+        }
     }
 
     fileoff = mem.alignForward(u32, fileoff, page_size);
@@ -3249,6 +3285,33 @@ pub fn reopenDebugInfo(self: *MachO) !void {
     });
 }
 
+/// Fixed virtual address offsets (relative to `base_vmaddr`, the aligned end
+/// of `__PAGEZERO`) for the incrementally grown Zig segments in non-relocatable
+/// Mach-O outputs.
+///
+/// Capacities between consecutive offsets:
+/// - `__TEXT_ZIG`:  256 MiB (`0x0400_0000 .. 0x1400_0000`), widened from 128 MiB
+///   to accommodate large self-hosted aarch64 builds. Branches inside a >123 MiB
+///   `__TEXT_ZIG` are kept within ARM64's signed `i28` displacement by the
+///   dual-thunk layout in `createZigTextThunks`.
+/// - `__CONST_ZIG`: 128 MiB (`0x1400_0000 .. 0x1c00_0000`).
+/// - `__DATA_ZIG`:  128 MiB (`0x1c00_0000 .. 0x2400_0000`).
+/// - `__BSS_ZIG`:   starts at `0x2400_0000` (576 MiB), well inside ARM64 ADRP's
+///   ±4 GiB reach from every other segment.
+///
+/// Every offset is 16 KiB (`0x4000`) aligned to satisfy Apple Silicon page size.
+const zig_text_vmaddr_offset: u64 = 0x0400_0000;
+const zig_const_vmaddr_offset: u64 = 0x1400_0000;
+const zig_data_vmaddr_offset: u64 = 0x1c00_0000;
+const zig_bss_vmaddr_offset: u64 = 0x2400_0000;
+
+/// Returns the page-aligned base virtual address immediately following
+/// `__PAGEZERO` (matching the offset anchor used by `initMetadata`).
+fn getBaseVmaddr(self: MachO) u64 {
+    const pagezero_size = self.pagezero_size orelse default_pagezero_size;
+    return mem.alignBackward(u64, pagezero_size, self.getPageSize());
+}
+
 // TODO: move to ZigObject
 fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
     const comp = self.base.comp;
@@ -3256,10 +3319,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
     const io = comp.io;
 
     if (!self.base.isRelocatable()) {
-        const base_vmaddr = blk: {
-            const pagezero_size = self.pagezero_size orelse default_pagezero_size;
-            break :blk mem.alignBackward(u64, pagezero_size, self.getPageSize());
-        };
+        const base_vmaddr = self.getBaseVmaddr();
 
         {
             const filesize = options.program_code_size_hint;
@@ -3267,7 +3327,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_text_seg_index = try self.addSegment("__TEXT_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x4000000,
+                .vmaddr = base_vmaddr + zig_text_vmaddr_offset,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .EXEC = true },
             });
@@ -3279,7 +3339,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_const_seg_index = try self.addSegment("__CONST_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0xc000000,
+                .vmaddr = base_vmaddr + zig_const_vmaddr_offset,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3291,7 +3351,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_data_seg_index = try self.addSegment("__DATA_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x10000000,
+                .vmaddr = base_vmaddr + zig_data_vmaddr_offset,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3300,7 +3360,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
         {
             const memsize: u64 = 1024;
             self.zig_bss_seg_index = try self.addSegment("__BSS_ZIG", .{
-                .vmaddr = base_vmaddr + 0x14000000,
+                .vmaddr = base_vmaddr + zig_bss_vmaddr_offset,
                 .vmsize = memsize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3590,6 +3650,7 @@ pub fn isZigSegment(self: MachO, seg_id: u8) bool {
         self.zig_const_seg_index,
         self.zig_data_seg_index,
         self.zig_bss_seg_index,
+        self.zig_thunk_seg_index,
     }) |maybe_index| {
         if (maybe_index) |index| {
             if (index == seg_id) return true;
@@ -3604,6 +3665,7 @@ pub fn isZigSection(self: MachO, sect_id: u8) bool {
         self.zig_const_sect_index,
         self.zig_data_sect_index,
         self.zig_bss_sect_index,
+        self.zig_thunk_sect_index,
     }) |maybe_index| {
         if (maybe_index) |index| {
             if (index == sect_id) return true;
@@ -5207,6 +5269,52 @@ fn scanThunkRelocs(thunk_index: Thunk.Index, gpa: Allocator, atoms: []const Mach
     }
 }
 
+/// Selects which range-extension thunk region serves an atom inside
+/// `__TEXT_ZIG,__text_zig`.
+///
+/// When `section_size <= max_allowed_distance`, a single thunk appended at the
+/// end of `__text_zig` (`.high`) is reachable from every atom, avoiding any
+/// extra Mach-O segment or section for normal-sized binaries. Once `__text_zig`
+/// exceeds `max_allowed_distance` inside its widened 256 MiB window, atoms in
+/// the lower half branch backwards to a dedicated `__THUNK_ZIG,__thunk_zig`
+/// segment immediately below `__TEXT_ZIG` (`.low`), while atoms in the upper
+/// half branch forwards to the end-of-section thunk (`.high`).
+const ZigTextThunkSlot = enum {
+    low,
+    high,
+};
+
+fn selectZigTextThunkSlot(section_size: u64, atom_value: u64) ZigTextThunkSlot {
+    if (section_size <= max_allowed_distance) return .high;
+    return if (atom_value < section_size / 2) .low else .high;
+}
+
+/// Computes the page-aligned virtual address for `__THUNK_ZIG` immediately
+/// below `zig_text_vmaddr`, ensuring it neither underflows nor collides with
+/// `min_vmaddr` (the aligned end of `__PAGEZERO`).
+fn computeLowThunkVmaddr(
+    zig_text_vmaddr: u64,
+    min_vmaddr: u64,
+    low_thunk_size: u64,
+    page_size: u64,
+) error{LowThunkOutOfSpace}!u64 {
+    if (low_thunk_size == 0 or page_size == 0) return error.LowThunkOutOfSpace;
+    if (low_thunk_size > zig_text_vmaddr) return error.LowThunkOutOfSpace;
+    const raw_start = zig_text_vmaddr - low_thunk_size;
+    const aligned_start = mem.alignBackward(u64, raw_start, page_size);
+    if (aligned_start < min_vmaddr) return error.LowThunkOutOfSpace;
+    return aligned_start;
+}
+
+/// Returns whether an ARM64 direct branch displacement from `src_addr` to
+/// `dst_addr` fits in signed `i28` (`[-128 MiB, +128 MiB)`).
+///
+/// Subtraction is performed in `i128` so extreme `u64` inputs cannot overflow.
+fn isBranchDispReachableI28(src_addr: u64, dst_addr: u64) bool {
+    const disp: i128 = @as(i128, dst_addr) - @as(i128, src_addr);
+    return math.cast(i28, disp) != null;
+}
+
 /// Creates range-extension thunks for `__TEXT_ZIG,__text_zig` on architectures
 /// with limited branch displacement (e.g. aarch64 +/-128 MiB `i28`).
 ///
@@ -5217,11 +5325,18 @@ fn scanThunkRelocs(thunk_index: Thunk.Index, gpa: Allocator, atoms: []const Mach
 /// with `extra.thunk == 0` (either out-of-bounds or pointing at `__TEXT,__text`'s
 /// thunk).
 ///
-/// This pass scans all alive `ZigObject` atoms in `sect_id`, collects any
+/// This pass scans all alive `ZigObject` atoms in `sect_id` and collects any
 /// `.branch` relocation targets that are not directly reachable (including all
-/// cross-section branches to `__TEXT,__stubs` or `__TEXT,__text`), and if any
-/// exist, appends a single `Thunk` at the end of `sect_id` via `growSection`
-/// and attaches its index to each atom that requires it.
+/// cross-section branches to `__TEXT,__stubs` or `__TEXT,__text`):
+/// - Fast path (`section_size <= max_allowed_distance`): appends a single thunk
+///   at the end of `sect_id` via `growSection` with zero extra segments.
+/// - Dual-thunk path (`section_size > max_allowed_distance`): partitions atoms
+///   at `section_size / 2` via `selectZigTextThunkSlot`, placing the `.low`
+///   thunk in a page-aligned `__THUNK_ZIG,__thunk_zig` segment immediately
+///   below `__TEXT_ZIG` and the `.high` thunk at the end of `__text_zig`.
+///
+/// Exact `i28` reachability is verified from the extreme callsite offsets of
+/// each group to both ends of its assigned thunk before returning.
 fn createZigTextThunks(macho_file: *MachO, sect_id: u8) !void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -5229,47 +5344,160 @@ fn createZigTextThunks(macho_file: *MachO, sect_id: u8) !void {
     const zo = macho_file.getZigObject() orelse return;
     const gpa = macho_file.base.comp.gpa;
 
-    var maybe_thunk_index: ?Thunk.Index = null;
+    const initial_header = macho_file.sections.items(.header)[sect_id];
+    const section_size = initial_header.size;
+    const text_addr = initial_header.addr;
+
+    var maybe_low_thunk_index: ?Thunk.Index = null;
+    var maybe_high_thunk_index: ?Thunk.Index = null;
+    var min_low_callsite: u64 = math.maxInt(u64);
+    var max_low_callsite: u64 = 0;
+    var min_high_callsite: u64 = math.maxInt(u64);
+    var max_high_callsite: u64 = 0;
 
     for (zo.getAtoms()) |atom_index| {
         const atom = zo.getAtom(atom_index) orelse continue;
         if (!atom.isAlive()) continue;
         if (atom.out_n_sect != sect_id) continue;
 
-        var needs_thunk = false;
+        const slot = selectZigTextThunkSlot(section_size, atom.value);
+        var atom_thunk_index: ?Thunk.Index = null;
+
         for (atom.getRelocs(macho_file)) |rel| {
             if (rel.type != .branch) continue;
             if (isReachable(atom, rel, macho_file)) continue;
 
-            const thunk_index = maybe_thunk_index orelse blk: {
-                const idx = try macho_file.addThunk();
-                const th = macho_file.getThunk(idx);
-                th.out_n_sect = sect_id;
-                try macho_file.sections.items(.thunks)[sect_id].append(gpa, idx);
-                maybe_thunk_index = idx;
-                break :blk idx;
+            const saddr: u64 = text_addr + atom.value + (rel.offset - atom.off);
+            const thunk_index = switch (slot) {
+                .low => blk: {
+                    min_low_callsite = @min(min_low_callsite, saddr);
+                    max_low_callsite = @max(max_low_callsite, saddr);
+                    const idx = maybe_low_thunk_index orelse init: {
+                        const new_idx = try macho_file.addThunk();
+                        maybe_low_thunk_index = new_idx;
+                        break :init new_idx;
+                    };
+                    break :blk idx;
+                },
+                .high => blk: {
+                    min_high_callsite = @min(min_high_callsite, saddr);
+                    max_high_callsite = @max(max_high_callsite, saddr);
+                    const idx = maybe_high_thunk_index orelse init: {
+                        const new_idx = try macho_file.addThunk();
+                        maybe_high_thunk_index = new_idx;
+                        break :init new_idx;
+                    };
+                    break :blk idx;
+                },
             };
+            // Never retain a *Thunk pointer across addThunk(), which may reallocate.
             const thunk = macho_file.getThunk(thunk_index);
             try thunk.symbols.put(gpa, rel.getTargetSymbolRef(atom.*, macho_file), {});
-            needs_thunk = true;
+            atom_thunk_index = thunk_index;
         }
-        if (needs_thunk) {
-            atom.addExtra(.{ .thunk = maybe_thunk_index.? }, macho_file);
+        if (atom_thunk_index) |thunk_index| {
+            atom.addExtra(.{ .thunk = thunk_index }, macho_file);
         }
     }
 
-    const thunk_index = maybe_thunk_index orelse return;
-    const thunk = macho_file.getThunk(thunk_index);
-    const thunk_size = thunk.size();
-    assert(thunk_size > 0);
+    if (maybe_low_thunk_index) |low_idx| {
+        const low_thunk_size = macho_file.getThunk(low_idx).size();
+        assert(low_thunk_size > 0);
 
-    const header = &macho_file.sections.items(.header)[sect_id];
-    const thunk_offset = Atom.Alignment.@"4".forward(header.size);
-    thunk.value = thunk_offset;
-    header.@"align" = @max(header.@"align", Atom.Alignment.@"4".toLog2Units());
-    try macho_file.growSection(sect_id, thunk_offset + thunk_size);
+        const page_size = macho_file.getPageSize();
+        const zig_text_seg_id = macho_file.zig_text_seg_index orelse return error.ThunkRangeOverflow;
+        const zig_text_vmaddr = macho_file.segments.items[zig_text_seg_id].vmaddr;
+        const base_vmaddr = macho_file.getBaseVmaddr();
+        const low_vmaddr = try computeLowThunkVmaddr(zig_text_vmaddr, base_vmaddr, low_thunk_size, page_size);
+        const low_fileoff = try macho_file.findFreeSpace(low_thunk_size, page_size);
 
-    log.debug("zig text thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
+        const low_seg_id = try macho_file.addSegment("__THUNK_ZIG", .{
+            .fileoff = low_fileoff,
+            .filesize = 0,
+            .vmaddr = low_vmaddr,
+            .vmsize = 0,
+            .prot = .{ .READ = true, .EXEC = true },
+        });
+        macho_file.zig_thunk_seg_index = low_seg_id;
+
+        const low_sect_id = try macho_file.addSection("__THUNK_ZIG", "__thunk_zig", .{
+            .alignment = Atom.Alignment.@"4".toLog2Units(),
+            .flags = macho.S_REGULAR | macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+        });
+        macho_file.zig_thunk_sect_index = low_sect_id;
+
+        {
+            const low_sect = &macho_file.sections.items(.header)[low_sect_id];
+            low_sect.addr = low_vmaddr;
+            low_sect.offset = try macho_file.cast(u32, low_fileoff);
+            low_sect.size = 0;
+            macho_file.sections.items(.segment_id)[low_sect_id] = low_seg_id;
+        }
+
+        // writeLoadCommands assumes sections remain grouped and ordered by segment.
+        if (low_sect_id > 0) {
+            const headers = macho_file.sections.items(.header);
+            assert(sectionLessThan({}, headers[low_sect_id - 1], headers[low_sect_id]));
+        }
+
+        // Grow immediately so file length and segment/section sizes match __text_zig
+        // before allocateSections can relocate the section.
+        try macho_file.growSection(low_sect_id, low_thunk_size);
+
+        {
+            const low_thunk = macho_file.getThunk(low_idx);
+            low_thunk.out_n_sect = low_sect_id;
+            low_thunk.value = 0;
+        }
+        try macho_file.sections.items(.thunks)[low_sect_id].append(gpa, low_idx);
+
+        const low_thunk_end = low_vmaddr + low_thunk_size - 4;
+        if (!isBranchDispReachableI28(min_low_callsite, low_vmaddr) or
+            !isBranchDispReachableI28(min_low_callsite, low_thunk_end) or
+            !isBranchDispReachableI28(max_low_callsite, low_vmaddr) or
+            !isBranchDispReachableI28(max_low_callsite, low_thunk_end))
+        {
+            return error.ThunkRangeOverflow;
+        }
+
+        log.debug("zig low text thunk({d}) : {f}", .{
+            low_idx,
+            macho_file.getThunk(low_idx).fmt(macho_file),
+        });
+    }
+
+    if (maybe_high_thunk_index) |high_idx| {
+        const high_thunk_size = macho_file.getThunk(high_idx).size();
+        assert(high_thunk_size > 0);
+
+        const high_thunk_offset = Atom.Alignment.@"4".forward(section_size);
+        {
+            const high_thunk = macho_file.getThunk(high_idx);
+            high_thunk.out_n_sect = sect_id;
+            high_thunk.value = high_thunk_offset;
+        }
+        try macho_file.sections.items(.thunks)[sect_id].append(gpa, high_idx);
+        macho_file.sections.items(.header)[sect_id].@"align" = @max(
+            macho_file.sections.items(.header)[sect_id].@"align",
+            Atom.Alignment.@"4".toLog2Units(),
+        );
+        try macho_file.growSection(sect_id, high_thunk_offset + high_thunk_size);
+
+        const high_thunk_addr = macho_file.sections.items(.header)[sect_id].addr + high_thunk_offset;
+        const high_thunk_end = high_thunk_addr + high_thunk_size - 4;
+        if (!isBranchDispReachableI28(min_high_callsite, high_thunk_addr) or
+            !isBranchDispReachableI28(min_high_callsite, high_thunk_end) or
+            !isBranchDispReachableI28(max_high_callsite, high_thunk_addr) or
+            !isBranchDispReachableI28(max_high_callsite, high_thunk_end))
+        {
+            return error.ThunkRangeOverflow;
+        }
+
+        log.debug("zig high text thunk({d}) : {f}", .{
+            high_idx,
+            macho_file.getThunk(high_idx).fmt(macho_file),
+        });
+    }
 }
 
 fn isReachable(atom: *const Atom, rel: Relocation, macho_file: *MachO) bool {
@@ -5407,3 +5635,197 @@ const Value = @import("../Value.zig");
 const UnwindInfo = @import("MachO/UnwindInfo.zig");
 const WeakBind = bind.WeakBind;
 const ZigObject = @import("MachO/ZigObject.zig");
+
+test "MachO zig segment virtual memory layout" {
+    const mib: u64 = 1024 * 1024;
+    const page_size: u64 = 0x4000;
+    const four_gib: u64 = 4 * 1024 * 1024 * 1024;
+
+    // 16 KiB aligned
+    try std.testing.expectEqual(@as(u64, 0), zig_text_vmaddr_offset % page_size);
+    try std.testing.expectEqual(@as(u64, 0), zig_const_vmaddr_offset % page_size);
+    try std.testing.expectEqual(@as(u64, 0), zig_data_vmaddr_offset % page_size);
+    try std.testing.expectEqual(@as(u64, 0), zig_bss_vmaddr_offset % page_size);
+
+    // Strictly ordered
+    try std.testing.expect(zig_text_vmaddr_offset < zig_const_vmaddr_offset);
+    try std.testing.expect(zig_const_vmaddr_offset < zig_data_vmaddr_offset);
+    try std.testing.expect(zig_data_vmaddr_offset < zig_bss_vmaddr_offset);
+
+    // Capacities
+    try std.testing.expect(zig_const_vmaddr_offset - zig_text_vmaddr_offset >= 256 * mib);
+    try std.testing.expect(zig_data_vmaddr_offset - zig_const_vmaddr_offset >= 128 * mib);
+    try std.testing.expect(zig_bss_vmaddr_offset - zig_data_vmaddr_offset >= 128 * mib);
+
+    // Well within ARM64 ADRP +/-4 GiB range
+    try std.testing.expect(zig_bss_vmaddr_offset < four_gib);
+}
+
+test "MachO selectZigTextThunkSlot single and dual thunk threshold" {
+    const mib: u64 = 1024 * 1024;
+
+    // At or below max_allowed_distance: always .high (single-thunk fast path)
+    try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(0, 0));
+    try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(100 * mib, 0));
+    try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(100 * mib, 50 * mib));
+    try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(max_allowed_distance, 0));
+    try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(max_allowed_distance, max_allowed_distance / 2 - 4));
+
+    // Above max_allowed_distance: partition at midpoint
+    inline for ([_]u64{ max_allowed_distance + 4, 140 * mib, 240 * mib }) |section_size| {
+        const midpoint = section_size / 2;
+        try std.testing.expectEqual(ZigTextThunkSlot.low, selectZigTextThunkSlot(section_size, 0));
+        try std.testing.expectEqual(ZigTextThunkSlot.low, selectZigTextThunkSlot(section_size, midpoint - 4));
+        try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(section_size, midpoint));
+        try std.testing.expectEqual(ZigTextThunkSlot.high, selectZigTextThunkSlot(section_size, section_size - 4));
+    }
+}
+
+test "MachO computeLowThunkVmaddr placement and overflow checks" {
+    const page_size: u64 = 0x4000;
+    const min_vmaddr: u64 = default_pagezero_size;
+    const zig_text_vmaddr: u64 = min_vmaddr + 0x0400_0000;
+
+    // Exact page multiple
+    {
+        const size: u64 = 0x8000;
+        const vmaddr = try computeLowThunkVmaddr(zig_text_vmaddr, min_vmaddr, size, page_size);
+        try std.testing.expectEqual(zig_text_vmaddr - 0x8000, vmaddr);
+        try std.testing.expectEqual(@as(u64, 0), vmaddr % page_size);
+        try std.testing.expect(vmaddr + size <= zig_text_vmaddr);
+    }
+
+    // Non-page-multiple size rounds down to page boundary without overlap
+    {
+        const size: u64 = 0x400c;
+        const vmaddr = try computeLowThunkVmaddr(zig_text_vmaddr, min_vmaddr, size, page_size);
+        try std.testing.expectEqual(zig_text_vmaddr - 0x8000, vmaddr);
+        try std.testing.expectEqual(@as(u64, 0), vmaddr % page_size);
+        try std.testing.expect(vmaddr + size <= zig_text_vmaddr);
+    }
+
+    // Tiny trampoline size (12 bytes)
+    {
+        const size: u64 = 12;
+        const vmaddr = try computeLowThunkVmaddr(zig_text_vmaddr, min_vmaddr, size, page_size);
+        try std.testing.expectEqual(zig_text_vmaddr - page_size, vmaddr);
+        try std.testing.expect(vmaddr + size <= zig_text_vmaddr);
+    }
+
+    // Zero size rejected
+    try std.testing.expectError(
+        error.LowThunkOutOfSpace,
+        computeLowThunkVmaddr(zig_text_vmaddr, min_vmaddr, 0, page_size),
+    );
+
+    // Underflow rejected
+    try std.testing.expectError(
+        error.LowThunkOutOfSpace,
+        computeLowThunkVmaddr(0x1000, 0, 0x2000, page_size),
+    );
+
+    // Fits exactly at min_vmaddr
+    {
+        const gap = zig_text_vmaddr - min_vmaddr;
+        const vmaddr = try computeLowThunkVmaddr(zig_text_vmaddr, min_vmaddr, gap, page_size);
+        try std.testing.expectEqual(min_vmaddr, vmaddr);
+    }
+
+    // Exceeds gap by 1 byte collides with min_vmaddr
+    {
+        const gap = zig_text_vmaddr - min_vmaddr;
+        try std.testing.expectError(
+            error.LowThunkOutOfSpace,
+            computeLowThunkVmaddr(zig_text_vmaddr, min_vmaddr, gap + 1, page_size),
+        );
+    }
+}
+
+test "MachO isBranchDispReachableI28 exact ARM64 i28 bounds" {
+    const base: u64 = default_pagezero_size + 0x0400_0000;
+    const mib128: u64 = 128 * 1024 * 1024;
+
+    try std.testing.expect(isBranchDispReachableI28(base, base));
+    try std.testing.expect(isBranchDispReachableI28(base, base + mib128 - 4));
+    try std.testing.expect(isBranchDispReachableI28(base, base + mib128 - 1));
+    try std.testing.expect(!isBranchDispReachableI28(base, base + mib128));
+    try std.testing.expect(isBranchDispReachableI28(base + mib128, base));
+    try std.testing.expect(!isBranchDispReachableI28(base + mib128 + 1, base));
+    try std.testing.expect(!isBranchDispReachableI28(base + mib128 + 4, base));
+
+    // Extreme u64 values must not overflow signed arithmetic
+    try std.testing.expect(!isBranchDispReachableI28(0, std.math.maxInt(u64)));
+    try std.testing.expect(!isBranchDispReachableI28(std.math.maxInt(u64), 0));
+    try std.testing.expect(isBranchDispReachableI28(std.math.maxInt(u64), std.math.maxInt(u64) - 4));
+}
+
+test "MachO __THUNK_ZIG segment and section ordering" {
+    try std.testing.expectEqual(@as(u8, 0xe), getSegmentRank("__THUNK_ZIG"));
+    try std.testing.expect(getSegmentRank("__THUNK_ZIG") > getSegmentRank("__ZIG_CUSTOM"));
+    try std.testing.expect(segmentLessThan({}, "__TEXT_ZIG", "__THUNK_ZIG"));
+    try std.testing.expect(segmentLessThan({}, "__ZIG_CUSTOM", "__THUNK_ZIG"));
+    try std.testing.expect(segmentLessThan({}, "__THUNK_ZIG", "__LINKEDIT"));
+
+    const text_zig: macho.section_64 = .{
+        .sectname = makeStaticString("__text_zig"),
+        .segname = makeStaticString("__TEXT_ZIG"),
+        .flags = macho.S_REGULAR | macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+    };
+    const custom_zig: macho.section_64 = .{
+        .sectname = makeStaticString("__meta"),
+        .segname = makeStaticString("__ZIG_CUSTOM"),
+        .flags = macho.S_REGULAR,
+    };
+    const thunk_zig: macho.section_64 = .{
+        .sectname = makeStaticString("__thunk_zig"),
+        .segname = makeStaticString("__THUNK_ZIG"),
+        .flags = macho.S_REGULAR | macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+    };
+    try std.testing.expect(sectionLessThan({}, text_zig, thunk_zig));
+    try std.testing.expect(!sectionLessThan({}, thunk_zig, text_zig));
+    try std.testing.expect(sectionLessThan({}, custom_zig, thunk_zig));
+    try std.testing.expect(!sectionLessThan({}, thunk_zig, custom_zig));
+}
+
+test "MachO nonZigCollidesWithZigSegment page boundary check" {
+    const page_size: u64 = 0x4000;
+    const zig_seg_vmaddr: u64 = default_pagezero_size + zig_text_vmaddr_offset;
+
+    try std.testing.expect(!nonZigCollidesWithZigSegment(zig_seg_vmaddr - page_size, zig_seg_vmaddr, page_size));
+    try std.testing.expect(!nonZigCollidesWithZigSegment(zig_seg_vmaddr, zig_seg_vmaddr, page_size));
+    try std.testing.expect(nonZigCollidesWithZigSegment(zig_seg_vmaddr + 1, zig_seg_vmaddr, page_size));
+    try std.testing.expect(nonZigCollidesWithZigSegment(zig_seg_vmaddr - page_size + 1, zig_seg_vmaddr - page_size, page_size));
+}
+
+test "MachO dual-thunk synthetic reachability across 100 MiB, 140 MiB, and 240 MiB" {
+    const mib: u64 = 1024 * 1024;
+    const page_size: u64 = 0x4000;
+    const thunk_size: u64 = 256 * 1024;
+    const base_vmaddr: u64 = default_pagezero_size;
+    const zig_text_vmaddr: u64 = base_vmaddr + zig_text_vmaddr_offset;
+
+    const low_start = try computeLowThunkVmaddr(zig_text_vmaddr, base_vmaddr, thunk_size, page_size);
+    const low_end = low_start + thunk_size - 4;
+    try std.testing.expect(low_start + thunk_size <= zig_text_vmaddr);
+
+    inline for ([_]u64{ 100 * mib, 140 * mib, 240 * mib }) |section_size| {
+        const midpoint = section_size / 2;
+        const high_start = zig_text_vmaddr + Atom.Alignment.@"4".forward(section_size);
+        const high_end = high_start + thunk_size - 4;
+
+        for ([_]u64{ 0, midpoint - 4, midpoint, section_size - 4 }) |atom_value| {
+            const callsite = zig_text_vmaddr + atom_value;
+            const slot = selectZigTextThunkSlot(section_size, atom_value);
+            switch (slot) {
+                .low => {
+                    try std.testing.expect(isBranchDispReachableI28(callsite, low_start));
+                    try std.testing.expect(isBranchDispReachableI28(callsite, low_end));
+                },
+                .high => {
+                    try std.testing.expect(isBranchDispReachableI28(callsite, high_start));
+                    try std.testing.expect(isBranchDispReachableI28(callsite, high_end));
+                },
+            }
+        }
+    }
+}

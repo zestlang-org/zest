@@ -67,12 +67,35 @@ jobs:
           "${ZEST_DIR}/bin/zest" version
           "${ZEST_DIR}/bin/zest" env
 
+      - name: Build stage-1 bootstrap Zest (aarch64-macos dev profile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE1_DIR="${RUNNER_TEMP}/zest-stage1"
+          rm -rf "${STAGE1_DIR}"
+          rc=0
+          ZIG_LIB_DIR="${PWD}/lib" zest build -j"${ZEST_JOBS}" -p "${STAGE1_DIR}" -Ddev=aarch64-macos -Doptimize=ReleaseFast -Dcpu=baseline -Dstrip -Duse-llvm=false -Dno-lib -Dno-langref || rc=$?
+          if (( rc != 0 )); then
+            echo "=== stage-1 zest build failed (exit ${rc}); checking macOS crash reports ==="
+            sleep 5
+            for ips in ~/Library/Logs/DiagnosticReports/zest*.ips ~/Library/Logs/DiagnosticReports/maker*.ips /Library/Logs/DiagnosticReports/zest*.ips /Library/Logs/DiagnosticReports/maker*.ips; do
+              if [[ -f "${ips}" ]]; then
+                echo "=== CRASH REPORT: ${ips} ==="
+                cat "${ips}"
+              fi
+            done
+            exit "${rc}"
+          fi
+          "${STAGE1_DIR}/bin/zest" version
+          ZIG_LIB_DIR="${PWD}/lib" "${STAGE1_DIR}/bin/zest" env
+
       - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA, baseline CPU)
         shell: bash
         run: |
           set -euo pipefail
+          STAGE1_ZEST="${RUNNER_TEMP}/zest-stage1/bin/zest"
           rc=0
-          ZIG_LIB_DIR="${PWD}/lib" zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dcpu=baseline -Dstrip -Duse-llvm=false -Dno-langref || rc=$?
+          ZIG_LIB_DIR="${PWD}/lib" "${STAGE1_ZEST}" build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dcpu=baseline -Dstrip -Duse-llvm=false -Dno-langref || rc=$?
           if (( rc != 0 )); then
             echo "=== zest build failed (exit ${rc}); checking macOS crash reports ==="
             sleep 5

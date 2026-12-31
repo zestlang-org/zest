@@ -29,6 +29,14 @@ pub const Env = enum {
     /// - `zig build-* -fincremental -fno-llvm -fno-lld -target aarch64-linux --listen=-`
     @"aarch64-linux",
 
+    /// - sema
+    /// - `zig build-* -fincremental -fno-llvm -fno-lld -target aarch64-macos --listen=-`
+    /// Matches `.@"aarch64-linux"` / `.@"x86_64-linux"` / `.@"x86_64-windows"` and
+    /// enables a compact stage-1 macOS bootstrap compiler (excluding unrelated
+    /// backends, linkers, and developer tools so bootstrap compilers with tighter
+    /// `__TEXT_ZIG` limits can self-host cleanly).
+    @"aarch64-macos",
+
     /// - `zig build-* -ofmt=c`
     cbe,
 
@@ -188,6 +196,20 @@ pub const Env = enum {
                 .aarch64_backend,
                 .elf_linker,
                 .elf2_linker,
+                => true,
+                else => Env.sema.supports(feature),
+            },
+            .@"aarch64-macos" => switch (feature) {
+                .stdio_listen,
+                .incremental,
+                .legalize,
+                .aarch64_backend,
+                .macho_linker,
+                .macho2_linker,
+                .ar_command,
+                .jit_command,
+                .version_command,
+                .env_command,
                 => true,
                 else => Env.sema.supports(feature),
             },
@@ -384,6 +406,7 @@ pub fn checkAll(comptime features: []const Feature) if (env.supportsAll(features
 }
 
 const build_options = @import("build_options");
+const std = @import("std");
 
 pub const env: Env = if (@hasDecl(build_options, "dev"))
     @field(Env, @tagName(build_options.dev))
@@ -393,3 +416,46 @@ else if (@hasDecl(build_options, "only_core_functionality") and build_options.on
     .core
 else
     .full;
+
+test "dev Env aarch64-macos supports self-host features and excludes unrelated ones" {
+    const macos: Env = .@"aarch64-macos";
+
+    // Required for self-hosting `zest build` on Apple Silicon macOS
+    const required = [_]Feature{
+        .stdio_listen,
+        .incremental,
+        .legalize,
+        .aarch64_backend,
+        .macho_linker,
+        .macho2_linker,
+        .ar_command,
+        .jit_command,
+        .version_command,
+        .env_command,
+        .build_exe_command,
+        .build_lib_command,
+        .build_obj_command,
+        .test_command,
+        .run_command,
+        .sema,
+        .ast_gen,
+        .make_executable,
+        .make_writable,
+    };
+    inline for (required) |feature| {
+        try std.testing.expect(macos.supports(feature));
+    }
+
+    // Heavy unrelated backends, linkers, and tools must stay excluded
+    const excluded = [_]Feature{
+        .x86_64_backend,
+        .elf_linker,
+        .coff_linker,
+        .wasm_backend,
+        .lsp_command,
+        .dap_command,
+    };
+    inline for (excluded) |feature| {
+        try std.testing.expect(!macos.supports(feature));
+    }
+}
