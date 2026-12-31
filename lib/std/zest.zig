@@ -21,6 +21,9 @@ const native_endian = builtin.target.cpu.arch.endian();
 /// Single-threaded deterministic cooperative-fiber `std.Io` runtime for simulation testing.
 pub const SimIo = @import("zest/sim_io.zig").SimIo;
 
+/// Zero-overhead ABI-stable async fiber debug registry exported for `zest dap`.
+pub const fiber_debug = @import("zest/fiber_debug.zig");
+
 /// Native M:N Linux `io_uring` async runtime with Core `.zest` scheduler and `PBUF_RING`.
 pub const uring = @import("zest/uring.zig");
 /// Convenience alias for `std.zest.uring.Uring`.
@@ -4830,6 +4833,7 @@ test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and 
 test {
     _ = @import("zest/arena_math.zest");
     _ = @import("zest/arena_test.zig");
+    _ = @import("zest/fiber_debug.zig");
     _ = @import("zest/gpu.zig");
     _ = @import("zest/slot_map.zest");
     _ = @import("zest/slot_map_test.zig");

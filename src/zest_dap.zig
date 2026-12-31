@@ -22,14 +22,35 @@ const ElfFile = std.debug.ElfFile;
 const Dwarf = std.debug.Dwarf;
 
 pub const proto = @import("zest_dap_proto.zest");
+pub const rsp = @import("zest_dap_rsp.zest");
+pub const LinuxAarch64PtraceBackend = @import("zest_dap_linux_arm64.zig").LinuxAarch64PtraceBackend;
+pub const MacosAarch64DebugserverBackend = @import("zest_dap_macos_arm64.zig").MacosAarch64DebugserverBackend;
+pub const WindowsX86DebugBackend = @import("zest_dap_windows_x86.zig").WindowsX86DebugBackend;
 
 const is_linux_x86_64 = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+
+/// Comptime-selected native debugger backend for the current host OS and architecture.
+///
+/// Supports Linux `x86_64` (`ptrace`), Linux `aarch64` (`ptrace` + `PTRACE_GETREGSET`),
+/// macOS `aarch64` (`debugserver`/`lldb-server` GDB RSP), and Windows `x86_64` (Win32 Debug API),
+/// all structurally implementing `proto.DebuggerBackend`.
+pub const NativeBackend = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+    LinuxX86PtraceBackend
+else if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+    LinuxAarch64PtraceBackend
+else if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)
+    MacosAarch64DebugserverBackend
+else if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64)
+    WindowsX86DebugBackend
+else
+    LinuxX86PtraceBackend;
 
 const usage_dap =
     \\Usage: zest dap [options]
     \\
     \\  Start the in-tree Zest Debug Adapter Protocol (DAP) server over stdio.
-    \\  Supports native Linux x86_64 debugging via ptrace and DWARF 5 debug info.
+    \\  Supports native debugging on Linux (x86_64/aarch64), macOS (aarch64),
+    \\  and Windows (x86_64), including first-class Zest Async Fiber Inspection.
     \\
     \\Options:
     \\  --stdio          Speak DAP JSON over stdin/stdout (default)
@@ -87,7 +108,7 @@ pub fn run(
         },
     }
 
-    var backend = LinuxX86PtraceBackend.init(gpa, io, environ_map);
+    var backend = NativeBackend.init(gpa, io, environ_map);
     defer backend.deinit();
 
     var session = proto.DapSession.init();
@@ -172,6 +193,7 @@ const max_breakpoints: usize = 256;
 const max_pt_loads: usize = 16;
 const max_step_instructions: usize = 8192;
 const max_line_snap_delta: u32 = 16;
+const max_cached_fibers: usize = 256;
 const int3_opcode: u8 = 0xCC;
 
 /// Native Linux `x86_64` debugger backend using `ptrace` syscalls, `/proc/<pid>/maps`
@@ -200,6 +222,15 @@ pub const LinuxX86PtraceBackend = struct {
 
     frames: [proto.max_stack_frames]FrameContext = @splat(.{}),
     frame_count: usize = 0,
+
+    // Native Async Fiber Inspector state (`__zest_debug_fiber_registry` in target memory).
+    fiber_registry_addr: ?u64 = null,
+    active_fiber_id: u64 = 0,
+    fibers: [max_cached_fibers]proto.FiberEntryView = @splat(.{}),
+    fiber_count: usize = 0,
+    cached_fiber_thread_id: u32 = 0,
+    fiber_frames: [proto.max_stack_frames]FrameContext = @splat(.{}),
+    fiber_frame_count: usize = 0,
 
     /// Initializes a backend handle ready for `launch`.
     pub fn init(gpa: Allocator, io: Io, environ_map: ?*const process.Environ.Map) LinuxX86PtraceBackend {
@@ -259,13 +290,55 @@ pub const LinuxX86PtraceBackend = struct {
         return self.resumeTargetLinux(mode);
     }
 
+    /// Lists the main OS thread (`id = 1`) plus every active and parked Zest async fiber
+    /// discovered via `__zest_debug_fiber_registry` as virtual DAP threads (`id >= 1000`).
+    pub fn listThreads(self: *LinuxX86PtraceBackend, out_threads: []proto.ThreadInfo) proto.BackendError!usize {
+        if (comptime !is_linux_x86_64) return error.UnsupportedPlatform;
+        if (out_threads.len == 0) return 0;
+        out_threads[0] = .{
+            .id = 1,
+            .name = proto.TextBuf(proto.max_name_bytes).fromSliceTrunc("main"),
+        };
+        var count: usize = 1;
+        self.refreshFibersLinux();
+        for (self.fibers[0..self.fiber_count]) |*fib| {
+            if (count >= out_threads.len) break;
+            out_threads[count] = .{
+                .id = proto.fiber_thread_id_base + fib.slot_idx,
+                .name = proto.formatFiberThreadName(fib),
+            };
+            count += 1;
+        }
+        return count;
+    }
+
     /// Unwinds the current call stack via `rip` + `rbp` frame-pointer traversal and
     /// resolves symbol names and source locations through DWARF/symtab.
     pub fn stackTrace(self: *LinuxX86PtraceBackend, out_frames: []proto.StackFrame) proto.BackendError!usize {
         if (comptime !is_linux_x86_64) {
             return error.UnsupportedPlatform;
         }
-        return self.stackTraceLinux(out_frames);
+        return self.stackTraceForThreadLinux(1, out_frames);
+    }
+
+    /// Unwinds either the active OS thread (`thread_id == 1`) or a virtual Zest async fiber
+    /// (`thread_id >= 1000`), walking each parked fiber's saved `rbp`/`rip` chain and
+    /// appending its resolved DWARF spawn site.
+    pub fn stackTraceForThread(
+        self: *LinuxX86PtraceBackend,
+        thread_id: u32,
+        out_frames: []proto.StackFrame,
+    ) proto.BackendError!usize {
+        if (comptime !is_linux_x86_64) return error.UnsupportedPlatform;
+        return self.stackTraceForThreadLinux(thread_id, out_frames);
+    }
+
+    /// Returns `true` when Fiber Inspector metadata is available for `frame_id`.
+    pub fn hasFiberContext(self: *LinuxX86PtraceBackend, frame_id: u32) bool {
+        if (comptime !is_linux_x86_64) return false;
+        if (proto.decodeFrameId(frame_id).thread_id >= proto.fiber_thread_id_base) return true;
+        self.refreshFibersLinux();
+        return self.fiber_count > 0;
     }
 
     /// Reads either CPU registers (`.registers`) or DWARF local variables/parameters
@@ -322,6 +395,11 @@ pub const LinuxX86PtraceBackend = struct {
         self.load_bias = 0;
         self.is_pie = false;
         self.pt_load_count = 0;
+        self.fiber_registry_addr = null;
+        self.active_fiber_id = 0;
+        self.fiber_count = 0;
+        self.cached_fiber_thread_id = 0;
+        self.fiber_frame_count = 0;
 
         // 1. Open and load ELF + DWARF debug info.
         const file = Io.Dir.cwd().openFile(self.io, program, .{}) catch |err| switch (err) {
@@ -475,6 +553,64 @@ pub const LinuxX86PtraceBackend = struct {
         // Transfer ownership of `loaded_elf` only after all fallible launch steps succeed
         // so `errdefer loaded_elf.deinit(self.gpa)` can never double-free `self.elf_file`.
         self.elf_file = loaded_elf;
+        self.fiber_registry_addr = self.findElfSymbolAddr("__zest_debug_fiber_registry");
+    }
+
+    /// Searches the loaded ELF `.symtab` for `sym_name` and returns its PIE-relocated
+    /// runtime virtual address, or `null` if not linked into this binary.
+    fn findElfSymbolAddr(self: *const LinuxX86PtraceBackend, sym_name: []const u8) ?u64 {
+        const ef = if (self.elf_file) |*e| e else return null;
+        const symtab = ef.symtab orelse return null;
+        const strtab = ef.strtab orelse return null;
+        if (symtab.entry_size != @sizeOf(elf.Elf64_Sym) or symtab.bytes.len % symtab.entry_size != 0) return null;
+        const syms: []align(1) const elf.Elf64_Sym = @ptrCast(symtab.bytes);
+        for (syms) |sym| {
+            if (sym.st_name >= strtab.len or sym.st_value == 0) continue;
+            const name = mem.sliceTo(strtab[sym.st_name..], 0);
+            if (mem.eql(u8, name, sym_name)) {
+                return sym.st_value +% self.load_bias;
+            }
+        }
+        return null;
+    }
+
+    /// Reads live and parked async fibers from `__zest_debug_fiber_registry` in target memory.
+    fn refreshFibersLinux(self: *LinuxX86PtraceBackend) void {
+        self.fiber_count = 0;
+        const reg_addr = self.fiber_registry_addr orelse return;
+        if (self.pid == null) return;
+
+        var hdr_bytes: [proto.fiber_header_size]u8 = @splat(0);
+        self.peekBytes(reg_addr, &hdr_bytes) catch return;
+        const hdr = proto.decodeFiberHeader(&hdr_bytes) orelse return;
+        self.active_fiber_id = hdr.active_fiber_id;
+        if (hdr.entries_ptr == 0) return;
+
+        const n_slots: usize = @min(hdr.slot_count, max_cached_fibers);
+        var ent_bytes: [proto.fiber_entry_size]u8 = @splat(0);
+        for (0..n_slots) |idx| {
+            const addr = hdr.entries_ptr +% @as(u64, idx) * hdr.entry_stride;
+            self.peekBytes(addr, &ent_bytes) catch break;
+            var entry = proto.decodeFiberEntry(&ent_bytes) orelse continue;
+            entry.slot_idx = @intCast(idx);
+            if (entry.spawn_file_ptr != 0 and entry.spawn_file_len > 0) {
+                var path_tmp: [proto.max_path_bytes]u8 = @splat(0);
+                const rlen: usize = @intCast(@min(entry.spawn_file_len, proto.max_path_bytes));
+                if (self.peekBytes(entry.spawn_file_ptr, path_tmp[0..rlen])) |_| {
+                    entry.spawn_file = proto.TextBuf(proto.max_path_bytes).fromSliceTrunc(path_tmp[0..rlen]);
+                } else |_| {}
+            } else if (entry.spawn_pc != 0) {
+                const loc = self.resolveRuntimePc(entry.spawn_pc -| 1);
+                if (!loc.source_path.isEmpty()) {
+                    entry.spawn_file = loc.source_path;
+                    entry.spawn_line = loc.line;
+                }
+            }
+            if (self.fiber_count < max_cached_fibers) {
+                self.fibers[self.fiber_count] = entry;
+                self.fiber_count += 1;
+            }
+        }
     }
 
     fn parseElfProgramHeaders(self: *LinuxX86PtraceBackend, mapped: []const u8) void {
@@ -792,6 +928,11 @@ pub const LinuxX86PtraceBackend = struct {
 
     fn resumeTargetLinux(self: *LinuxX86PtraceBackend, mode: proto.StepMode) proto.BackendError!proto.StopEvent {
         if (self.pid == null) return error.NotRunning;
+        // Invalidate cached stack frames from the previous stop so conditional breakpoints
+        // and logpoints at the next stop always read live frame-0 registers/locals.
+        self.frame_count = 0;
+        self.fiber_frame_count = 0;
+        self.cached_fiber_thread_id = 0;
         return switch (mode) {
             .run => self.continueUntilStop(),
             .step_in => self.stepSource(.step_in),
@@ -864,17 +1005,7 @@ pub const LinuxX86PtraceBackend = struct {
             const regs_after = try self.getRegs();
             if (sig != .TRAP) {
                 self.pending_signal = @backingInt(sig);
-                return .{
-                    .stop_event = .{
-                        .stopped = .{
-                            .reason = .signal,
-                            .thread_id = 1,
-                            .pc = regs_after.rip,
-                            .signal = @backingInt(sig),
-                            .description = proto.TextBuf(proto.max_name_bytes).fromFmt("signal {s}", .{@tagName(sig)}),
-                        },
-                    },
-                };
+                return .{ .stop_event = self.makeSignalStopEvent(sig, regs_after) };
             }
             return .{ .stepped = regs_after };
         }
@@ -970,17 +1101,64 @@ pub const LinuxX86PtraceBackend = struct {
             }
 
             self.pending_signal = @backingInt(sig);
-            return .{
-                .stopped = .{
-                    .reason = .signal,
-                    .thread_id = 1,
-                    .pc = regs.rip,
-                    .signal = @backingInt(sig),
-                    .description = proto.TextBuf(proto.max_name_bytes).fromFmt("signal {s}", .{@tagName(sig)}),
-                },
-            };
+            return self.makeSignalStopEvent(sig, regs);
         }
         return error.PtraceFailed;
+    }
+
+    /// Maps fatal Linux signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`) to
+    /// DAP `StopReason.exception` with a human-readable description (detecting Zest/Zig
+    /// `@panic` frames on the stack so crashes stop cleanly instead of silently dying).
+    fn makeSignalStopEvent(self: *LinuxX86PtraceBackend, sig: std.os.linux.SIG, regs: UserRegs) proto.StopEvent {
+        const is_exception = switch (sig) {
+            .ABRT, .SEGV, .BUS, .ILL, .FPE => true,
+            else => false,
+        };
+        const reason: proto.StopReason = if (is_exception) .exception else .signal;
+        var is_panic = (sig == .ABRT);
+        if (!is_panic and is_exception) {
+            const top = self.resolveRuntimePc(regs.rip);
+            if (mem.indexOf(u8, top.func_name.slice(), "panic") != null or
+                mem.indexOf(u8, top.func_name.slice(), "abort") != null)
+            {
+                is_panic = true;
+            }
+        }
+        // Walk up to 6 caller frames to recognize `@panic` when stopped inside libc/syscall `tgkill`.
+        if (!is_panic and is_exception) {
+            var cur_rbp = regs.rbp;
+            var prev_sp = regs.rsp;
+            var depth: usize = 0;
+            while (depth < 6) : (depth += 1) {
+                if (cur_rbp == 0 or cur_rbp < prev_sp or (cur_rbp & 7) != 0) break;
+                const saved_rbp = self.peekWord(cur_rbp) catch break;
+                const ret_addr = self.peekWord(cur_rbp +% 8) catch break;
+                if (ret_addr == 0) break;
+                const loc = self.resolveRuntimePc(ret_addr -| 1);
+                if (mem.indexOf(u8, loc.func_name.slice(), "panic") != null) {
+                    is_panic = true;
+                    break;
+                }
+                if (saved_rbp <= cur_rbp or (saved_rbp - cur_rbp) > 16 * 1024 * 1024) break;
+                prev_sp = cur_rbp;
+                cur_rbp = saved_rbp;
+            }
+        }
+        const desc = if (is_exception and is_panic)
+            proto.TextBuf(proto.max_name_bytes).fromFmt("panic ({s})", .{@tagName(sig)})
+        else if (is_exception)
+            proto.TextBuf(proto.max_name_bytes).fromFmt("exception: {s}", .{@tagName(sig)})
+        else
+            proto.TextBuf(proto.max_name_bytes).fromFmt("signal {s}", .{@tagName(sig)});
+        return .{
+            .stopped = .{
+                .reason = reason,
+                .thread_id = 1,
+                .pc = regs.rip,
+                .signal = @backingInt(sig),
+                .description = desc,
+            },
+        };
     }
 
     /// Continues until a temporary return breakpoint at `ret_addr` fires at or above
@@ -1001,7 +1179,7 @@ pub const LinuxX86PtraceBackend = struct {
             const ev = try self.continueUntilStop();
             switch (ev) {
                 .stopped => |s| {
-                    if (s.reason == .breakpoint or s.reason == .signal) {
+                    if (s.reason == .breakpoint or s.reason == .signal or s.reason == .exception) {
                         return ev;
                     }
                     const cur_regs = try self.getRegs();
@@ -1067,7 +1245,7 @@ pub const LinuxX86PtraceBackend = struct {
                         const cont_ev = try self.continueToReturnFrame(maybe_ret, prev_regs.rsp);
                         switch (cont_ev) {
                             .stopped => |s| {
-                                if (s.reason == .breakpoint or s.reason == .signal) {
+                                if (s.reason == .breakpoint or s.reason == .signal or s.reason == .exception) {
                                     return cont_ev;
                                 }
                                 cur_regs = try self.getRegs();
@@ -1197,35 +1375,41 @@ pub const LinuxX86PtraceBackend = struct {
         return byte[0] == 0x5d or byte[0] == 0xc9 or byte[0] == 0xc3 or byte[0] == 0xc2;
     }
 
-    fn stackTraceLinux(self: *LinuxX86PtraceBackend, out_frames: []proto.StackFrame) proto.BackendError!usize {
-        if (self.pid == null) return error.NotRunning;
-        const regs = try self.getRegs();
-        self.frame_count = 0;
+    /// Unwinds an x86_64 `(rip, rbp, rsp)` chain for either OS thread `1` or a virtual
+    /// async fiber (`thread_id >= 1000`), populating `out_frames` and `out_ctx`.
+    fn unwindX86Chain(
+        self: *LinuxX86PtraceBackend,
+        thread_id: u32,
+        start_rip: u64,
+        start_rbp: u64,
+        start_rsp: u64,
+        is_live_top: bool,
+        out_frames: []proto.StackFrame,
+        out_ctx: []FrameContext,
+    ) usize {
+        const max_out = @min(@min(out_frames.len, out_ctx.len), proto.max_stack_frames);
+        if (max_out == 0 or start_rip == 0) return 0;
 
-        const max_out = @min(out_frames.len, proto.max_stack_frames);
-        if (max_out == 0) return 0;
-
-        // Frame 0: active instruction pointer.
-        const top_loc = self.resolveRuntimePc(regs.rip);
+        const top_loc = self.resolveRuntimePc(start_rip);
         out_frames[0] = .{
-            .id = 0,
+            .id = proto.encodeFrameId(thread_id, 0),
             .name = top_loc.func_name,
             .source_path = top_loc.source_path,
             .line = top_loc.line,
             .column = top_loc.column,
-            .pc = regs.rip,
+            .pc = start_rip,
         };
-        self.frames[0] = .{
-            .pc = regs.rip,
-            .rbp = regs.rbp,
-            .rsp = regs.rsp,
-            .is_top_frame = true,
+        out_ctx[0] = .{
+            .pc = start_rip,
+            .rbp = start_rbp,
+            .rsp = start_rsp,
+            .is_top_frame = is_live_top,
         };
         var count: usize = 1;
 
         // Walk the `rbp` frame-pointer chain with alignment, monotonicity, and span guards.
-        var cur_rbp = regs.rbp;
-        var prev_sp = regs.rsp;
+        var cur_rbp = start_rbp;
+        var prev_sp = start_rsp;
         while (count < max_out) {
             if (cur_rbp == 0 or cur_rbp < prev_sp or (cur_rbp & 7) != 0) break;
             const saved_rbp = self.peekWord(cur_rbp) catch break;
@@ -1235,14 +1419,14 @@ pub const LinuxX86PtraceBackend = struct {
             const lookup_pc = if (ret_addr > 0) ret_addr - 1 else ret_addr;
             const loc = self.resolveRuntimePc(lookup_pc);
             out_frames[count] = .{
-                .id = @intCast(count),
+                .id = proto.encodeFrameId(thread_id, @intCast(count)),
                 .name = loc.func_name,
                 .source_path = loc.source_path,
                 .line = loc.line,
                 .column = loc.column,
                 .pc = ret_addr,
             };
-            self.frames[count] = .{
+            out_ctx[count] = .{
                 .pc = lookup_pc,
                 .rbp = saved_rbp,
                 .rsp = cur_rbp +% 16,
@@ -1255,9 +1439,53 @@ pub const LinuxX86PtraceBackend = struct {
             prev_sp = cur_rbp;
             cur_rbp = saved_rbp;
         }
-
-        self.frame_count = count;
         return count;
+    }
+
+    fn stackTraceForThreadLinux(
+        self: *LinuxX86PtraceBackend,
+        thread_id: u32,
+        out_frames: []proto.StackFrame,
+    ) proto.BackendError!usize {
+        if (self.pid == null) return error.NotRunning;
+        const regs = try self.getRegs();
+
+        if (thread_id < proto.fiber_thread_id_base) {
+            self.frame_count = self.unwindX86Chain(1, regs.rip, regs.rbp, regs.rsp, true, out_frames, &self.frames);
+            return self.frame_count;
+        }
+
+        self.refreshFibersLinux();
+        const target_slot: u32 = thread_id - proto.fiber_thread_id_base;
+        for (self.fibers[0..self.fiber_count]) |*fib| {
+            if (fib.slot_idx != target_slot) continue;
+            const is_active = (fib.state == .running or fib.id == self.active_fiber_id);
+            var count = if (is_active)
+                self.unwindX86Chain(thread_id, regs.rip, regs.rbp, regs.rsp, true, out_frames, &self.fiber_frames)
+            else
+                self.unwindX86Chain(thread_id, fib.saved_ip, fib.saved_fp, fib.saved_sp, false, out_frames, &self.fiber_frames);
+
+            if (count < out_frames.len and count < self.fiber_frames.len and count < proto.max_stack_frames and (!fib.spawn_file.isEmpty() or fib.spawn_pc != 0)) {
+                out_frames[count] = .{
+                    .id = proto.encodeFrameId(thread_id, @intCast(count)),
+                    .name = proto.TextBuf(proto.max_name_bytes).fromSliceTrunc("<fiber spawn site>"),
+                    .source_path = fib.spawn_file,
+                    .line = fib.spawn_line,
+                    .pc = fib.spawn_pc,
+                };
+                self.fiber_frames[count] = .{
+                    .pc = fib.spawn_pc,
+                    .rbp = 0,
+                    .rsp = 0,
+                    .is_top_frame = false,
+                };
+                count += 1;
+            }
+            self.cached_fiber_thread_id = thread_id;
+            self.fiber_frame_count = count;
+            return count;
+        }
+        return 0;
     }
 
     fn readVariablesLinux(
@@ -1268,9 +1496,47 @@ pub const LinuxX86PtraceBackend = struct {
     ) proto.BackendError!usize {
         if (self.pid == null) return error.NotRunning;
         const regs = try self.getRegs();
+        const decoded = proto.decodeFrameId(frame_id);
 
         switch (scope) {
+            .fiber => {
+                self.refreshFibersLinux();
+                if (decoded.thread_id >= proto.fiber_thread_id_base) {
+                    const target_slot: u32 = decoded.thread_id - proto.fiber_thread_id_base;
+                    for (self.fibers[0..self.fiber_count]) |*fib| {
+                        if (fib.slot_idx == target_slot) return proto.formatFiberInspectorVars(fib, out_vars);
+                    }
+                    return 0;
+                }
+                for (self.fibers[0..self.fiber_count]) |*fib| {
+                    if (fib.id == self.active_fiber_id) return proto.formatFiberInspectorVars(fib, out_vars);
+                }
+                return 0;
+            },
             .registers => {
+                if (decoded.thread_id >= proto.fiber_thread_id_base) {
+                    self.refreshFibersLinux();
+                    const target_slot: u32 = decoded.thread_id - proto.fiber_thread_id_base;
+                    for (self.fibers[0..self.fiber_count]) |*fib| {
+                        if (fib.slot_idx != target_slot) continue;
+                        if (fib.state != .running and fib.id != self.active_fiber_id) {
+                            const saved_list = [_]struct { name: []const u8, val: u64 }{
+                                .{ .name = "rip", .val = fib.saved_ip },
+                                .{ .name = "rsp", .val = fib.saved_sp },
+                                .{ .name = "rbp", .val = fib.saved_fp },
+                            };
+                            const n = @min(saved_list.len, out_vars.len);
+                            for (0..n) |i| {
+                                out_vars[i] = .{
+                                    .name = proto.TextBuf(proto.max_name_bytes).fromSliceTrunc(saved_list[i].name),
+                                    .value = proto.TextBuf(proto.max_value_bytes).fromFmt("0x{x:0>16}", .{saved_list[i].val}),
+                                    .type_name = proto.TextBuf(proto.max_type_bytes).fromSliceTrunc("u64"),
+                                };
+                            }
+                            return n;
+                        }
+                    }
+                }
                 const reg_list = [_]struct { name: []const u8, val: u64 }{
                     .{ .name = "rip", .val = regs.rip },
                     .{ .name = "rsp", .val = regs.rsp },
@@ -1303,9 +1569,19 @@ pub const LinuxX86PtraceBackend = struct {
                 return n;
             },
             .locals => {
-                const frame_ctx: FrameContext = if (frame_id < self.frame_count)
-                    self.frames[frame_id]
-                else if (frame_id == 0)
+                if (decoded.thread_id >= proto.fiber_thread_id_base) {
+                    if (decoded.thread_id != self.cached_fiber_thread_id) {
+                        var tmp_frames: [proto.max_stack_frames]proto.StackFrame = @splat(.{});
+                        _ = self.stackTraceForThreadLinux(decoded.thread_id, &tmp_frames) catch return 0;
+                    }
+                    if (decoded.depth < self.fiber_frame_count) {
+                        return self.readDwarfLocals(self.fiber_frames[decoded.depth], &regs, out_vars);
+                    }
+                    return 0;
+                }
+                const frame_ctx: FrameContext = if (decoded.depth < self.frame_count)
+                    self.frames[decoded.depth]
+                else if (decoded.depth == 0)
                     .{ .pc = regs.rip, .rbp = regs.rbp, .rsp = regs.rsp, .is_top_frame = true }
                 else
                     return error.InvalidFrame;
@@ -1368,6 +1644,9 @@ pub const LinuxX86PtraceBackend = struct {
         self.pending_rearm_addr = null;
         self.pending_signal = 0;
         self.frame_count = 0;
+        self.fiber_frame_count = 0;
+        self.cached_fiber_thread_id = 0;
+        self.fiber_count = 0;
     }
 
     fn closePipes(self: *LinuxX86PtraceBackend) void {
@@ -1729,6 +2008,20 @@ pub const LinuxX86PtraceBackend = struct {
 
 comptime {
     proto.DebuggerBackend.assertImpl(LinuxX86PtraceBackend);
+    proto.DebuggerBackend.assertImpl(NativeBackend);
+    // Force full semantic analysis of every active platform backend method during cross-compiles.
+    _ = &NativeBackend.init;
+    _ = &NativeBackend.deinit;
+    _ = &NativeBackend.launch;
+    _ = &NativeBackend.setBreakpoints;
+    _ = &NativeBackend.resumeTarget;
+    _ = &NativeBackend.listThreads;
+    _ = &NativeBackend.stackTrace;
+    _ = &NativeBackend.stackTraceForThread;
+    _ = &NativeBackend.hasFiberContext;
+    _ = &NativeBackend.readVariables;
+    _ = &NativeBackend.drainOutput;
+    _ = &NativeBackend.terminate;
 }
 
 // ============================================================================
@@ -2444,6 +2737,9 @@ fn compileTestTarget(
     const res = try process.run(gpa, io, .{ .argv = argv.items });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
+    if (!std.meta.eql(res.term, process.Child.Term{ .exited = 0 })) {
+        std.debug.print("compileTestTarget failed:\n{s}\n", .{res.stderr});
+    }
     try std.testing.expectEqual(process.Child.Term{ .exited = 0 }, res.term);
 }
 
@@ -2851,5 +3147,656 @@ test "live Linux x86_64 ptrace DAP stepIn (1-line + multi-line), stepOut, multi-
     try std.testing.expect(saw_outer_caller);
     try std.testing.expect(saw_returned_to_outer);
     try std.testing.expect(saw_output);
+    try std.testing.expect(saw_exited_zero);
+}
+
+test "live Linux x86_64 ptrace DAP Native Async Fiber Inspector exposes active + parked fibers, parked stack traces, and Fiber Inspector scope" {
+    if (comptime !is_linux_x86_64) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tc = (try resolveTestToolchain(gpa, io)) orelse return error.SkipZigTest;
+    defer tc.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const src_path = try std.fmt.allocPrint(gpa, "{s}/fiber_target.zest", .{abs_dir});
+    defer gpa.free(src_path);
+    const bin_path = try std.fmt.allocPrint(gpa, "{s}/fiber_target", .{abs_dir});
+    defer gpa.free(bin_path);
+    const zig_cache = try std.fmt.allocPrint(gpa, "{s}/zig-cache", .{abs_dir});
+    defer gpa.free(zig_cache);
+
+    // Deterministic FIFO SimIo multi-fiber target:
+    // - Fiber #0 (root) spawns Fiber #1 (`parkedSleepWorker`) and Fiber #2 (`activeBreakWorker`),
+    //   then awaits Fiber #1 -> root parks in `waiting_await`!
+    // - Fiber #1 (`parkedSleepWorker`) calls `helperBeforeSleep(io)` which sleeps 50ms ->
+    //   Fiber #1 parks in `waiting_timer` with `helperBeforeSleep` -> `parkedSleepWorker` on its stack!
+    // - Fiber #2 (`activeBreakWorker`) hits our breakpoint at line 15 while Fiber #0 is
+    //   `waiting_await` AND Fiber #1 is `waiting_timer`!
+    //
+    // Line numbers:
+    // 1: const std = @import("std");
+    // 2:
+    // 3: noinline fn helperBeforeSleep(io: std.Io) void {
+    // 4:     io.sleep(.fromMilliseconds(50), .awake) catch {};
+    // 5: }
+    // 6:
+    // 7: noinline fn parkedSleepWorker(io: std.Io) i64 {
+    // 8:     std.zest.fiber_debug.setSpawnInfo(1, "fiber_target.zest", 21, "sleeper");
+    // 9:     helperBeforeSleep(io);
+    // 10:    return 11;
+    // 11: }
+    // 12:
+    // 13: noinline fn activeBreakWorker(x: i64) i64 {
+    // 14:    const doubled: i64 = x * 2;
+    // 15:    const result: i64 = doubled + 1;
+    // 16:    return result;
+    // 17: }
+    // 18:
+    // 19: pub fn main() !void {
+    // 20:    var sim = std.zest.SimIo.init(std.heap.page_allocator, .{ .schedule_strategy = .fifo });
+    // 21:    defer sim.deinit();
+    // 22:    const io = sim.io();
+    // 23:    var f1 = try io.concurrent(parkedSleepWorker, .{io});
+    // 24:    var f2 = try io.concurrent(activeBreakWorker, .{@as(i64, 20)});
+    // 25:    const a = f1.await(io);
+    // 26:    const b = f2.await(io);
+    // 27:    if (a + b != 52) return error.BadFiberSum;
+    // 28: }
+    const fiber_source =
+        \\const std = @import("std");
+        \\
+        \\noinline fn helperBeforeSleep(io: std.Io) void {
+        \\    io.sleep(.fromMilliseconds(50), .awake) catch {};
+        \\}
+        \\
+        \\noinline fn parkedSleepWorker(io: std.Io) i64 {
+        \\    std.zest.fiber_debug.setSpawnInfo(1, "fiber_target.zest", 23, "sleeper");
+        \\    helperBeforeSleep(io);
+        \\    return 11;
+        \\}
+        \\
+        \\noinline fn activeBreakWorker(x: i64) i64 {
+        \\    const doubled: i64 = x * 2;
+        \\    const result: i64 = doubled + 1;
+        \\    return result;
+        \\}
+        \\
+        \\pub fn main() !void {
+        \\    var sim = std.zest.SimIo.init(std.heap.page_allocator, .{ .schedule_strategy = .fifo });
+        \\    defer sim.deinit();
+        \\    const io = sim.io();
+        \\    var f1 = try io.concurrent(parkedSleepWorker, .{io});
+        \\    defer _ = f1.cancel(io);
+        \\    var f2 = try io.concurrent(activeBreakWorker, .{@as(i64, 20)});
+        \\    defer _ = f2.cancel(io);
+        \\    const a = f1.await(io);
+        \\    const b = f2.await(io);
+        \\    if (a + b != 52) return error.BadFiberSum;
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "fiber_target.zest", .data = fiber_source });
+    try compileTestTarget(gpa, io, &tc, zig_cache, bin_path, src_path);
+
+    const parked_tid = proto.fiber_thread_id_base + 1;
+    const active_tid = proto.fiber_thread_id_base + 2;
+    const parked_frame0 = proto.encodeFrameId(parked_tid, 0);
+    const parked_fiber_ref = proto.encodeScopeRef(parked_frame0, .fiber);
+
+    var req_stream: Io.Writer.Allocating = .init(gpa);
+    defer req_stream.deinit();
+
+    const launch_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{s}\"}}}}",
+        .{bin_path},
+    );
+    defer gpa.free(launch_req);
+    const bp_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{s}\"}},\"breakpoints\":[{{\"line\":15}}]}}}}",
+        .{src_path},
+    );
+    defer gpa.free(bp_req);
+    const stack_active_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":6,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{{\"threadId\":{d}}}}}",
+        .{active_tid},
+    );
+    defer gpa.free(stack_active_req);
+    const stack_parked_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":7,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{{\"threadId\":{d}}}}}",
+        .{parked_tid},
+    );
+    defer gpa.free(stack_parked_req);
+    const scopes_parked_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":8,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{{\"frameId\":{d}}}}}",
+        .{parked_frame0},
+    );
+    defer gpa.free(scopes_parked_req);
+    const vars_parked_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":9,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{{\"variablesReference\":{d}}}}}",
+        .{parked_fiber_ref},
+    );
+    defer gpa.free(vars_parked_req);
+
+    const requests = [_][]const u8{
+        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}",
+        launch_req,
+        bp_req,
+        "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}",
+        "{\"seq\":5,\"type\":\"request\",\"command\":\"threads\"}",
+        stack_active_req,
+        stack_parked_req,
+        scopes_parked_req,
+        vars_parked_req,
+        "{\"seq\":10,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":11,\"type\":\"request\",\"command\":\"disconnect\"}",
+    };
+    for (requests) |r| try proto.writeMessage(&req_stream.writer, r);
+
+    var backend = LinuxX86PtraceBackend.init(gpa, io, null);
+    defer backend.deinit();
+    var session = proto.DapSession.init();
+    var reader: Io.Reader = .fixed(req_stream.written());
+    var out_stream: Io.Writer.Allocating = .init(gpa);
+    defer out_stream.deinit();
+
+    try session.serve(gpa, &backend, &reader, &out_stream.writer);
+
+    var out_reader: Io.Reader = .fixed(out_stream.written());
+    var saw_root_await_thread = false;
+    var saw_parked_timer_thread = false;
+    var saw_active_running_thread = false;
+    var thread_count: usize = 0;
+    var saw_active_worker_frame = false;
+    var saw_parked_helper_frame = false;
+    var saw_parked_worker_frame = false;
+    var saw_spawn_site_frame = false;
+    var saw_fiber_inspector_scope = false;
+    var saw_state_waiting_timer = false;
+    var saw_wait_reason_timer_ns = false;
+    var saw_spawn_location = false;
+    var saw_exited_zero = false;
+
+    while (try proto.readMessage(gpa, &out_reader)) |msg_val| {
+        var msg = msg_val;
+        defer msg.deinit(gpa);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.constSlice(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const msg_type = obj.get("type").?.string;
+
+        if (mem.eql(u8, msg_type, "event")) {
+            if (mem.eql(u8, obj.get("event").?.string, "exited")) {
+                if (obj.get("body").?.object.get("exitCode").?.integer == 0) saw_exited_zero = true;
+            }
+        } else if (mem.eql(u8, msg_type, "response")) {
+            try std.testing.expect(obj.get("success").?.bool);
+            const req_seq = obj.get("request_seq").?.integer;
+            const cmd = obj.get("command").?.string;
+
+            if (mem.eql(u8, cmd, "threads") and req_seq == 5) {
+                const threads = obj.get("body").?.object.get("threads").?.array.items;
+                thread_count = threads.len;
+                for (threads) |t| {
+                    const name = t.object.get("name").?.string;
+                    if (mem.indexOf(u8, name, "Fiber #0") != null and mem.indexOf(u8, name, "waiting_await") != null) {
+                        saw_root_await_thread = true;
+                    }
+                    if (mem.indexOf(u8, name, "Fiber #1") != null and mem.indexOf(u8, name, "sleeper") != null and mem.indexOf(u8, name, "waiting_timer") != null) {
+                        saw_parked_timer_thread = true;
+                    }
+                    if (mem.indexOf(u8, name, "Fiber #2") != null and mem.indexOf(u8, name, "running") != null) {
+                        saw_active_running_thread = true;
+                    }
+                }
+            } else if (mem.eql(u8, cmd, "stackTrace") and req_seq == 6) {
+                for (obj.get("body").?.object.get("stackFrames").?.array.items) |f| {
+                    if (mem.indexOf(u8, f.object.get("name").?.string, "activeBreakWorker") != null) {
+                        saw_active_worker_frame = true;
+                    }
+                }
+            } else if (mem.eql(u8, cmd, "stackTrace") and req_seq == 7) {
+                for (obj.get("body").?.object.get("stackFrames").?.array.items) |f| {
+                    const fname = f.object.get("name").?.string;
+                    if (mem.indexOf(u8, fname, "helperBeforeSleep") != null) saw_parked_helper_frame = true;
+                    if (mem.indexOf(u8, fname, "parkedSleepWorker") != null) saw_parked_worker_frame = true;
+                    if (mem.eql(u8, fname, "<fiber spawn site>")) saw_spawn_site_frame = true;
+                }
+            } else if (mem.eql(u8, cmd, "scopes") and req_seq == 8) {
+                for (obj.get("body").?.object.get("scopes").?.array.items) |sc| {
+                    if (mem.eql(u8, sc.object.get("name").?.string, "Fiber Inspector")) {
+                        saw_fiber_inspector_scope = true;
+                    }
+                }
+            } else if (mem.eql(u8, cmd, "variables") and req_seq == 9) {
+                for (obj.get("body").?.object.get("variables").?.array.items) |v| {
+                    const vname = v.object.get("name").?.string;
+                    const vval = v.object.get("value").?.string;
+                    if (mem.eql(u8, vname, "state") and mem.eql(u8, vval, "waiting_timer")) saw_state_waiting_timer = true;
+                    if (mem.eql(u8, vname, "wait_reason") and mem.eql(u8, vval, "timer_ns")) saw_wait_reason_timer_ns = true;
+                    if (mem.eql(u8, vname, "spawn_location") and mem.eql(u8, vval, "fiber_target.zest:23")) saw_spawn_location = true;
+                }
+            }
+        }
+    }
+
+    // Assert exact fiber count (main OS thread + 3 fibers = 4 threads), wait states,
+    // symbolicated active & parked stack unwinding, spawn site, and Fiber Inspector fields!
+    try std.testing.expectEqual(@as(usize, 4), thread_count);
+    try std.testing.expect(saw_root_await_thread);
+    try std.testing.expect(saw_parked_timer_thread);
+    try std.testing.expect(saw_active_running_thread);
+    try std.testing.expect(saw_active_worker_frame);
+    try std.testing.expect(saw_parked_helper_frame);
+    try std.testing.expect(saw_parked_worker_frame);
+    try std.testing.expect(saw_spawn_site_frame);
+    try std.testing.expect(saw_fiber_inspector_scope);
+    try std.testing.expect(saw_state_waiting_timer);
+    try std.testing.expect(saw_wait_reason_timer_ns);
+    try std.testing.expect(saw_spawn_location);
+    try std.testing.expect(saw_exited_zero);
+}
+
+test "live Linux x86_64 ptrace DAP conditional breakpoints and logpoints" {
+    if (comptime !is_linux_x86_64) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tc = (try resolveTestToolchain(gpa, io)) orelse return error.SkipZigTest;
+    defer tc.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const src_path = try std.fmt.allocPrint(gpa, "{s}/cond_target.zest", .{abs_dir});
+    defer gpa.free(src_path);
+    const bin_path = try std.fmt.allocPrint(gpa, "{s}/cond_target", .{abs_dir});
+    defer gpa.free(bin_path);
+    const zig_cache = try std.fmt.allocPrint(gpa, "{s}/zig-cache", .{abs_dir});
+    defer gpa.free(zig_cache);
+
+    // Line numbers:
+    // 1: noinline fn stepLoop(i: i64) i64 {
+    // 2:     const doubled: i64 = i * 2;
+    // 3:     const out: i64 = doubled + 1;
+    // 4:     return out;
+    // 5: }
+    // 6:
+    // 7: pub fn main() !void {
+    // 8:     var total: i64 = 0;
+    // 9:     var n: i64 = 0;
+    // 10:    while (n < 5) : (n += 1) {
+    // 11:        total += stepLoop(n);
+    // 12:    }
+    // 13:    if (total != 25) return error.BadLoop;
+    // 14: }
+    const cond_source =
+        \\noinline fn stepLoop(i: i64) i64 {
+        \\    const doubled: i64 = i * 2;
+        \\    const out: i64 = doubled + 1;
+        \\    return out;
+        \\}
+        \\
+        \\pub fn main() !void {
+        \\    var total: i64 = 0;
+        \\    var n: i64 = 0;
+        \\    while (n < 5) : (n += 1) {
+        \\        total += stepLoop(n);
+        \\    }
+        \\    if (total != 25) return error.BadLoop;
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "cond_target.zest", .data = cond_source });
+    try compileTestTarget(gpa, io, &tc, zig_cache, bin_path, src_path);
+
+    var req_stream: Io.Writer.Allocating = .init(gpa);
+    defer req_stream.deinit();
+
+    const launch_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{s}\"}}}}",
+        .{bin_path},
+    );
+    defer gpa.free(launch_req);
+    // Line 3: logpoint `doubled={doubled}` (auto-resumes on every iteration without stopping).
+    // Line 4: conditional breakpoint `i == 3` (skips i=0,1,2 and pauses ONLY on i=3!).
+    const bp_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{s}\"}},\"breakpoints\":[{{\"line\":3,\"logMessage\":\"log-doubled={{doubled}}\"}},{{\"line\":4,\"condition\":\"i == 3\"}}]}}}}",
+        .{src_path},
+    );
+    defer gpa.free(bp_req);
+
+    const requests = [_][]const u8{
+        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}",
+        launch_req,
+        bp_req,
+        "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}",
+        "{\"seq\":5,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1}}",
+        "{\"seq\":6,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":7,\"type\":\"request\",\"command\":\"disconnect\"}",
+    };
+    for (requests) |r| try proto.writeMessage(&req_stream.writer, r);
+
+    var backend = LinuxX86PtraceBackend.init(gpa, io, null);
+    defer backend.deinit();
+    var session = proto.DapSession.init();
+    var reader: Io.Reader = .fixed(req_stream.written());
+    var out_stream: Io.Writer.Allocating = .init(gpa);
+    defer out_stream.deinit();
+
+    try session.serve(gpa, &backend, &reader, &out_stream.writer);
+
+    var out_reader: Io.Reader = .fixed(out_stream.written());
+    var stop_count: usize = 0;
+    var saw_i_eq_3 = false;
+    var saw_log_0 = false;
+    var saw_log_6 = false;
+    var saw_log_8 = false;
+    var saw_exited_zero = false;
+
+    while (try proto.readMessage(gpa, &out_reader)) |msg_val| {
+        var msg = msg_val;
+        defer msg.deinit(gpa);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.constSlice(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const msg_type = obj.get("type").?.string;
+
+        if (mem.eql(u8, msg_type, "event")) {
+            const ev = obj.get("event").?.string;
+            if (mem.eql(u8, ev, "stopped")) {
+                stop_count += 1;
+            } else if (mem.eql(u8, ev, "output")) {
+                const txt = obj.get("body").?.object.get("output").?.string;
+                if (mem.indexOf(u8, txt, "log-doubled=0") != null) saw_log_0 = true;
+                if (mem.indexOf(u8, txt, "log-doubled=6") != null) saw_log_6 = true;
+                if (mem.indexOf(u8, txt, "log-doubled=8") != null) saw_log_8 = true;
+            } else if (mem.eql(u8, ev, "exited")) {
+                if (obj.get("body").?.object.get("exitCode").?.integer == 0) saw_exited_zero = true;
+            }
+        } else if (mem.eql(u8, msg_type, "response")) {
+            try std.testing.expect(obj.get("success").?.bool);
+            if (obj.get("request_seq").?.integer == 5) {
+                for (obj.get("body").?.object.get("variables").?.array.items) |v| {
+                    if (mem.eql(u8, v.object.get("name").?.string, "i") and
+                        mem.eql(u8, v.object.get("value").?.string, "3"))
+                    {
+                        saw_i_eq_3 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Exactly ONE breakpoint stop (at i==3), while logpoints fired for all iterations 0..4!
+    try std.testing.expectEqual(@as(usize, 1), stop_count);
+    try std.testing.expect(saw_i_eq_3);
+    try std.testing.expect(saw_log_0);
+    try std.testing.expect(saw_log_6);
+    try std.testing.expect(saw_log_8);
+    try std.testing.expect(saw_exited_zero);
+}
+
+test "live Linux x86_64 ptrace DAP auto-breaks on @panic / SIGABRT with reason exception" {
+    if (comptime !is_linux_x86_64) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tc = (try resolveTestToolchain(gpa, io)) orelse return error.SkipZigTest;
+    defer tc.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const src_path = try std.fmt.allocPrint(gpa, "{s}/panic_target.zest", .{abs_dir});
+    defer gpa.free(src_path);
+    const bin_path = try std.fmt.allocPrint(gpa, "{s}/panic_target", .{abs_dir});
+    defer gpa.free(bin_path);
+    const zig_cache = try std.fmt.allocPrint(gpa, "{s}/zig-cache", .{abs_dir});
+    defer gpa.free(zig_cache);
+
+    const panic_source =
+        \\noinline fn triggerPanic() noreturn {
+        \\    @panic("dap exception stop test");
+        \\}
+        \\
+        \\pub fn main() void {
+        \\    triggerPanic();
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "panic_target.zest", .data = panic_source });
+    try compileTestTarget(gpa, io, &tc, zig_cache, bin_path, src_path);
+
+    var req_stream: Io.Writer.Allocating = .init(gpa);
+    defer req_stream.deinit();
+
+    const launch_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{s}\"}}}}",
+        .{bin_path},
+    );
+    defer gpa.free(launch_req);
+
+    const requests = [_][]const u8{
+        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}",
+        launch_req,
+        "{\"seq\":3,\"type\":\"request\",\"command\":\"configurationDone\"}",
+        "{\"seq\":4,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":5,\"type\":\"request\",\"command\":\"terminate\"}",
+        "{\"seq\":6,\"type\":\"request\",\"command\":\"disconnect\"}",
+    };
+    for (requests) |r| try proto.writeMessage(&req_stream.writer, r);
+
+    var backend = LinuxX86PtraceBackend.init(gpa, io, null);
+    defer backend.deinit();
+    var session = proto.DapSession.init();
+    var reader: Io.Reader = .fixed(req_stream.written());
+    var out_stream: Io.Writer.Allocating = .init(gpa);
+    defer out_stream.deinit();
+
+    try session.serve(gpa, &backend, &reader, &out_stream.writer);
+
+    var out_reader: Io.Reader = .fixed(out_stream.written());
+    var saw_exception_stop = false;
+    var saw_panic_desc = false;
+    var saw_stack_frames = false;
+
+    while (try proto.readMessage(gpa, &out_reader)) |msg_val| {
+        var msg = msg_val;
+        defer msg.deinit(gpa);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.constSlice(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const msg_type = obj.get("type").?.string;
+
+        if (mem.eql(u8, msg_type, "event") and mem.eql(u8, obj.get("event").?.string, "stopped")) {
+            const body = obj.get("body").?.object;
+            if (mem.eql(u8, body.get("reason").?.string, "exception")) {
+                saw_exception_stop = true;
+            }
+            if (body.get("description")) |desc_val| {
+                const d = desc_val.string;
+                if (mem.indexOf(u8, d, "panic") != null or mem.indexOf(u8, d, "ABRT") != null) {
+                    saw_panic_desc = true;
+                }
+            }
+        } else if (mem.eql(u8, msg_type, "response") and obj.get("request_seq").?.integer == 4) {
+            const frames = obj.get("body").?.object.get("stackFrames").?.array.items;
+            if (frames.len >= 1) saw_stack_frames = true;
+        }
+    }
+
+    try std.testing.expect(saw_exception_stop);
+    try std.testing.expect(saw_panic_desc);
+    try std.testing.expect(saw_stack_frames);
+}
+
+test "live Linux x86_64 ptrace DAP invalidates frame cache across resume so conditional bp/logpoint in another function reads fresh locals" {
+    if (comptime !is_linux_x86_64) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tc = (try resolveTestToolchain(gpa, io)) orelse return error.SkipZigTest;
+    defer tc.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const src_path = try std.fmt.allocPrint(gpa, "{s}/stale_frame_target.zest", .{abs_dir});
+    defer gpa.free(src_path);
+    const bin_path = try std.fmt.allocPrint(gpa, "{s}/stale_frame_target", .{abs_dir});
+    defer gpa.free(bin_path);
+    const zig_cache = try std.fmt.allocPrint(gpa, "{s}/zig-cache", .{abs_dir});
+    defer gpa.free(zig_cache);
+
+    // Line numbers:
+    // 1: noinline fn firstStop(a: i64) i64 {
+    // 2:     const x: i64 = a + 1;
+    // 3:     return x;
+    // 4: }
+    // 5:
+    // 6: noinline fn secondStop(val: i64) i64 {
+    // 7:     const out: i64 = val * 2;
+    // 8:     return out;
+    // 9: }
+    // 10:
+    // 11: pub fn main() !void {
+    // 12:     const r1 = firstStop(10);
+    // 13:     const r2 = secondStop(50);
+    // 14:     const r3 = secondStop(99);
+    // 15:     if (r1 + r2 + r3 != 309) return error.BadSum;
+    // 16: }
+    const target_source =
+        \\noinline fn firstStop(a: i64) i64 {
+        \\    const x: i64 = a + 1;
+        \\    return x;
+        \\}
+        \\
+        \\noinline fn secondStop(val: i64) i64 {
+        \\    const out: i64 = val * 2;
+        \\    return out;
+        \\}
+        \\
+        \\pub fn main() !void {
+        \\    const r1 = firstStop(10);
+        \\    const r2 = secondStop(50);
+        \\    const r3 = secondStop(99);
+        \\    if (r1 + r2 + r3 != 309) return error.BadSum;
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "stale_frame_target.zest", .data = target_source });
+    try compileTestTarget(gpa, io, &tc, zig_cache, bin_path, src_path);
+
+    var req_stream: Io.Writer.Allocating = .init(gpa);
+    defer req_stream.deinit();
+
+    const launch_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{s}\"}}}}",
+        .{bin_path},
+    );
+    defer gpa.free(launch_req);
+    // Stop #1 at line 3 (`firstStop`), call `stackTrace` (populates frame cache!), then continue
+    // into `secondStop` with logpoint on line 7 (`seen={val}`) and conditional bp on line 8 (`val == 99`)!
+    const bp_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{s}\"}},\"breakpoints\":[{{\"line\":3}},{{\"line\":7,\"logMessage\":\"seen={{val}}\"}},{{\"line\":8,\"condition\":\"val == 99\"}}]}}}}",
+        .{src_path},
+    );
+    defer gpa.free(bp_req);
+
+    const requests = [_][]const u8{
+        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}",
+        launch_req,
+        bp_req,
+        "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}",
+        "{\"seq\":5,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":6,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":7,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1}}",
+        "{\"seq\":8,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":9,\"type\":\"request\",\"command\":\"disconnect\"}",
+    };
+    for (requests) |r| try proto.writeMessage(&req_stream.writer, r);
+
+    var backend = LinuxX86PtraceBackend.init(gpa, io, null);
+    defer backend.deinit();
+    var session = proto.DapSession.init();
+    var reader: Io.Reader = .fixed(req_stream.written());
+    var out_stream: Io.Writer.Allocating = .init(gpa);
+    defer out_stream.deinit();
+
+    try session.serve(gpa, &backend, &reader, &out_stream.writer);
+
+    var out_reader: Io.Reader = .fixed(out_stream.written());
+    var stop_count: usize = 0;
+    var saw_seen_50 = false;
+    var saw_seen_99 = false;
+    var saw_val_99_at_stop2 = false;
+    var saw_exited_zero = false;
+
+    while (try proto.readMessage(gpa, &out_reader)) |msg_val| {
+        var msg = msg_val;
+        defer msg.deinit(gpa);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.constSlice(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const msg_type = obj.get("type").?.string;
+
+        if (mem.eql(u8, msg_type, "event")) {
+            const ev = obj.get("event").?.string;
+            if (mem.eql(u8, ev, "stopped")) {
+                stop_count += 1;
+            } else if (mem.eql(u8, ev, "output")) {
+                const txt = obj.get("body").?.object.get("output").?.string;
+                if (mem.indexOf(u8, txt, "seen=50") != null) saw_seen_50 = true;
+                if (mem.indexOf(u8, txt, "seen=99") != null) saw_seen_99 = true;
+            } else if (mem.eql(u8, ev, "exited")) {
+                if (obj.get("body").?.object.get("exitCode").?.integer == 0) saw_exited_zero = true;
+            }
+        } else if (mem.eql(u8, msg_type, "response") and obj.get("request_seq").?.integer == 7) {
+            for (obj.get("body").?.object.get("variables").?.array.items) |v| {
+                if (mem.eql(u8, v.object.get("name").?.string, "val") and
+                    mem.eql(u8, v.object.get("value").?.string, "99"))
+                {
+                    saw_val_99_at_stop2 = true;
+                }
+            }
+        }
+    }
+
+    // Must stop twice (firstStop, then secondStop with val==99, skipping val==50!),
+    // with both logpoints seeing fresh `secondStop` locals after `stackTrace` at Stop #1!
+    try std.testing.expectEqual(@as(usize, 2), stop_count);
+    try std.testing.expect(saw_seen_50);
+    try std.testing.expect(saw_seen_99);
+    try std.testing.expect(saw_val_99_at_stop2);
     try std.testing.expect(saw_exited_zero);
 }

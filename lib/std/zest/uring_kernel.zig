@@ -34,6 +34,7 @@ const IoUring = linux.IoUring;
 const fd_t = linux.fd_t;
 
 pub const sched = @import("uring_sched.zest");
+const fiber_debug = @import("fiber_debug.zig");
 
 comptime {
     if (builtin.os.tag == .linux) {
@@ -126,6 +127,10 @@ pub const FiberSlot = struct {
     /// `requestCancel` / `.fiber_cancel` can cancel the armed multishot SQE
     /// purely by kernel `user_data` lookup without dereferencing stack memory.
     multishot_rx_ud: std.atomic.Value(u64) = .init(0),
+    /// Optional debug metadata recording why a parked fiber yielded (`fiber_debug`).
+    debug_state: fiber_debug.State = .empty,
+    debug_wait_kind: fiber_debug.WaitKind = .none,
+    debug_wait_target: u64 = 0,
     meta: sched.FiberSlotMeta = .{},
 
     /// Returns the exclusive upper byte address (`base + size`) of this fiber's
@@ -970,6 +975,7 @@ pub const Kernel = struct {
         w0.idle_search_index = 1;
         w0.steal_ready_search_index = 1;
         Worker.tls_self = w0;
+        fiber_debug.registerFiber(0, 0, .running, .{}, 0, "main");
 
         if (options.eager_workers and max_workers > 1) {
             var idx: u32 = 1;
@@ -1045,6 +1051,7 @@ pub const Kernel = struct {
         assert(active == self.active_workers.load(.acquire));
 
         const prev_tls = self.prev_tls_self;
+        fiber_debug.unregisterFiber(0);
         self.slab.deinit(self.backing_allocator);
         self.backing_allocator.free(self.idle_stack_alloc);
         Worker.tls_self = prev_tls;
@@ -1104,6 +1111,7 @@ pub const Kernel = struct {
         const slot = self.slab.slotPtr(id.index());
         assert(slot.meta.gen == id.gen());
         const class = slot.meta.size_class;
+        fiber_debug.unregisterFiber(id.index());
         slot.meta.markFreed();
         slot.atomic_gen.store(slot.meta.gen, .release);
         _ = self.active_fibers.fetchSub(1, .release);
@@ -1183,6 +1191,14 @@ pub const Kernel = struct {
             .ctx_ptr = ctx_ptr,
         };
         initTaskContext(slot, hdr_addr);
+        fiber_debug.registerFiber(
+            id.index(),
+            id.index(),
+            .ready,
+            fiber_debug.extractContext(&slot.context),
+            @returnAddress(),
+            "",
+        );
 
         if (self.schedule(worker, id, id)) worker.submitCold();
         return id;
@@ -1235,6 +1251,14 @@ pub const Kernel = struct {
             .ctx_ptr = ctx_ptr,
         };
         initTaskContext(slot, hdr_addr);
+        fiber_debug.registerFiber(
+            id.index(),
+            id.index(),
+            .ready,
+            fiber_debug.extractContext(&slot.context),
+            @returnAddress(),
+            "",
+        );
 
         if (group_ptr) |g| {
             self.groupAddMember(g, id);
@@ -1383,6 +1407,42 @@ pub const Kernel = struct {
         self.afterSwitch();
     }
 
+    /// Records outgoing fiber's saved `{sp, fp, ip}` + wait state and marks the incoming
+    /// fiber running in `__zest_debug_fiber_registry`.
+    ///
+    /// `noinline` ensures its Debug-mode temporaries are reclaimed BEFORE `afterSwitch`
+    /// descends into `handlePendingAction` / `pollAfterSwitch` / `trySpawnWorker` on
+    /// tight guarded fiber stacks.
+    noinline fn recordDebugAfterSwitch(self: *Kernel, action: sched.SwitchAction) void {
+        if (action.old_id.isValid() and action.kind != .destroy and action.kind != .exit) {
+            const old_slot = self.slab.slotPtr(action.old_id.index());
+            const regs = fiber_debug.extractContext(&old_slot.context);
+            const dbg_state: fiber_debug.State, const dbg_wk: fiber_debug.WaitKind, const dbg_wt: u64 = switch (action.kind) {
+                .none => if (old_slot.debug_state != .empty)
+                    .{ old_slot.debug_state, old_slot.debug_wait_kind, old_slot.debug_wait_target }
+                else
+                    .{ .waiting_io, .none, 0 },
+                .reschedule, .migrate_worker => .{ .ready, .none, 0 },
+                .await_fiber => |tid| .{ .waiting_await, .await_fiber, tid.index() },
+                .finish_future => .{ .completed, .none, 0 },
+                .group_await, .group_cancel => |g_addr| .{ .waiting_await, .await_group, g_addr },
+                .futex_wait => |w| .{ .waiting_channel, .futex_or_channel, w.addr },
+                .multishot_wait => |tagged| blk: {
+                    const rx: *const RecvStream = @ptrFromInt(tagged & ~@as(usize, 1));
+                    break :blk .{ .waiting_io, .io_fd, if (rx.fd >= 0) @intCast(rx.fd) else 0 };
+                },
+                .destroy, .exit => unreachable,
+            };
+            old_slot.debug_state = .empty;
+            old_slot.debug_wait_kind = .none;
+            old_slot.debug_wait_target = 0;
+            fiber_debug.updateParked(action.old_id.index(), dbg_state, dbg_wk, dbg_wt, regs);
+        }
+        if (action.new_id.isValid()) {
+            fiber_debug.markRunning(action.new_id.index(), action.new_id.index());
+        }
+    }
+
     fn afterSwitch(self: *Kernel) void {
         const worker = Worker.current();
         const action = worker.pending_action;
@@ -1391,6 +1451,7 @@ pub const Kernel = struct {
         if (action.new_id.isValid()) {
             self.slab.slotPtr(action.new_id.index()).meta.state = .running;
         }
+        self.recordDebugAfterSwitch(action);
 
         if (action.kind != .none) {
             if (action.kind == .multishot_wait) {
@@ -3502,6 +3563,9 @@ pub const Kernel = struct {
                 .addr3 = 0,
                 .resv = 0,
             };
+            cr.slot.debug_state = .waiting_io;
+            cr.slot.debug_wait_kind = .io_fd;
+            cr.slot.debug_wait_target = if (fd >= 0) @intCast(fd) else 0;
             self.yieldSwitch(null, .none);
             switch (cr.errno()) {
                 .SUCCESS => {
@@ -3623,6 +3687,9 @@ pub const Kernel = struct {
                 .addr3 = 0,
                 .resv = 0,
             };
+            cr.slot.debug_state = .waiting_io;
+            cr.slot.debug_wait_kind = .io_fd;
+            cr.slot.debug_wait_target = if (fd >= 0) @intCast(fd) else 0;
             self.yieldSwitch(null, .none);
             switch (cr.errno()) {
                 .SUCCESS => return @intCast(cr.slot.meta.io_result),
@@ -3686,6 +3753,9 @@ pub const Kernel = struct {
                 .addr3 = 0,
                 .resv = 0,
             };
+            cr.slot.debug_state = .waiting_timer;
+            cr.slot.debug_wait_kind = .timer_ns;
+            cr.slot.debug_wait_target = @bitCast(timespec.sec *| std.time.ns_per_s +| timespec.nsec);
             self.yieldSwitch(null, .none);
             switch (cr.errno()) {
                 .INTR, .CANCELED => {

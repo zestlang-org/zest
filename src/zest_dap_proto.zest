@@ -56,6 +56,27 @@ pub const max_variables_per_scope: usize = 128;
 /// Maximum number of captured output chunks drained per resume cycle.
 pub const max_output_chunks_per_drain: usize = 16;
 
+/// Maximum number of DAP threads (OS main thread + virtual async fibers) returned per `threads` request.
+pub const max_threads: usize = 260;
+
+/// Base DAP `threadId` reserved for virtual Zest async fiber threads (`1000 + fiber_id`).
+pub const fiber_thread_id_base: u32 = 1000;
+
+/// Magic tag (`"ZESTFIB1"`) validating `__zest_debug_fiber_registry` in target memory.
+pub const fiber_registry_magic: u64 = 0x5A45_5354_4649_4231;
+
+/// Supported ABI version of `__zest_debug_fiber_registry`.
+pub const fiber_registry_version: u32 = 1;
+
+/// Exact byte size of `FiberRegistryHeader` in target memory.
+pub const fiber_header_size: usize = 40;
+
+/// Exact byte size of a single `FiberEntry` in target memory.
+pub const fiber_entry_size: usize = 128;
+
+/// Maximum consecutive auto-resumes for conditional breakpoints / logpoints per run call.
+const max_auto_resume_hits: usize = 4096;
+
 /// Fixed-capacity `Value`-universe UTF-8 text buffer with deterministic zero-initialized
 /// backing storage.
 ///
@@ -135,6 +156,7 @@ pub const StopReason = enum {
     breakpoint,
     step,
     signal,
+    exception,
     pause,
 
     /// Returns the canonical DAP `StoppedEvent.body.reason` wire string.
@@ -144,6 +166,7 @@ pub const StopReason = enum {
             .breakpoint => "breakpoint",
             .step => "step",
             .signal => "signal",
+            .exception => "exception",
             .pause => "pause",
         };
     }
@@ -159,6 +182,126 @@ pub const BreakpointStatus = enum {
 pub const VariableScope = enum {
     locals,
     registers,
+    fiber,
+};
+
+/// Execution / suspension state decoded from `__zest_debug_fiber_registry`.
+pub const FiberDebugState = enum(u8) {
+    empty = 0,
+    running = 1,
+    ready = 2,
+    waiting_io = 3,
+    waiting_timer = 4,
+    waiting_channel = 5,
+    waiting_await = 6,
+    completed = 7,
+
+    /// Decodes a raw ABI byte into `FiberDebugState`, defaulting unknown values to `.empty`.
+    pub fn fromRaw(raw: u8) FiberDebugState {
+        return switch (raw) {
+            0 => .empty,
+            1 => .running,
+            2 => .ready,
+            3 => .waiting_io,
+            4 => .waiting_timer,
+            5 => .waiting_channel,
+            6 => .waiting_await,
+            7 => .completed,
+            else => .empty,
+        };
+    }
+
+    /// Returns the concise human-readable state label shown in DAP threads and Fiber Inspector.
+    pub fn label(self: FiberDebugState) []const u8 {
+        return switch (self) {
+            .empty => "empty",
+            .running => "running",
+            .ready => "ready",
+            .waiting_io => "waiting_io",
+            .waiting_timer => "waiting_timer",
+            .waiting_channel => "waiting_channel",
+            .waiting_await => "waiting_await",
+            .completed => "completed",
+        };
+    }
+};
+
+/// Wait resource category decoded from `__zest_debug_fiber_registry`.
+pub const FiberWaitKind = enum(u8) {
+    none = 0,
+    io_fd = 1,
+    timer_ns = 2,
+    futex_or_channel = 3,
+    await_fiber = 4,
+    await_group = 5,
+
+    /// Decodes a raw ABI byte into `FiberWaitKind`, defaulting unknown values to `.none`.
+    pub fn fromRaw(raw: u8) FiberWaitKind {
+        return switch (raw) {
+            0 => .none,
+            1 => .io_fd,
+            2 => .timer_ns,
+            3 => .futex_or_channel,
+            4 => .await_fiber,
+            5 => .await_group,
+            else => .none,
+        };
+    }
+
+    /// Returns the concise human-readable wait-kind label shown in Fiber Inspector.
+    pub fn label(self: FiberWaitKind) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .io_fd => "io_fd",
+            .timer_ns => "timer_ns",
+            .futex_or_channel => "futex_or_channel",
+            .await_fiber => "await_fiber",
+            .await_group => "await_group",
+        };
+    }
+};
+
+/// Decoded header of target `__zest_debug_fiber_registry`.
+pub const FiberRegistryHeaderView = struct {
+    version: u32 = 0,
+    slot_count: u32 = 0,
+    entry_stride: u32 = 0,
+    active_fiber_id: u64 = 0,
+    entries_ptr: u64 = 0,
+};
+
+/// Decoded per-fiber entry read from target `__zest_debug_fiber_registry`.
+pub const FiberEntryView = struct {
+    /// Registry slot index (`0..255`) used to form an injective virtual DAP `threadId` (`1000 + slot_idx`).
+    slot_idx: u32 = 0,
+    id: u64 = 0,
+    state: FiberDebugState = .empty,
+    wait_kind: FiberWaitKind = .none,
+    spawn_line: u32 = 0,
+    wait_target: u64 = 0,
+    saved_sp: u64 = 0,
+    saved_fp: u64 = 0,
+    saved_ip: u64 = 0,
+    spawn_pc: u64 = 0,
+    spawn_file_ptr: u64 = 0,
+    spawn_file_len: u32 = 0,
+    name: TextBuf(48) = .empty(),
+    /// Resolved spawn file path (populated by backend from `spawn_file_ptr` or DWARF `spawn_pc`).
+    spawn_file: TextBuf(max_path_bytes) = .empty(),
+};
+
+/// Single OS or virtual async fiber thread entry reported by DAP `threads`.
+pub const ThreadInfo = struct {
+    id: u32 = 1,
+    name: TextBuf(max_name_bytes) = .empty(),
+};
+
+/// Outcome of evaluating a conditional breakpoint expression against frame variables.
+pub const ConditionEvalResult = enum {
+    matched,
+    not_matched,
+    invalid_expression,
+    symbol_not_found,
 };
 
 /// DAP `output` event stream category for forwarded child stdio or adapter diagnostics.
@@ -264,8 +407,10 @@ pub const BackendError = error{
 
 /// Structural interface satisfied by concrete native debugger backends and in-process mocks.
 ///
-/// Why: decouples pure Core `.zest` DAP framing/session logic from OS-specific `ptrace`
-/// and ELF/DWARF internals with zero `?*anyopaque` type erasure.
+/// Why: decouples pure Core `.zest` DAP framing/session logic from OS-specific `ptrace`,
+/// GDB RSP, Win32 Debug API, and ELF/Mach-O/PE/DWARF internals with zero `?*anyopaque`
+/// type erasure. Default methods keep existing test mocks backward-compatible while
+/// unlocking virtual async fiber threads, per-fiber stack unwinding, and Fiber Inspector scopes.
 pub const DebuggerBackend = interface {
     fn launch(self: *Self, program: []const u8, cwd: ?[]const u8, args: []const LaunchArg) BackendError!void;
     fn setBreakpoints(self: *Self, source_path: []const u8, lines: []const u32, out_resolved: []ResolvedBreakpoint) BackendError!usize;
@@ -277,6 +422,23 @@ pub const DebuggerBackend = interface {
         _ = self;
         _ = out_chunks;
         return 0;
+    }
+    fn listThreads(self: *Self, out_threads: []ThreadInfo) BackendError!usize {
+        _ = self;
+        if (out_threads.len == 0) return 0;
+        out_threads[0] = .{
+            .id = 1,
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("main"),
+        };
+        return 1;
+    }
+    fn stackTraceForThread(self: *Self, thread_id: u32, out_frames: []StackFrame) BackendError!usize {
+        _ = thread_id;
+        return self.stackTrace(out_frames);
+    }
+    fn hasFiberContext(self: *Self, frame_id: u32) bool {
+        _ = self;
+        return decodeFrameId(frame_id).thread_id >= fiber_thread_id_base;
     }
 };
 
@@ -383,19 +545,53 @@ pub fn writeMessage(writer: *Io.Writer, payload: []const u8) Io.Writer.Error!voi
 }
 
 // ============================================================================
-// Variable Scope Reference Encoding
+// Variable Scope & Multi-Thread / Fiber Frame Reference Encoding
 // ============================================================================
+
+/// Decoded `(thread_id, depth)` pair from a DAP `frameId`.
+pub const DecodedFrameId = struct {
+    thread_id: u32,
+    depth: u32,
+};
+
+/// Encodes `(thread_id, depth)` into a unique DAP `frameId`.
+///
+/// Why: DAP `scopes` and `variables` carry only `frameId`, not `threadId`. Encoding
+/// OS main-thread frames (`thread_id <= 1`) as `0, 1, 2, ...` preserves backward
+/// compatibility with simple single-threaded clients, while virtual async fiber
+/// threads (`thread_id >= 1000`) occupy disjoint ranges `thread_id * max_stack_frames + depth`.
+pub fn encodeFrameId(thread_id: u32, depth: u32) u32 {
+    const stride: u32 = @intCast(max_stack_frames);
+    const clamped_depth = @min(depth, stride - 1);
+    if (thread_id <= 1) return clamped_depth;
+    return thread_id *| stride +| clamped_depth;
+}
+
+/// Decodes a DAP `frameId` back into its `(thread_id, depth)` pair.
+pub fn decodeFrameId(frame_id: u32) DecodedFrameId {
+    const stride: u32 = @intCast(max_stack_frames);
+    const fiber_frame_base = fiber_thread_id_base * stride;
+    if (frame_id < fiber_frame_base) {
+        return .{ .thread_id = 1, .depth = frame_id };
+    }
+    return .{
+        .thread_id = frame_id / stride,
+        .depth = frame_id % stride,
+    };
+}
 
 /// Deterministic encoding of `(frame_id, scope)` into a positive DAP `variablesReference`.
 ///
 /// Why: DAP reserves `variablesReference == 0` for leaf values with no children.
-/// Encoding locals as `frame_id * 2 + 1` (odd) and registers as `frame_id * 2 + 2` (even)
-/// eliminates heap-allocated scope handle tables while guaranteeing unique non-zero IDs.
+/// Encoding `frame_id * 3 + 1` (locals), `+ 2` (registers), and `+ 3` (fiber inspector)
+/// eliminates heap-allocated scope handle tables while keeping frame-0 locals = `1`
+/// and registers = `2`.
 pub fn encodeScopeRef(frame_id: u32, scope: VariableScope) u32 {
-    const base = frame_id *| 2;
+    const base = frame_id *| 3;
     return switch (scope) {
         .locals => base +| 1,
         .registers => base +| 2,
+        .fiber => base +| 3,
     };
 }
 
@@ -408,16 +604,421 @@ pub const DecodedScopeRef = struct {
 /// Decodes a DAP `variablesReference` back into `(frame_id, scope)`, returning `null` for `0`.
 pub fn decodeScopeRef(variables_ref: u32) ?DecodedScopeRef {
     if (variables_ref == 0) return null;
-    if ((variables_ref & 1) == 1) {
-        return .{
-            .frame_id = (variables_ref - 1) / 2,
-            .scope = .locals,
+    const zero_based = variables_ref - 1;
+    const scope: VariableScope = switch (zero_based % 3) {
+        0 => .locals,
+        1 => .registers,
+        else => .fiber,
+    };
+    return .{
+        .frame_id = zero_based / 3,
+        .scope = scope,
+    };
+}
+
+// ============================================================================
+// Pure Core .zest Fiber Registry Binary Decoder & Formatters
+// ============================================================================
+
+/// Decodes a 40-byte little-endian `FiberRegistryHeader` read from target memory.
+///
+/// Validates `magic == "ZESTFIB1"`, `version == 1`, non-zero `slot_count <= 256`,
+/// and `entry_stride >= fiber_entry_size`. Pure safe byte decoding with zero `@ptrCast`.
+pub fn decodeFiberHeader(bytes: []const u8) ?FiberRegistryHeaderView {
+    if (bytes.len < fiber_header_size) return null;
+    const magic = mem.readInt(u64, bytes[0..8], .little);
+    if (magic != fiber_registry_magic) return null;
+    const ver = mem.readInt(u32, bytes[8..12], .little);
+    if (ver != fiber_registry_version) return null;
+    const slot_count = mem.readInt(u32, bytes[12..16], .little);
+    const entry_stride = mem.readInt(u32, bytes[16..20], .little);
+    if (slot_count == 0 or slot_count > 1024 or entry_stride < fiber_entry_size) return null;
+    return .{
+        .version = ver,
+        .slot_count = slot_count,
+        .entry_stride = entry_stride,
+        .active_fiber_id = mem.readInt(u64, bytes[24..32], .little),
+        .entries_ptr = mem.readInt(u64, bytes[32..40], .little),
+    };
+}
+
+/// Decodes a 128-byte little-endian `FiberEntry` read from target memory.
+pub fn decodeFiberEntry(bytes: []const u8) ?FiberEntryView {
+    if (bytes.len < fiber_entry_size) return null;
+    const state = FiberDebugState.fromRaw(bytes[8]);
+    if (state == .empty) return null;
+    const raw_name_len = mem.readInt(u32, bytes[68..72], .little);
+    const name_len: usize = @intCast(@min(raw_name_len, 48));
+    return .{
+        .id = mem.readInt(u64, bytes[0..8], .little),
+        .state = state,
+        .wait_kind = FiberWaitKind.fromRaw(bytes[9]),
+        .spawn_line = mem.readInt(u32, bytes[12..16], .little),
+        .wait_target = mem.readInt(u64, bytes[16..24], .little),
+        .saved_sp = mem.readInt(u64, bytes[24..32], .little),
+        .saved_fp = mem.readInt(u64, bytes[32..40], .little),
+        .saved_ip = mem.readInt(u64, bytes[40..48], .little),
+        .spawn_pc = mem.readInt(u64, bytes[48..56], .little),
+        .spawn_file_ptr = mem.readInt(u64, bytes[56..64], .little),
+        .spawn_file_len = mem.readInt(u32, bytes[64..68], .little),
+        .name = TextBuf(48).fromSliceTrunc(bytes[72 .. 72 + name_len]),
+    };
+}
+
+/// Formats a virtual DAP thread name for an async fiber, e.g.
+/// `"Fiber #3 [waiting_io fd=5]"` or `"Fiber #1 (worker) [running]"`.
+pub fn formatFiberThreadName(entry: *const FiberEntryView) TextBuf(max_name_bytes) {
+    var out: TextBuf(max_name_bytes) = .empty();
+    const prefix = TextBuf(max_name_bytes).fromFmt("Fiber #{d}", .{entry.id});
+    out.appendTrunc(prefix.slice());
+    if (!entry.name.isEmpty()) {
+        out.appendTrunc(" (");
+        out.appendTrunc(entry.name.slice());
+        out.appendTrunc(")");
+    }
+    out.appendTrunc(" [");
+    out.appendTrunc(entry.state.label());
+    switch (entry.wait_kind) {
+        .io_fd => {
+            const detail = TextBuf(32).fromFmt(" fd={d}", .{entry.wait_target});
+            out.appendTrunc(detail.slice());
+        },
+        .timer_ns => {
+            if (entry.wait_target > 0) {
+                const detail = TextBuf(40).fromFmt(" deadline={d}ns", .{entry.wait_target});
+                out.appendTrunc(detail.slice());
+            }
+        },
+        .futex_or_channel => {
+            if (entry.wait_target > 0) {
+                const detail = TextBuf(32).fromFmt(" 0x{x}", .{entry.wait_target});
+                out.appendTrunc(detail.slice());
+            }
+        },
+        .await_fiber => {
+            const detail = TextBuf(32).fromFmt(" #{d}", .{entry.wait_target});
+            out.appendTrunc(detail.slice());
+        },
+        .await_group => {
+            out.appendTrunc(" group");
+        },
+        .none => {},
+    }
+    out.appendTrunc("]");
+    return out;
+}
+
+/// Formats a fiber's `wait_target` for the DAP Fiber Inspector scope.
+pub fn formatFiberWaitTarget(entry: *const FiberEntryView) TextBuf(max_value_bytes) {
+    return switch (entry.wait_kind) {
+        .none => TextBuf(max_value_bytes).fromSliceTrunc("none"),
+        .io_fd => TextBuf(max_value_bytes).fromFmt("fd={d}", .{entry.wait_target}),
+        .timer_ns => TextBuf(max_value_bytes).fromFmt("{d} ns", .{entry.wait_target}),
+        .futex_or_channel => TextBuf(max_value_bytes).fromFmt("0x{x}", .{entry.wait_target}),
+        .await_fiber => TextBuf(max_value_bytes).fromFmt("Fiber #{d}", .{entry.wait_target}),
+        .await_group => TextBuf(max_value_bytes).fromFmt("group@0x{x}", .{entry.wait_target}),
+    };
+}
+
+/// Populates DAP `VariableEntry` items for the `"Fiber Inspector"` scope from `entry`.
+pub fn formatFiberInspectorVars(entry: *const FiberEntryView, out_vars: []VariableEntry) usize {
+    var count: usize = 0;
+    const appendVar = struct {
+        fn add(dst: []VariableEntry, idx: *usize, name: []const u8, val: []const u8, ty: []const u8) void {
+            if (idx.* >= dst.len) return;
+            dst[idx.*] = .{
+                .name = TextBuf(max_name_bytes).fromSliceTrunc(name),
+                .value = TextBuf(max_value_bytes).fromSliceTrunc(val),
+                .type_name = TextBuf(max_type_bytes).fromSliceTrunc(ty),
+                .variables_reference = 0,
+            };
+            idx.* += 1;
+        }
+    }.add;
+
+    const id_val = TextBuf(max_value_bytes).fromFmt("{d}", .{entry.id});
+    appendVar(out_vars, &count, "fiber_id", id_val.slice(), "u64");
+    appendVar(out_vars, &count, "state", entry.state.label(), "FiberDebugState");
+    appendVar(out_vars, &count, "wait_reason", entry.wait_kind.label(), "FiberWaitKind");
+    const wt_val = formatFiberWaitTarget(entry);
+    appendVar(out_vars, &count, "wait_target", wt_val.slice(), "u64");
+    const sp_val = TextBuf(max_value_bytes).fromFmt("0x{x:0>16}", .{entry.saved_sp});
+    appendVar(out_vars, &count, "saved_sp", sp_val.slice(), "u64");
+    const fp_val = TextBuf(max_value_bytes).fromFmt("0x{x:0>16}", .{entry.saved_fp});
+    appendVar(out_vars, &count, "saved_fp", fp_val.slice(), "u64");
+    const ip_val = TextBuf(max_value_bytes).fromFmt("0x{x:0>16}", .{entry.saved_ip});
+    appendVar(out_vars, &count, "saved_ip", ip_val.slice(), "u64");
+    if (!entry.spawn_file.isEmpty()) {
+        const loc = TextBuf(max_value_bytes).fromFmt("{s}:{d}", .{ pathBasename(entry.spawn_file.slice()), entry.spawn_line });
+        appendVar(out_vars, &count, "spawn_location", loc.slice(), "SourceLocation");
+    } else if (entry.spawn_pc != 0) {
+        const loc = TextBuf(max_value_bytes).fromFmt("0x{x}", .{entry.spawn_pc});
+        appendVar(out_vars, &count, "spawn_location", loc.slice(), "u64");
+    }
+    if (!entry.name.isEmpty()) {
+        appendVar(out_vars, &count, "name", entry.name.slice(), "[]const u8");
+    }
+    return count;
+}
+
+// ============================================================================
+// Pure Core .zest Conditional Breakpoint Evaluator & Logpoint Formatter
+// ============================================================================
+
+const EvalValue = union(enum) {
+    signed: i64,
+    unsigned: u64,
+    boolean: bool,
+    text: TextBuf(max_value_bytes),
+};
+
+fn parseEvalLiteral(raw: []const u8) ?EvalValue {
+    const s = mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return null;
+    if (mem.eql(u8, s, "true")) return .{ .boolean = true };
+    if (mem.eql(u8, s, "false")) return .{ .boolean = false };
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        return .{ .text = TextBuf(max_value_bytes).fromSliceTrunc(s[1 .. s.len - 1]) };
+    }
+    if (mem.startsWith(u8, s, "0x") or mem.startsWith(u8, s, "0X")) {
+        const u = std.fmt.parseInt(u64, s[2..], 16) catch return null;
+        return .{ .unsigned = u };
+    }
+    if (s[0] == '-') {
+        const i = std.fmt.parseInt(i64, s, 10) catch return null;
+        return .{ .signed = i };
+    }
+    if (std.ascii.isDigit(s[0])) {
+        const u = std.fmt.parseInt(u64, s, 10) catch return null;
+        return .{ .unsigned = u };
+    }
+    return null;
+}
+
+fn lookupEvalSymbol(raw_name: []const u8, vars: []const VariableEntry) ?EvalValue {
+    const trimmed = mem.trim(u8, raw_name, " \t\r\n");
+    const name = if (trimmed.len > 1 and trimmed[0] == '$') trimmed[1..] else trimmed;
+    for (vars) |*v| {
+        if (mem.eql(u8, v.name.slice(), name)) {
+            const val_str = v.value.slice();
+            if (parseEvalLiteral(val_str)) |lit| return lit;
+            // Handle formatted byte slices like `"hello" (len=5)`.
+            if (val_str.len >= 2 and val_str[0] == '"') {
+                if (mem.indexOfScalarPos(u8, val_str, 1, '"')) |end_q| {
+                    return .{ .text = TextBuf(max_value_bytes).fromSliceTrunc(val_str[1..end_q]) };
+                }
+            }
+            return .{ .text = TextBuf(max_value_bytes).fromSliceTrunc(val_str) };
+        }
+    }
+    return null;
+}
+
+const CmpOp = enum { eq, ne, lt, le, gt, ge };
+
+fn compareSignedAndUnsigned(s: i64, u: u64, op: CmpOp) bool {
+    if (s < 0) {
+        return switch (op) {
+            .eq => false,
+            .ne => true,
+            .lt, .le => true,
+            .gt, .ge => false,
         };
     }
-    return .{
-        .frame_id = (variables_ref - 2) / 2,
-        .scope = .registers,
+    const su: u64 = @intCast(s);
+    return switch (op) {
+        .eq => su == u,
+        .ne => su != u,
+        .lt => su < u,
+        .le => su <= u,
+        .gt => su > u,
+        .ge => su >= u,
     };
+}
+
+fn compareEvalValues(lhs: EvalValue, rhs: EvalValue, op: CmpOp) ?bool {
+    switch (lhs) {
+        .signed => |a| switch (rhs) {
+            .signed => |b| return switch (op) {
+                .eq => a == b,
+                .ne => a != b,
+                .lt => a < b,
+                .le => a <= b,
+                .gt => a > b,
+                .ge => a >= b,
+            },
+            .unsigned => |b| return compareSignedAndUnsigned(a, b, op),
+            else => return null,
+        },
+        .unsigned => |a| switch (rhs) {
+            .unsigned => |b| return switch (op) {
+                .eq => a == b,
+                .ne => a != b,
+                .lt => a < b,
+                .le => a <= b,
+                .gt => a > b,
+                .ge => a >= b,
+            },
+            .signed => |b| {
+                const flipped: CmpOp = switch (op) {
+                    .eq => .eq,
+                    .ne => .ne,
+                    .lt => .gt,
+                    .le => .ge,
+                    .gt => .lt,
+                    .ge => .le,
+                };
+                return compareSignedAndUnsigned(b, a, flipped);
+            },
+            else => return null,
+        },
+        .boolean => |a| switch (rhs) {
+            .boolean => |b| return switch (op) {
+                .eq => a == b,
+                .ne => a != b,
+                else => null,
+            },
+            else => return null,
+        },
+        .text => |a| switch (rhs) {
+            .text => |b| return switch (op) {
+                .eq => mem.eql(u8, a.slice(), b.slice()),
+                .ne => !mem.eql(u8, a.slice(), b.slice()),
+                else => null,
+            },
+            else => return null,
+        },
+    }
+}
+
+/// Evaluates a simple conditional breakpoint expression (`var == val`, `!=`, `<`, `>`,
+/// `<=`, `>=`, `flag`, or `!flag`) against frame locals and registers in pure Core `.zest`.
+pub fn evaluateCondition(expr: []const u8, vars: []const VariableEntry) ConditionEvalResult {
+    const trimmed = mem.trim(u8, expr, " \t\r\n");
+    if (trimmed.len == 0) return .matched;
+
+    // Scan for the first comparison operator outside string quotes.
+    var in_quotes = false;
+    var op_pos: ?usize = null;
+    var op_len: usize = 0;
+    var op_kind: CmpOp = .eq;
+
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const ch = trimmed[i];
+        if (ch == '"') {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if (in_quotes) continue;
+        if (i + 1 < trimmed.len) {
+            const two = trimmed[i .. i + 2];
+            if (mem.eql(u8, two, "==")) {
+                op_pos = i;
+                op_len = 2;
+                op_kind = .eq;
+                break;
+            } else if (mem.eql(u8, two, "!=")) {
+                op_pos = i;
+                op_len = 2;
+                op_kind = .ne;
+                break;
+            } else if (mem.eql(u8, two, "<=")) {
+                op_pos = i;
+                op_len = 2;
+                op_kind = .le;
+                break;
+            } else if (mem.eql(u8, two, ">=")) {
+                op_pos = i;
+                op_len = 2;
+                op_kind = .ge;
+                break;
+            }
+        }
+        if (ch == '<') {
+            op_pos = i;
+            op_len = 1;
+            op_kind = .lt;
+            break;
+        } else if (ch == '>') {
+            op_pos = i;
+            op_len = 1;
+            op_kind = .gt;
+            break;
+        }
+    }
+
+    if (op_pos) |pos| {
+        const lhs_raw = mem.trim(u8, trimmed[0..pos], " \t");
+        const rhs_raw = mem.trim(u8, trimmed[pos + op_len ..], " \t");
+        if (lhs_raw.len == 0 or rhs_raw.len == 0) return .invalid_expression;
+
+        const lhs = parseEvalLiteral(lhs_raw) orelse lookupEvalSymbol(lhs_raw, vars) orelse return .symbol_not_found;
+        const rhs = parseEvalLiteral(rhs_raw) orelse lookupEvalSymbol(rhs_raw, vars) orelse return .symbol_not_found;
+        const ok = compareEvalValues(lhs, rhs, op_kind) orelse return .invalid_expression;
+        return if (ok) .matched else .not_matched;
+    }
+
+    // Bare truthiness expression: `flag` or `!flag`.
+    var negate = false;
+    var ident = trimmed;
+    if (ident[0] == '!') {
+        negate = true;
+        ident = mem.trim(u8, ident[1..], " \t");
+        if (ident.len == 0) return .invalid_expression;
+    }
+    const val = parseEvalLiteral(ident) orelse lookupEvalSymbol(ident, vars) orelse return .symbol_not_found;
+    const truthy = switch (val) {
+        .boolean => |b| b,
+        .signed => |n| n != 0,
+        .unsigned => |n| n != 0,
+        .text => |t| t.len > 0,
+    };
+    const final_ok = if (negate) !truthy else truthy;
+    return if (final_ok) .matched else .not_matched;
+}
+
+/// Formats a DAP logpoint `logMessage` template, interpolating `{var}` / `{$reg}`
+/// placeholders from `vars` and appending a trailing newline when absent.
+pub fn formatLogpoint(template: []const u8, vars: []const VariableEntry) TextBuf(max_output_chunk_bytes) {
+    var out: TextBuf(max_output_chunk_bytes) = .empty();
+    var i: usize = 0;
+    while (i < template.len) {
+        if (template[i] == '{') {
+            if (i + 1 < template.len and template[i + 1] == '{') {
+                out.appendTrunc("{");
+                i += 2;
+                continue;
+            }
+            if (mem.indexOfScalarPos(u8, template, i + 1, '}')) |close_idx| {
+                const raw_expr = mem.trim(u8, template[i + 1 .. close_idx], " \t");
+                const name = if (raw_expr.len > 1 and raw_expr[0] == '$') raw_expr[1..] else raw_expr;
+                var found = false;
+                for (vars) |*v| {
+                    if (mem.eql(u8, v.name.slice(), name)) {
+                        out.appendTrunc(v.value.slice());
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    out.appendTrunc("<undefined>");
+                }
+                i = close_idx + 1;
+                continue;
+            }
+        } else if (template[i] == '}' and i + 1 < template.len and template[i + 1] == '}') {
+            out.appendTrunc("}");
+            i += 2;
+            continue;
+        }
+        out.appendTrunc(template[i .. i + 1]);
+        i += 1;
+    }
+    if (out.len == 0 or out.buf[out.len - 1] != '\n') {
+        out.appendTrunc("\n");
+    }
+    return out;
 }
 
 // ============================================================================
@@ -641,10 +1242,13 @@ const ParsedRequest = struct {
     source_name: TextBuf(max_path_bytes) = .empty(),
     has_source_name: bool = false,
     bp_lines: [max_breakpoints_per_file]u32 = @splat(0),
+    bp_conditions: [max_breakpoints_per_file]TextBuf(max_name_bytes) = @splat(.{}),
+    bp_log_messages: [max_breakpoints_per_file]TextBuf(max_value_bytes) = @splat(.{}),
     bp_line_count: usize = 0,
     has_breakpoints_array: bool = false,
 
-    // scopes / variables / evaluate arguments
+    // stackTrace / scopes / variables / evaluate arguments
+    thread_id: u32 = 1,
     frame_id: u32 = 0,
     variables_ref: u32 = 0,
     expression: TextBuf(max_name_bytes) = .empty(),
@@ -687,12 +1291,23 @@ fn parseBreakpointsArray(cur: *JsonCursor, req: *ParsedRequest) bool {
     while (true) {
         if (cur.consumeChar('{')) {
             var found_line: ?u32 = null;
+            var cond: TextBuf(max_name_bytes) = .empty();
+            var log_msg: TextBuf(max_value_bytes) = .empty();
             if (!cur.consumeChar('}')) {
                 while (true) {
                     const key = cur.readString(64) orelse return false;
                     if (!cur.consumeChar(':')) return false;
-                    if (mem.eql(u8, key.slice(), "line")) {
+                    const k = key.slice();
+                    if (mem.eql(u8, k, "line")) {
                         found_line = cur.readU32();
+                    } else if (mem.eql(u8, k, "condition")) {
+                        if (cur.peek() == '"') {
+                            cond = cur.readString(max_name_bytes) orelse return false;
+                        } else if (!cur.skipValue(0)) return false;
+                    } else if (mem.eql(u8, k, "logMessage")) {
+                        if (cur.peek() == '"') {
+                            log_msg = cur.readString(max_value_bytes) orelse return false;
+                        } else if (!cur.skipValue(0)) return false;
                     } else if (!cur.skipValue(0)) return false;
                     if (cur.consumeChar(',')) continue;
                     if (!cur.consumeChar('}')) return false;
@@ -702,6 +1317,8 @@ fn parseBreakpointsArray(cur: *JsonCursor, req: *ParsedRequest) bool {
             if (found_line) |line| {
                 if (req.bp_line_count < max_breakpoints_per_file) {
                     req.bp_lines[req.bp_line_count] = line;
+                    req.bp_conditions[req.bp_line_count] = cond;
+                    req.bp_log_messages[req.bp_line_count] = log_msg;
                     req.bp_line_count += 1;
                 }
             }
@@ -779,6 +1396,8 @@ fn parseArgumentsObject(cur: *JsonCursor, req: *ParsedRequest) bool {
             if (!parseBreakpointsArray(cur, req)) return false;
         } else if (mem.eql(u8, k, "lines")) {
             if (!parseLegacyLinesArray(cur, req)) return false;
+        } else if (mem.eql(u8, k, "threadId")) {
+            if (cur.readU32()) |tid| req.thread_id = tid;
         } else if (mem.eql(u8, k, "frameId")) {
             if (cur.readU32()) |fid| req.frame_id = fid;
         } else if (mem.eql(u8, k, "variablesReference")) {
@@ -841,12 +1460,17 @@ const PendingBreakpointFile = struct {
     source_path: TextBuf(max_path_bytes) = .empty(),
     lines: [max_breakpoints_per_file]u32 = @splat(0),
     ids: [max_breakpoints_per_file]u32 = @splat(0),
+    conditions: [max_breakpoints_per_file]TextBuf(max_name_bytes) = @splat(.{}),
+    log_messages: [max_breakpoints_per_file]TextBuf(max_value_bytes) = @splat(.{}),
     line_count: usize = 0,
 };
 
 const BreakpointIdMapEntry = struct {
     backend_id: u32 = 0,
     dap_id: u32 = 0,
+    source_path: TextBuf(max_path_bytes) = .empty(),
+    condition: TextBuf(max_name_bytes) = .empty(),
+    log_message: TextBuf(max_value_bytes) = .empty(),
 };
 
 /// Core DAP protocol session driving a `DebuggerBackend` over framed JSON streams.
@@ -924,11 +1548,11 @@ pub const DapSession = struct {
         } else if (mem.eql(u8, command, "configurationDone")) {
             try self.handleConfigurationDone(gpa, backend, req.seq, writer);
         } else if (mem.eql(u8, command, "threads")) {
-            try self.handleThreads(gpa, req.seq, writer);
+            try self.handleThreads(gpa, backend, req.seq, writer);
         } else if (mem.eql(u8, command, "stackTrace")) {
-            try self.handleStackTrace(gpa, backend, req.seq, writer);
+            try self.handleStackTrace(gpa, backend, req.seq, req.thread_id, writer);
         } else if (mem.eql(u8, command, "scopes")) {
-            try self.handleScopes(gpa, req.seq, req.frame_id, writer);
+            try self.handleScopes(gpa, backend, req.seq, req.frame_id, writer);
         } else if (mem.eql(u8, command, "variables")) {
             try self.handleVariables(gpa, backend, req.seq, req.variables_ref, writer);
         } else if (mem.eql(u8, command, "evaluate")) {
@@ -968,11 +1592,36 @@ pub const DapSession = struct {
         return id;
     }
 
-    fn recordBpIdMapping(self: *DapSession, backend_id: u32, dap_id: u32) void {
+    /// Removes all cached breakpoint ID / condition / logpoint mappings belonging to
+    /// `source_path` so repeated `setBreakpoints` edits never leak or exhaust `bp_id_map`.
+    fn pruneBpIdMapForSource(self: *DapSession, source_path: []const u8) void {
+        var i: usize = 0;
+        while (i < self.bp_id_map_count) {
+            if (mem.eql(u8, self.bp_id_map[i].source_path.slice(), source_path)) {
+                self.bp_id_map_count -= 1;
+                self.bp_id_map[i] = self.bp_id_map[self.bp_id_map_count];
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn recordBpIdMapping(
+        self: *DapSession,
+        backend_id: u32,
+        dap_id: u32,
+        source_path: []const u8,
+        condition: TextBuf(max_name_bytes),
+        log_message: TextBuf(max_value_bytes),
+    ) void {
         if (backend_id == 0 or dap_id == 0) return;
+        const path_buf = TextBuf(max_path_bytes).fromSliceTrunc(source_path);
         for (self.bp_id_map[0..self.bp_id_map_count]) |*entry| {
             if (entry.backend_id == backend_id) {
                 entry.dap_id = dap_id;
+                entry.source_path = path_buf;
+                entry.condition = condition;
+                entry.log_message = log_message;
                 return;
             }
         }
@@ -980,15 +1629,23 @@ pub const DapSession = struct {
             self.bp_id_map[self.bp_id_map_count] = .{
                 .backend_id = backend_id,
                 .dap_id = dap_id,
+                .source_path = path_buf,
+                .condition = condition,
+                .log_message = log_message,
             };
             self.bp_id_map_count += 1;
         }
     }
 
-    fn mapBackendBpId(self: *const DapSession, backend_id: u32) u32 {
+    fn findBpMapByBackendId(self: *const DapSession, backend_id: u32) ?*const BreakpointIdMapEntry {
         for (self.bp_id_map[0..self.bp_id_map_count]) |*entry| {
-            if (entry.backend_id == backend_id) return entry.dap_id;
+            if (entry.backend_id == backend_id) return entry;
         }
+        return null;
+    }
+
+    fn mapBackendBpId(self: *const DapSession, backend_id: u32) u32 {
+        if (self.findBpMapByBackendId(backend_id)) |entry| return entry.dap_id;
         return backend_id;
     }
 
@@ -1002,7 +1659,7 @@ pub const DapSession = struct {
         var buf: Io.Writer.Allocating = .init(gpa);
         defer buf.deinit();
         try buf.writer.print(
-            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"initialize\",\"body\":{{\"supportsConfigurationDoneRequest\":true,\"supportsTerminateRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsSteppingGranularity\":false,\"supportsFunctionBreakpoints\":false}}}}",
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"initialize\",\"body\":{{\"supportsConfigurationDoneRequest\":true,\"supportsTerminateRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsConditionalBreakpoints\":true,\"supportsLogPoints\":true,\"supportsSteppingGranularity\":false,\"supportsFunctionBreakpoints\":false}}}}",
             .{ self.allocSeq(), req_seq },
         );
 
@@ -1050,9 +1707,16 @@ pub const DapSession = struct {
                     &resolved_buf,
                 ) catch 0;
                 const mapped_n = @min(n, line_count);
+                const staged_path = self.pending_breakpoints[file_idx].source_path;
                 for (0..mapped_n) |idx| {
                     const dap_id = self.pending_breakpoints[file_idx].ids[idx];
-                    self.recordBpIdMapping(resolved_buf[idx].id, dap_id);
+                    self.recordBpIdMapping(
+                        resolved_buf[idx].id,
+                        dap_id,
+                        staged_path.slice(),
+                        self.pending_breakpoints[file_idx].conditions[idx],
+                        self.pending_breakpoints[file_idx].log_messages[idx],
+                    );
                     resolved_buf[idx].id = dap_id;
                     try self.emitBreakpointChangedEvent(gpa, &resolved_buf[idx], writer);
                 }
@@ -1100,7 +1764,13 @@ pub const DapSession = struct {
                     .message = TextBuf(max_name_bytes).fromSliceTrunc("pending target launch"),
                 };
             }
-            self.stagePendingBreakpoints(source_path, lines, staged_ids[0..lines.len]);
+            self.stagePendingBreakpoints(
+                source_path,
+                lines,
+                staged_ids[0..lines.len],
+                req.bp_conditions[0..lines.len],
+                req.bp_log_messages[0..lines.len],
+            );
             resolved_count = lines.len;
         } else {
             resolved_count = backend.setBreakpoints(
@@ -1112,9 +1782,12 @@ pub const DapSession = struct {
                 try self.sendErrorResponse(gpa, req.seq, "setBreakpoints", msg.slice(), writer);
                 return;
             };
-            for (resolved_buf[0..resolved_count]) |*bp| {
+            self.pruneBpIdMapForSource(source_path);
+            for (resolved_buf[0..resolved_count], 0..) |*bp, idx| {
                 const dap_id = self.allocBpId();
-                self.recordBpIdMapping(bp.id, dap_id);
+                const cond = if (idx < req.bp_line_count) req.bp_conditions[idx] else TextBuf(max_name_bytes).empty();
+                const log_msg = if (idx < req.bp_line_count) req.bp_log_messages[idx] else TextBuf(max_value_bytes).empty();
+                self.recordBpIdMapping(bp.id, dap_id, source_path, cond, log_msg);
                 bp.id = dap_id;
             }
         }
@@ -1145,12 +1818,21 @@ pub const DapSession = struct {
         try writeMessage(writer, buf.written());
     }
 
-    fn stagePendingBreakpoints(self: *DapSession, source_path: []const u8, lines: []const u32, ids: []const u32) void {
+    fn stagePendingBreakpoints(
+        self: *DapSession,
+        source_path: []const u8,
+        lines: []const u32,
+        ids: []const u32,
+        conditions: []const TextBuf(max_name_bytes),
+        log_messages: []const TextBuf(max_value_bytes),
+    ) void {
         const copy_len = @min(@min(lines.len, ids.len), max_breakpoints_per_file);
         for (self.pending_breakpoints[0..self.pending_breakpoint_count]) |*existing| {
             if (mem.eql(u8, existing.source_path.slice(), source_path)) {
                 @memcpy(existing.lines[0..copy_len], lines[0..copy_len]);
                 @memcpy(existing.ids[0..copy_len], ids[0..copy_len]);
+                @memcpy(existing.conditions[0..copy_len], conditions[0..copy_len]);
+                @memcpy(existing.log_messages[0..copy_len], log_messages[0..copy_len]);
                 existing.line_count = copy_len;
                 return;
             }
@@ -1160,6 +1842,8 @@ pub const DapSession = struct {
         slot.source_path = TextBuf(max_path_bytes).fromSliceTrunc(source_path);
         @memcpy(slot.lines[0..copy_len], lines[0..copy_len]);
         @memcpy(slot.ids[0..copy_len], ids[0..copy_len]);
+        @memcpy(slot.conditions[0..copy_len], conditions[0..copy_len]);
+        @memcpy(slot.log_messages[0..copy_len], log_messages[0..copy_len]);
         slot.line_count = copy_len;
         self.pending_breakpoint_count += 1;
     }
@@ -1198,19 +1882,36 @@ pub const DapSession = struct {
         }
     }
 
-    fn handleThreads(self: *DapSession, gpa: Allocator, req_seq: u32, writer: *Io.Writer) !void {
+    fn handleThreads(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+        var threads: [max_threads]ThreadInfo = @splat(.{});
+        const count = backend.listThreads(&threads) catch blk: {
+            threads[0] = .{
+                .id = 1,
+                .name = TextBuf(max_name_bytes).fromSliceTrunc("main"),
+            };
+            break :blk @as(usize, 1);
+        };
+
         var buf: Io.Writer.Allocating = .init(gpa);
         defer buf.deinit();
         try buf.writer.print(
-            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"threads\",\"body\":{{\"threads\":[{{\"id\":1,\"name\":\"main\"}}]}}}}",
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"threads\",\"body\":{{\"threads\":[",
             .{ self.allocSeq(), req_seq },
         );
+        for (threads[0..count], 0..) |*t, idx| {
+            if (idx > 0) try buf.writer.writeByte(',');
+            try buf.writer.print("{{\"id\":{d},\"name\":", .{t.id});
+            try writeJsonString(&buf.writer, if (!t.name.isEmpty()) t.name.slice() else "main");
+            try buf.writer.writeByte('}');
+        }
+        try buf.writer.writeAll("]}}");
         try writeMessage(writer, buf.written());
     }
 
-    fn handleStackTrace(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+    fn handleStackTrace(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, thread_id: u32, writer: *Io.Writer) !void {
         var frames: [max_stack_frames]StackFrame = @splat(.{});
-        const count = backend.stackTrace(&frames) catch |err| {
+        const eff_thread_id = if (thread_id == 0) 1 else thread_id;
+        const count = backend.stackTraceForThread(eff_thread_id, &frames) catch |err| {
             const msg = TextBuf(max_name_bytes).fromFmt("stackTrace failed: {s}", .{@errorName(err)});
             try self.sendErrorResponse(gpa, req_seq, "stackTrace", msg.slice(), writer);
             return;
@@ -1244,11 +1945,11 @@ pub const DapSession = struct {
         try writeMessage(writer, buf.written());
     }
 
-    fn handleScopes(self: *DapSession, gpa: Allocator, req_seq: u32, frame_id: u32, writer: *Io.Writer) !void {
+    fn handleScopes(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, frame_id: u32, writer: *Io.Writer) !void {
         var buf: Io.Writer.Allocating = .init(gpa);
         defer buf.deinit();
         try buf.writer.print(
-            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"scopes\",\"body\":{{\"scopes\":[{{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":{d},\"expensive\":false}},{{\"name\":\"Registers\",\"presentationHint\":\"registers\",\"variablesReference\":{d},\"expensive\":false}}]}}}}",
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"scopes\",\"body\":{{\"scopes\":[{{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":{d},\"expensive\":false}},{{\"name\":\"Registers\",\"presentationHint\":\"registers\",\"variablesReference\":{d},\"expensive\":false}}",
             .{
                 self.allocSeq(),
                 req_seq,
@@ -1256,6 +1957,13 @@ pub const DapSession = struct {
                 encodeScopeRef(frame_id, .registers),
             },
         );
+        if (backend.hasFiberContext(frame_id)) {
+            try buf.writer.print(
+                ",{{\"name\":\"Fiber Inspector\",\"variablesReference\":{d},\"expensive\":false}}",
+                .{encodeScopeRef(frame_id, .fiber)},
+            );
+        }
+        try buf.writer.writeAll("]}}");
         try writeMessage(writer, buf.written());
     }
 
@@ -1370,21 +2078,87 @@ pub const DapSession = struct {
         try self.sendSuccessEmpty(gpa, req_seq, "disconnect", writer);
     }
 
-    fn runAndEmitStop(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, mode: StepMode, writer: *Io.Writer) !void {
-        const stop_event = backend.resumeTarget(mode) catch |err| {
-            try self.drainAndEmitOutput(gpa, backend, writer);
-            const msg = TextBuf(max_value_bytes).fromFmt("target execution error: {s}\n", .{@errorName(err)});
-            try self.emitOutputEvent(gpa, .console, msg.slice(), writer);
-            if (!self.terminated_emitted) {
-                self.terminated_emitted = true;
-                self.state = .terminated;
-                try self.emitTerminatedEvent(gpa, writer);
-            }
-            return;
-        };
+    /// Collects frame-0 locals and registers into `out_vars` for evaluating conditional
+    /// breakpoints and interpolating logpoint messages.
+    fn collectTopFrameVars(backend: DebuggerBackend, out_vars: []VariableEntry) usize {
+        var total = backend.readVariables(.locals, 0, out_vars) catch 0;
+        if (total < out_vars.len) {
+            const regs = backend.readVariables(.registers, 0, out_vars[total..]) catch 0;
+            total += regs;
+        }
+        return total;
+    }
 
-        try self.drainAndEmitOutput(gpa, backend, writer);
-        try self.emitStopEvent(gpa, stop_event, writer);
+    fn runAndEmitStop(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, mode: StepMode, writer: *Io.Writer) !void {
+        var cur_mode = mode;
+        var auto_resumes: usize = 0;
+
+        while (true) {
+            const stop_event = backend.resumeTarget(cur_mode) catch |err| {
+                try self.drainAndEmitOutput(gpa, backend, writer);
+                const msg = TextBuf(max_value_bytes).fromFmt("target execution error: {s}\n", .{@errorName(err)});
+                try self.emitOutputEvent(gpa, .console, msg.slice(), writer);
+                if (!self.terminated_emitted) {
+                    self.terminated_emitted = true;
+                    self.state = .terminated;
+                    try self.emitTerminatedEvent(gpa, writer);
+                }
+                return;
+            };
+
+            try self.drainAndEmitOutput(gpa, backend, writer);
+
+            // Evaluate conditional breakpoints and logpoints transparently in pure Core `.zest`.
+            if (auto_resumes < max_auto_resume_hits) {
+                switch (stop_event) {
+                    .stopped => |s| {
+                        if (s.reason == .breakpoint) {
+                            if (s.breakpoint_id) |bid| {
+                                if (self.findBpMapByBackendId(bid)) |bp_meta_ptr| {
+                                    const bp_meta = bp_meta_ptr.*;
+                                    const has_cond = !bp_meta.condition.isEmpty();
+                                    const has_log = !bp_meta.log_message.isEmpty();
+                                    if (has_cond or has_log) {
+                                        var vars: [max_variables_per_scope]VariableEntry = @splat(.{});
+                                        const var_count = collectTopFrameVars(backend, &vars);
+
+                                        if (has_cond) {
+                                            switch (evaluateCondition(bp_meta.condition.slice(), vars[0..var_count])) {
+                                                .not_matched => {
+                                                    cur_mode = .run;
+                                                    auto_resumes += 1;
+                                                    continue;
+                                                },
+                                                .matched => {},
+                                                .invalid_expression, .symbol_not_found => |err_kind| {
+                                                    const warn = TextBuf(max_value_bytes).fromFmt(
+                                                        "breakpoint condition '{s}' warning: {s}\n",
+                                                        .{ bp_meta.condition.slice(), @tagName(err_kind) },
+                                                    );
+                                                    try self.emitOutputEvent(gpa, .console, warn.slice(), writer);
+                                                },
+                                            }
+                                        }
+
+                                        if (has_log) {
+                                            const formatted = formatLogpoint(bp_meta.log_message.slice(), vars[0..var_count]);
+                                            try self.emitOutputEvent(gpa, .console, formatted.slice(), writer);
+                                            cur_mode = .run;
+                                            auto_resumes += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+
+            try self.emitStopEvent(gpa, stop_event, writer);
+            return;
+        }
     }
 
     fn drainAndEmitOutput(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, writer: *Io.Writer) !void {
@@ -1650,6 +2424,7 @@ const MockBackend = struct {
                 };
                 return 1;
             },
+            .fiber => return 0,
         }
     }
 
@@ -2061,4 +2836,395 @@ test "DapSession preserves unique breakpoint IDs across multi-file staged and pa
 
     // Post-launch setBreakpoints on c.zest:30 allocates unique non-colliding DAP id 4.
     try std.testing.expect(mem.indexOf(u8, out, "\"request_seq\":6,\"success\":true,\"command\":\"setBreakpoints\",\"body\":{\"breakpoints\":[{\"id\":4,\"verified\":true,\"line\":30}]}") != null);
+}
+
+test "encodeFrameId, decodeFrameId, and 3-scope encodeScopeRef/decodeScopeRef round-trip cleanly" {
+    const f_main = encodeFrameId(1, 2);
+    try std.testing.expectEqual(@as(u32, 2), f_main);
+    try std.testing.expectEqual(@as(u32, 1), decodeFrameId(f_main).thread_id);
+    try std.testing.expectEqual(@as(u32, 2), decodeFrameId(f_main).depth);
+
+    const f_fib = encodeFrameId(fiber_thread_id_base + 3, 5);
+    try std.testing.expectEqual(fiber_thread_id_base + 3, decodeFrameId(f_fib).thread_id);
+    try std.testing.expectEqual(@as(u32, 5), decodeFrameId(f_fib).depth);
+
+    const ref_loc = encodeScopeRef(f_fib, .locals);
+    const ref_reg = encodeScopeRef(f_fib, .registers);
+    const ref_fib = encodeScopeRef(f_fib, .fiber);
+    try std.testing.expectEqual(VariableScope.locals, decodeScopeRef(ref_loc).?.scope);
+    try std.testing.expectEqual(f_fib, decodeScopeRef(ref_loc).?.frame_id);
+    try std.testing.expectEqual(VariableScope.registers, decodeScopeRef(ref_reg).?.scope);
+    try std.testing.expectEqual(VariableScope.fiber, decodeScopeRef(ref_fib).?.scope);
+    try std.testing.expectEqual(f_fib, decodeScopeRef(ref_fib).?.frame_id);
+}
+
+test "decodeFiberHeader, decodeFiberEntry, formatFiberThreadName, and formatFiberInspectorVars" {
+    var hdr_bytes: [fiber_header_size]u8 = @splat(0);
+    mem.writeInt(u64, hdr_bytes[0..8], fiber_registry_magic, .little);
+    mem.writeInt(u32, hdr_bytes[8..12], fiber_registry_version, .little);
+    mem.writeInt(u32, hdr_bytes[12..16], 256, .little);
+    mem.writeInt(u32, hdr_bytes[16..20], fiber_entry_size, .little);
+    mem.writeInt(u64, hdr_bytes[24..32], 1, .little);
+    mem.writeInt(u64, hdr_bytes[32..40], 0x7f00_1000, .little);
+
+    const hdr = decodeFiberHeader(&hdr_bytes).?;
+    try std.testing.expectEqual(@as(u32, 256), hdr.slot_count);
+    try std.testing.expectEqual(@as(u64, 1), hdr.active_fiber_id);
+    try std.testing.expectEqual(@as(u64, 0x7f00_1000), hdr.entries_ptr);
+
+    // Reject corrupted magic cleanly.
+    hdr_bytes[0] ^= 0xFF;
+    try std.testing.expect(decodeFiberHeader(&hdr_bytes) == null);
+
+    // Build a valid waiting_io entry for Fiber #3 waiting on fd=5.
+    var ent_bytes: [fiber_entry_size]u8 = @splat(0);
+    mem.writeInt(u64, ent_bytes[0..8], 3, .little);
+    ent_bytes[8] = @intFromEnum(FiberDebugState.waiting_io);
+    ent_bytes[9] = @intFromEnum(FiberWaitKind.io_fd);
+    mem.writeInt(u32, ent_bytes[12..16], 42, .little);
+    mem.writeInt(u64, ent_bytes[16..24], 5, .little);
+    mem.writeInt(u64, ent_bytes[24..32], 0x7ffe_1000, .little);
+    mem.writeInt(u64, ent_bytes[32..40], 0x7ffe_1020, .little);
+    mem.writeInt(u64, ent_bytes[40..48], 0x401234, .little);
+    mem.writeInt(u64, ent_bytes[48..56], 0x401000, .little);
+    const fname = "net_reader";
+    mem.writeInt(u32, ent_bytes[68..72], fname.len, .little);
+    @memcpy(ent_bytes[72 .. 72 + fname.len], fname);
+
+    var entry = decodeFiberEntry(&ent_bytes).?;
+    entry.spawn_file = TextBuf(max_path_bytes).fromSliceTrunc("/workspace/server.zest");
+    try std.testing.expectEqual(@as(u64, 3), entry.id);
+    try std.testing.expectEqual(FiberDebugState.waiting_io, entry.state);
+    try std.testing.expectEqual(FiberWaitKind.io_fd, entry.wait_kind);
+    try std.testing.expectEqual(@as(u64, 5), entry.wait_target);
+    try std.testing.expectEqualStrings("Fiber #3 (net_reader) [waiting_io fd=5]", formatFiberThreadName(&entry).slice());
+
+    var vars: [16]VariableEntry = @splat(.{});
+    const vcount = formatFiberInspectorVars(&entry, &vars);
+    try std.testing.expect(vcount >= 8);
+    try std.testing.expectEqualStrings("fiber_id", vars[0].name.slice());
+    try std.testing.expectEqualStrings("3", vars[0].value.slice());
+    try std.testing.expectEqualStrings("state", vars[1].name.slice());
+    try std.testing.expectEqualStrings("waiting_io", vars[1].value.slice());
+    try std.testing.expectEqualStrings("fd=5", vars[3].value.slice());
+    try std.testing.expectEqualStrings("server.zest:42", vars[7].value.slice());
+}
+
+test "evaluateCondition and formatLogpoint handle operators, literals, registers, and escapes" {
+    const vars = [_]VariableEntry{
+        .{
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("i"),
+            .value = TextBuf(max_value_bytes).fromSliceTrunc("5"),
+            .type_name = TextBuf(max_type_bytes).fromSliceTrunc("i64"),
+        },
+        .{
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("neg"),
+            .value = TextBuf(max_value_bytes).fromSliceTrunc("-3"),
+            .type_name = TextBuf(max_type_bytes).fromSliceTrunc("i64"),
+        },
+        .{
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("ready"),
+            .value = TextBuf(max_value_bytes).fromSliceTrunc("true"),
+            .type_name = TextBuf(max_type_bytes).fromSliceTrunc("bool"),
+        },
+        .{
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("rax"),
+            .value = TextBuf(max_value_bytes).fromSliceTrunc("0x000000000000002a"),
+            .type_name = TextBuf(max_type_bytes).fromSliceTrunc("u64"),
+        },
+        .{
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("tag"),
+            .value = TextBuf(max_value_bytes).fromSliceTrunc("\"ok\" (len=2)"),
+            .type_name = TextBuf(max_type_bytes).fromSliceTrunc("[]const u8"),
+        },
+    };
+
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("i == 5", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.not_matched, evaluateCondition("i == 6", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("i != 4", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("i >= 5", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.not_matched, evaluateCondition("i > 5", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("neg < 0", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("neg <= -3", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("$rax == 42", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("ready", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.not_matched, evaluateCondition("!ready", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.matched, evaluateCondition("tag == \"ok\"", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.symbol_not_found, evaluateCondition("missing == 1", &vars));
+    try std.testing.expectEqual(ConditionEvalResult.invalid_expression, evaluateCondition("i ==", &vars));
+
+    const log = formatLogpoint("hit i={i}, rax={$rax}, {{raw}}, miss={nope}", &vars);
+    try std.testing.expectEqualStrings("hit i=5, rax=0x000000000000002a, {raw}, miss=<undefined>\n", log.slice());
+}
+
+const FiberAndCondMockBackend = struct {
+    hit_count: u32 = 0,
+    cond_bp_id: u32 = 0,
+    log_bp_id: u32 = 0,
+
+    pub fn launch(self: *FiberAndCondMockBackend, program: []const u8, cwd: ?[]const u8, args: []const LaunchArg) BackendError!void {
+        _ = self;
+        _ = program;
+        _ = cwd;
+        _ = args;
+    }
+
+    pub fn setBreakpoints(self: *FiberAndCondMockBackend, source_path: []const u8, lines: []const u32, out_resolved: []ResolvedBreakpoint) BackendError!usize {
+        _ = source_path;
+        const n = @min(lines.len, out_resolved.len);
+        for (0..n) |idx| {
+            const bid: u32 = @intCast(idx + 1);
+            if (lines[idx] == 10) self.log_bp_id = bid;
+            if (lines[idx] == 20) self.cond_bp_id = bid;
+            out_resolved[idx] = .{
+                .id = bid,
+                .requested_line = lines[idx],
+                .resolved_line = lines[idx],
+                .address = 0x500000 + @as(u64, lines[idx]) * 4,
+                .status = .verified,
+            };
+        }
+        return n;
+    }
+
+    pub fn resumeTarget(self: *FiberAndCondMockBackend, mode: StepMode) BackendError!StopEvent {
+        _ = mode;
+        self.hit_count += 1;
+        return switch (self.hit_count) {
+            // Hit 1: logpoint on line 10 (i=1) -> should emit output & auto-resume!
+            1 => .{ .stopped = .{ .reason = .breakpoint, .thread_id = 1, .pc = 0x500028, .breakpoint_id = self.log_bp_id } },
+            // Hit 2: conditional bp on line 20 (i=2, condition `i == 3`) -> false, auto-resume!
+            2 => .{ .stopped = .{ .reason = .breakpoint, .thread_id = 1, .pc = 0x500050, .breakpoint_id = self.cond_bp_id } },
+            // Hit 3: conditional bp on line 20 (i=3, condition `i == 3`) -> true, STOP!
+            3 => .{ .stopped = .{ .reason = .breakpoint, .thread_id = 1, .pc = 0x500050, .breakpoint_id = self.cond_bp_id } },
+            // Hit 4: panic/exception stop
+            4 => .{ .stopped = .{ .reason = .exception, .thread_id = 1, .pc = 0x500090, .signal = 6, .description = TextBuf(max_name_bytes).fromSliceTrunc("panic (SIGABRT)") } },
+            else => .{ .exited = .{ .exit_code = 0 } },
+        };
+    }
+
+    pub fn listThreads(self: *FiberAndCondMockBackend, out_threads: []ThreadInfo) BackendError!usize {
+        _ = self;
+        if (out_threads.len < 3) return 0;
+        out_threads[0] = .{ .id = 1, .name = TextBuf(max_name_bytes).fromSliceTrunc("main") };
+        out_threads[1] = .{ .id = fiber_thread_id_base + 0, .name = TextBuf(max_name_bytes).fromSliceTrunc("Fiber #0 (root) [running]") };
+        out_threads[2] = .{ .id = fiber_thread_id_base + 1, .name = TextBuf(max_name_bytes).fromSliceTrunc("Fiber #1 (worker) [waiting_timer]") };
+        return 3;
+    }
+
+    pub fn stackTrace(self: *FiberAndCondMockBackend, out_frames: []StackFrame) BackendError!usize {
+        return self.stackTraceForThread(1, out_frames);
+    }
+
+    pub fn stackTraceForThread(self: *FiberAndCondMockBackend, thread_id: u32, out_frames: []StackFrame) BackendError!usize {
+        _ = self;
+        if (out_frames.len == 0) return 0;
+        if (thread_id == fiber_thread_id_base + 1) {
+            out_frames[0] = .{
+                .id = encodeFrameId(thread_id, 0),
+                .name = TextBuf(max_name_bytes).fromSliceTrunc("parkedWorker"),
+                .source_path = TextBuf(max_path_bytes).fromSliceTrunc("/ws/fibers.zest"),
+                .line = 44,
+                .pc = 0x501100,
+            };
+            return 1;
+        }
+        out_frames[0] = .{
+            .id = encodeFrameId(thread_id, 0),
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("activeLoop"),
+            .source_path = TextBuf(max_path_bytes).fromSliceTrunc("/ws/fibers.zest"),
+            .line = 20,
+            .pc = 0x500050,
+        };
+        return 1;
+    }
+
+    pub fn hasFiberContext(self: *FiberAndCondMockBackend, frame_id: u32) bool {
+        _ = self;
+        _ = frame_id;
+        return true;
+    }
+
+    pub fn readVariables(self: *FiberAndCondMockBackend, scope: VariableScope, frame_id: u32, out_vars: []VariableEntry) BackendError!usize {
+        if (out_vars.len == 0) return 0;
+        switch (scope) {
+            .locals => {
+                out_vars[0] = .{
+                    .name = TextBuf(max_name_bytes).fromSliceTrunc("i"),
+                    .value = TextBuf(max_value_bytes).fromFmt("{d}", .{self.hit_count}),
+                    .type_name = TextBuf(max_type_bytes).fromSliceTrunc("u32"),
+                };
+                return 1;
+            },
+            .registers => return 0,
+            .fiber => {
+                const decoded = decodeFrameId(frame_id);
+                const fib_id: u64 = if (decoded.thread_id >= fiber_thread_id_base) decoded.thread_id - fiber_thread_id_base else 0;
+                var entry: FiberEntryView = .{
+                    .id = fib_id,
+                    .state = if (fib_id == 1) .waiting_timer else .running,
+                    .wait_kind = if (fib_id == 1) .timer_ns else .none,
+                    .wait_target = if (fib_id == 1) 5_000_000 else 0,
+                    .saved_sp = 0x7ff0_0000,
+                    .saved_fp = 0x7ff0_0040,
+                    .saved_ip = 0x501100,
+                    .spawn_line = 12,
+                    .spawn_file = TextBuf(max_path_bytes).fromSliceTrunc("/ws/fibers.zest"),
+                };
+                return formatFiberInspectorVars(&entry, out_vars);
+            },
+        }
+    }
+
+    pub fn terminate(self: *FiberAndCondMockBackend) void {
+        _ = self;
+    }
+};
+
+comptime {
+    DebuggerBackend.assertImpl(FiberAndCondMockBackend);
+}
+
+test "DapSession handles conditional breakpoints, logpoints, virtual fiber threads, Fiber Inspector scope, and exception stops" {
+    const gpa = std.testing.allocator;
+    const parked_frame_id = encodeFrameId(fiber_thread_id_base + 1, 0);
+    const parked_fiber_scope_ref = encodeScopeRef(parked_frame_id, .fiber);
+
+    var input: Io.Writer.Allocating = .init(gpa);
+    defer input.deinit();
+
+    const scopes_req = TextBuf(128).fromFmt(
+        "{{\"seq\":8,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{{\"frameId\":{d}}}}}",
+        .{parked_frame_id},
+    );
+    const vars_req = TextBuf(128).fromFmt(
+        "{{\"seq\":9,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{{\"variablesReference\":{d}}}}}",
+        .{parked_fiber_scope_ref},
+    );
+
+    try appendFramedRequest(&input, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}");
+    try appendFramedRequest(&input, "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/ws/fibers\"}}");
+    try appendFramedRequest(&input, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/ws/fibers.zest\"},\"breakpoints\":[{\"line\":10,\"logMessage\":\"iter={i}\"},{\"line\":20,\"condition\":\"i == 3\"}]}}");
+    try appendFramedRequest(&input, "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}");
+    try appendFramedRequest(&input, "{\"seq\":5,\"type\":\"request\",\"command\":\"threads\"}");
+    try appendFramedRequest(&input, "{\"seq\":6,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1001}}");
+    try appendFramedRequest(&input, "{\"seq\":7,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1}}");
+    try appendFramedRequest(&input, scopes_req.slice());
+    try appendFramedRequest(&input, vars_req.slice());
+    try appendFramedRequest(&input, "{\"seq\":10,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}");
+    try appendFramedRequest(&input, "{\"seq\":11,\"type\":\"request\",\"command\":\"disconnect\"}");
+
+    var mock: FiberAndCondMockBackend = .{};
+    var session = DapSession.init();
+    var reader: Io.Reader = .fixed(input.written());
+    var output: Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+
+    try session.serve(gpa, &mock, &reader, &output.writer);
+
+    const out = output.written();
+    // Logpoint emitted output without pausing, conditional bp skipped hit 2 (i=2) and paused on hit 3 (i=3)!
+    try std.testing.expect(mem.indexOf(u8, out, "\"output\":\"iter=1\\n\"") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "\"name\":\"i\",\"value\":\"3\"") != null);
+    // Virtual fiber threads exposed in `threads`!
+    try std.testing.expect(mem.indexOf(u8, out, "Fiber #1 (worker) [waiting_timer]") != null);
+    // Parked fiber stackTrace returned `parkedWorker`!
+    try std.testing.expect(mem.indexOf(u8, out, "\"name\":\"parkedWorker\"") != null);
+    // Fiber Inspector scope & variables exposed!
+    try std.testing.expect(mem.indexOf(u8, out, "\"name\":\"Fiber Inspector\"") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "\"name\":\"state\",\"value\":\"waiting_timer\"") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "\"name\":\"spawn_location\",\"value\":\"fibers.zest:12\"") != null);
+    // Exception stop emitted with reason "exception" and panic description!
+    try std.testing.expect(mem.indexOf(u8, out, "\"reason\":\"exception\"") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "panic (SIGABRT)") != null);
+}
+
+test "encodeFrameId clamps out-of-range depth and DapSession prunes bp_id_map across 310 setBreakpoints edits" {
+    const gpa = std.testing.allocator;
+
+    // 1. Out-of-range depth must never bleed into the next thread_id bucket.
+    const clamped = encodeFrameId(fiber_thread_id_base + 2, 999);
+    const dec = decodeFrameId(clamped);
+    try std.testing.expectEqual(fiber_thread_id_base + 2, dec.thread_id);
+    try std.testing.expectEqual(@as(u32, @intCast(max_stack_frames - 1)), dec.depth);
+
+    // 2. Replacing breakpoints 310 times (> max_bp_id_map_entries = 256) on the same file
+    //    must prune stale entries so edit #310 still records conditions, logpoints, and ID remap.
+    const ChurnMock = struct {
+        next_bid: u32 = 1,
+        last_bid: u32 = 0,
+        hits: u32 = 0,
+
+        pub fn launch(self: *@This(), program: []const u8, cwd: ?[]const u8, args: []const LaunchArg) BackendError!void {
+            _ = self;
+            _ = program;
+            _ = cwd;
+            _ = args;
+        }
+        pub fn setBreakpoints(self: *@This(), source_path: []const u8, lines: []const u32, out_resolved: []ResolvedBreakpoint) BackendError!usize {
+            _ = source_path;
+            const n = @min(lines.len, out_resolved.len);
+            for (0..n) |i| {
+                const bid = self.next_bid;
+                self.next_bid += 1;
+                self.last_bid = bid;
+                out_resolved[i] = .{ .id = bid, .requested_line = lines[i], .resolved_line = lines[i], .address = 0x1000 + bid, .status = .verified };
+            }
+            return n;
+        }
+        pub fn resumeTarget(self: *@This(), mode: StepMode) BackendError!StopEvent {
+            _ = mode;
+            self.hits += 1;
+            if (self.hits == 1) {
+                return .{ .stopped = .{ .reason = .breakpoint, .thread_id = 1, .pc = 0x1000, .breakpoint_id = self.last_bid } };
+            }
+            return .{ .exited = .{ .exit_code = 0 } };
+        }
+        pub fn stackTrace(self: *@This(), out_frames: []StackFrame) BackendError!usize {
+            _ = self;
+            _ = out_frames;
+            return 0;
+        }
+        pub fn readVariables(self: *@This(), scope: VariableScope, frame_id: u32, out_vars: []VariableEntry) BackendError!usize {
+            _ = self;
+            _ = frame_id;
+            if (scope != .locals or out_vars.len == 0) return 0;
+            out_vars[0] = .{
+                .name = TextBuf(max_name_bytes).fromSliceTrunc("k"),
+                .value = TextBuf(max_value_bytes).fromSliceTrunc("7"),
+                .type_name = TextBuf(max_type_bytes).fromSliceTrunc("u32"),
+            };
+            return 1;
+        }
+        pub fn terminate(self: *@This()) void {
+            _ = self;
+        }
+    };
+    comptime DebuggerBackend.assertImpl(ChurnMock);
+
+    var mock: ChurnMock = .{};
+    var session = DapSession.init();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    try session.handlePayload(gpa, &mock, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}", &out.writer);
+    try session.handlePayload(gpa, &mock, "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/ws/app\"}}", &out.writer);
+
+    var i: u32 = 0;
+    while (i < 310) : (i += 1) {
+        const bp_json = TextBuf(256).fromFmt(
+            "{{\"seq\":{d},\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"/ws/churn.zest\"}},\"breakpoints\":[{{\"line\":{d},\"logMessage\":\"churn={{k}}\"}}]}}}}" ,
+            .{ i + 10, (i % 50) + 1 },
+        );
+        try session.handlePayload(gpa, &mock, bp_json.slice(), &out.writer);
+    }
+
+    // Map must stay compacted to 1 entry rather than overflowing at 256!
+    try std.testing.expectEqual(@as(usize, 1), session.bp_id_map_count);
+
+    out.clearRetainingCapacity();
+    try session.handlePayload(gpa, &mock, "{\"seq\":400,\"type\":\"request\",\"command\":\"configurationDone\"}", &out.writer);
+    // Logpoint on edit #310 must fire and emit "churn=7\n" and auto-resume to exit!
+    try std.testing.expect(mem.indexOf(u8, out.written(), "\"output\":\"churn=7\\n\"") != null);
+    try std.testing.expect(mem.indexOf(u8, out.written(), "\"event\":\"exited\"") != null);
 }

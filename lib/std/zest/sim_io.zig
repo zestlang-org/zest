@@ -24,6 +24,7 @@
 
 const std = @import("../std.zig");
 const builtin = @import("builtin");
+const fiber_debug = @import("fiber_debug.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const File = Io.File;
@@ -247,6 +248,10 @@ pub const SimIo = struct {
 
         awaiter: ?*Fiber = null,
         awaiting_group: ?*GroupState = null,
+        awaiting_fiber_id: u64 = 0,
+        timer_deadline_ns: i96 = 0,
+        /// Reusable debug registry slot (`0` for root fiber, `1..255` allocated from `SimIo.debug_slot_mask`).
+        debug_slot: ?u16 = null,
 
         group_state: ?*GroupState = null,
         group_prev: ?*Fiber = null,
@@ -370,6 +375,14 @@ pub const SimIo = struct {
     root_fiber: Fiber,
     /// `null` means `&self.root_fiber` (avoids storing self-pointer during `init` by-value return).
     current_fiber: ?*Fiber,
+    /// Fiber most recently switched away from, used immediately after `contextSwitch` to
+    /// snapshot its saved `{sp, fp, ip}` into `__zest_debug_fiber_registry`.
+    last_switched_from: ?*Fiber,
+    /// Ensures repeated `sim.io()` calls never overwrite active fiber debug metadata.
+    debug_root_registered: bool,
+    /// Bitset tracking occupied slots (`0..255`) in `fiber_debug` so sequential fiber
+    /// spawns recycle slots cleanly instead of exhausting the 256-slot debug table.
+    debug_slot_mask: u256,
     /// Group fiber awaiting destruction on the next resumed fiber's stack.
     reap_fiber: ?*Fiber,
     live_fibers: usize,
@@ -405,8 +418,11 @@ pub const SimIo = struct {
             .gpa = gpa,
             .options = options,
             .effective_stack_size = aligned_stack,
-            .root_fiber = .{},
+            .root_fiber = .{ .debug_slot = 0 },
             .current_fiber = null,
+            .last_switched_from = null,
+            .debug_root_registered = false,
+            .debug_slot_mask = 1, // bit 0 permanently reserved for root fiber
             .reap_fiber = null,
             .live_fibers = 0,
             .next_task_id = 1,
@@ -436,6 +452,11 @@ pub const SimIo = struct {
         assert(self.live_fibers == 0);
         assert(self.timers.items.len == 0);
         assert(self.futex_queues.count() == 0);
+        if (self.debug_root_registered) {
+            fiber_debug.unregisterFiber(0);
+            self.debug_root_registered = false;
+        }
+        self.debug_slot_mask = 1;
 
         for (self.free_stacks.items) |stack| {
             self.freeStack(stack);
@@ -451,10 +472,63 @@ pub const SimIo = struct {
     /// Returns the `std.Io` capability backed by this simulation runtime.
     pub fn io(self: *SimIo) Io {
         self.root_fiber.sim = self;
+        if (!self.debug_root_registered) {
+            self.debug_root_registered = true;
+            self.root_fiber.debug_slot = 0;
+            fiber_debug.registerFiber(0, 0, .running, .{}, 0, "root");
+        }
         return .{
             .userdata = self,
             .vtable = &vtable,
         };
+    }
+
+    /// Allocates a free debug registry slot (`1..255`) in O(1) via `@ctz(~mask)`,
+    /// returning `null` if all 255 concurrent child slots are currently occupied.
+    fn allocDebugSlot(self: *SimIo) ?u16 {
+        const free_bits = ~self.debug_slot_mask;
+        if (free_bits == 0) return null;
+        const bit_idx: u8 = @intCast(@ctz(free_bits));
+        self.debug_slot_mask |= (@as(u256, 1) << bit_idx);
+        return bit_idx;
+    }
+
+    /// Releases a child fiber's debug registry slot (`1..255`) back to the pool.
+    fn freeDebugSlot(self: *SimIo, slot: u16) void {
+        if (slot == 0 or slot >= fiber_debug.max_slots) return;
+        const bit_idx: u8 = @intCast(slot);
+        self.debug_slot_mask &= ~(@as(u256, 1) << bit_idx);
+    }
+
+    /// Maps a `SimIo` fiber's runtime state and wait details into the exported
+    /// `__zest_debug_fiber_registry` ABI entry so `zest dap` sees exact live/parked
+    /// states and saved `{sp, fp, ip}` frames.
+    fn syncDebugFiberParked(fiber: *const Fiber) void {
+        const slot = fiber.debug_slot orelse return;
+        const slot_idx: u32 = slot;
+        const regs = fiber_debug.extractContext(&fiber.context);
+        switch (fiber.state) {
+            .running => fiber_debug.markRunning(slot_idx, fiber.id),
+            .runnable => fiber_debug.updateParked(slot_idx, .ready, .none, 0, regs),
+            .sleeping => {
+                const dl: u64 = if (fiber.timer_deadline_ns > 0) @truncate(@as(u128, @intCast(fiber.timer_deadline_ns))) else 0;
+                fiber_debug.updateParked(slot_idx, .waiting_timer, .timer_ns, dl, regs);
+            },
+            .futex_wait => fiber_debug.updateParked(slot_idx, .waiting_channel, .futex_or_channel, @intCast(fiber.futex_addr), regs),
+            .awaiting_future => fiber_debug.updateParked(slot_idx, .waiting_await, .await_fiber, fiber.awaiting_fiber_id, regs),
+            .awaiting_group => fiber_debug.updateParked(slot_idx, .waiting_await, .await_group, if (fiber.awaiting_group) |gs| @intFromPtr(gs.group) else 0, regs),
+            .finished => fiber_debug.updateParked(slot_idx, .completed, .none, 0, regs),
+        }
+    }
+
+    fn syncDebugAfterSwitch(self: *SimIo, resumed: *const Fiber) void {
+        if (self.last_switched_from) |prev| {
+            self.last_switched_from = null;
+            syncDebugFiberParked(prev);
+        }
+        if (resumed.debug_slot) |slot| {
+            fiber_debug.markRunning(slot, resumed.id);
+        }
     }
 
     /// Returns the current virtual clock timestamp in nanoseconds.
@@ -705,6 +779,11 @@ pub const SimIo = struct {
         assert(fiber.timer_index == null);
         assert(fiber.futex_addr == 0);
         assert(fiber.group_prev == null and fiber.group_next == null);
+        if (fiber.debug_slot) |slot| {
+            fiber_debug.unregisterFiber(slot);
+            self.freeDebugSlot(slot);
+            fiber.debug_slot = null;
+        }
         fiber.context_buf.deinit(self.gpa);
         fiber.result_buf.deinit(self.gpa);
         if (fiber.stack.usable.len > 0) {
@@ -804,6 +883,7 @@ pub const SimIo = struct {
         const sim = fiber.sim;
         sim.current_fiber = fiber;
         fiber.state = .running;
+        sim.syncDebugAfterSwitch(fiber);
         sim.reapFinishedFiber();
 
         switch (fiber.start) {
@@ -883,6 +963,7 @@ pub const SimIo = struct {
         // Keep root fiber normalized to `null` so `SimIo` never retains a stale `&self.root_fiber`
         // self-pointer if moved by value after all tasks complete.
         self.current_fiber = if (next == &self.root_fiber) null else next;
+        self.last_switched_from = prev;
         next.state = .running;
 
         const sw: Io.fiber.Switch = .{
@@ -894,6 +975,7 @@ pub const SimIo = struct {
         // Resumed back onto `prev`.
         self.current_fiber = if (prev == &self.root_fiber) null else prev;
         prev.state = .running;
+        self.syncDebugAfterSwitch(prev);
         self.reapFinishedFiber();
     }
 
@@ -1170,6 +1252,7 @@ pub const SimIo = struct {
         context: []const u8,
         context_alignment: Alignment,
         start: *const fn (context: *const anyopaque, result: *anyopaque) void,
+        spawn_pc: u64,
     ) Allocator.Error!*Fiber {
         try self.ensureSpawnCapacity();
 
@@ -1198,6 +1281,17 @@ pub const SimIo = struct {
         };
         self.prepareStackForRun(&fiber.stack);
         initFiberContext(fiber);
+        fiber.debug_slot = self.allocDebugSlot();
+        if (fiber.debug_slot) |slot| {
+            fiber_debug.registerFiber(
+                slot,
+                task_id,
+                .ready,
+                fiber_debug.extractContext(&fiber.context),
+                spawn_pc,
+                "",
+            );
+        }
 
         self.live_fibers += 1;
         self.stats_data.tasks_spawned += 1;
@@ -1222,6 +1316,7 @@ pub const SimIo = struct {
             context,
             context_alignment,
             start,
+            @returnAddress(),
         ) catch {
             // Opportunistic `async` may fall back to inline execution on OOM.
             start(context.ptr, result.ptr);
@@ -1245,6 +1340,7 @@ pub const SimIo = struct {
             context,
             context_alignment,
             start,
+            @returnAddress(),
         ) catch return error.ConcurrencyUnavailable;
         return @ptrCast(fiber);
     }
@@ -1264,6 +1360,7 @@ pub const SimIo = struct {
             const cur = self.currentFiber();
             assert(target.awaiter == null);
             target.awaiter = cur;
+            cur.awaiting_fiber_id = target.id;
             cur.state = .awaiting_future;
             cur.wake_reason = .none;
             self.scheduleNext();
@@ -1295,6 +1392,7 @@ pub const SimIo = struct {
         context: []const u8,
         context_alignment: Alignment,
         start: *const fn (context: *const anyopaque) void,
+        spawn_pc: u64,
     ) Allocator.Error!void {
         try self.ensureSpawnCapacity();
 
@@ -1329,6 +1427,17 @@ pub const SimIo = struct {
         };
         self.prepareStackForRun(&fiber.stack);
         initFiberContext(fiber);
+        fiber.debug_slot = self.allocDebugSlot();
+        if (fiber.debug_slot) |slot| {
+            fiber_debug.registerFiber(
+                slot,
+                task_id,
+                .ready,
+                fiber_debug.extractContext(&fiber.context),
+                spawn_pc,
+                "",
+            );
+        }
 
         self.live_fibers += 1;
         self.stats_data.tasks_spawned += 1;
@@ -1346,7 +1455,7 @@ pub const SimIo = struct {
         start: *const fn (context: *const anyopaque) void,
     ) void {
         const self = fromUserdata(userdata);
-        self.spawnGroupFiber(group, context, context_alignment, start) catch {
+        self.spawnGroupFiber(group, context, context_alignment, start, @returnAddress()) catch {
             start(context.ptr);
         };
     }
@@ -1359,7 +1468,7 @@ pub const SimIo = struct {
         start: *const fn (context: *const anyopaque) void,
     ) Io.ConcurrentError!void {
         const self = fromUserdata(userdata);
-        self.spawnGroupFiber(group, context, context_alignment, start) catch {
+        self.spawnGroupFiber(group, context, context_alignment, start, @returnAddress()) catch {
             return error.ConcurrencyUnavailable;
         };
     }
@@ -1589,7 +1698,10 @@ pub const SimIo = struct {
                 return;
             }
             const deadline = self.applyTimerJitter(base_deadline);
+            cur.timer_deadline_ns = deadline;
             self.timerInsert(cur, deadline);
+        } else {
+            cur.timer_deadline_ns = 0;
         }
 
         cur.state = .sleeping;
