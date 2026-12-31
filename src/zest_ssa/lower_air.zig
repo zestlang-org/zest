@@ -175,6 +175,10 @@ pub const LowerCtx = struct {
 
     /// Lowered value for each `Air.Inst.Index`.
     vals: []LoweredVal,
+    /// Per-AIR-instruction hint set when a `.load` result feeds `.array_to_vector` or
+    /// `.bit_cast`, telling `emitLoadValOpts` to copy via wide chunks (`emitCopyBytes`)
+    /// so `mem2reg` promotes `[4/8/16/32]u8` and vector-sized array loads without stack traffic.
+    prefer_wide_load: []bool,
     /// Active AIR `.block`/`.dbg_inline_block` -> continuation `BlockId` + result.
     blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockTarget) = .empty,
     /// Active AIR `.loop` -> loop header `BlockId`.
@@ -199,6 +203,7 @@ pub const LowerCtx = struct {
 
     pub fn deinit(self: *LowerCtx) void {
         self.gpa.free(self.vals);
+        self.gpa.free(self.prefer_wide_load);
         self.blocks.deinit(self.gpa);
         self.loops.deinit(self.gpa);
         self.loop_switches.deinit(self.gpa);
@@ -1502,7 +1507,7 @@ pub const LowerCtx = struct {
                     if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("load_ptr_ty");
                     const flags = try self.memFlagsForPtr(ptr_ty);
                     const ptr_id = try self.lowerScalarRef(ty_op.operand);
-                    self.vals[bi] = try self.emitLoadVal(ptr_id, 0, val_ty, flags);
+                    self.vals[bi] = try self.emitLoadValOpts(ptr_id, 0, val_ty, flags, self.prefer_wide_load[bi]);
                 },
                 .atomic_load => {
                     const al = datas[bi].atomic_load;
@@ -5796,6 +5801,7 @@ pub const LowerCtx = struct {
     pub const tryFoldImmutableConstLoad = const_agg.tryFoldImmutableConstLoad;
     pub const tryLowerConstPtrNoFail = const_agg.tryLowerConstPtrNoFail;
     pub const emitLoadVal = const_agg.emitLoadVal;
+    pub const emitLoadValOpts = const_agg.emitLoadValOpts;
     pub const emitStoreVal = const_agg.emitStoreVal;
     pub const uniformSplatByte = const_agg.uniformSplatByte;
     pub const storeInternedConstInto = const_agg.storeInternedConstInto;
@@ -5919,6 +5925,29 @@ pub fn lowerAirToSsa(
     const vals = try gpa.alloc(LoweredVal, air.instructions.len);
     @memset(vals, .none);
 
+    // One-pass AIR consumer scan: mark `.load` instructions consumed by `.array_to_vector`
+    // or `.bit_cast` so aggregate array loads (`[4]u8`, `[16]u8`, `[8]u16`, `[4]u32`, ...)
+    // copy via wide `.i32`/`.i64`/`.v128`/`.v256` chunks matching their consumer width.
+    const prefer_wide_load = gpa.alloc(bool, air.instructions.len) catch |err| {
+        gpa.free(vals);
+        return err;
+    };
+    @memset(prefer_wide_load, false);
+    {
+        const all_tags = air.instructions.items(.tag);
+        const all_datas = air.instructions.items(.data);
+        for (all_tags, all_datas) |t, d| {
+            if (t == .array_to_vector or t == .bit_cast) {
+                if (d.ty_op.operand.toIndex()) |op_idx| {
+                    const oi: usize = @intFromEnum(op_idx);
+                    if (all_tags[oi] == .load) {
+                        prefer_wide_load[oi] = true;
+                    }
+                }
+            }
+        }
+    }
+
     const owner_mod = owner_file.mod;
     out.calls_returns_twice = zest_inline.bodyCallsReturnsTwice(ip, air, air.getMainBody());
     const allow_self_tre: bool = tre_blk: {
@@ -5956,6 +5985,7 @@ pub fn lowerAirToSsa(
         .allow_self_tre = allow_self_tre,
         .why_out = opts.why_out,
         .vals = vals,
+        .prefer_wide_load = prefer_wide_load,
         .fn_ret_ty = ret_ty,
         .fn_ret_abi = .none,
         .arg_gp_left = if (is_sysv_cc) 6 else if (is_win64_cc) 4 else if (opts.any_error_tracing) 7 else 8,

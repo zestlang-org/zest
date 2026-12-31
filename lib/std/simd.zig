@@ -305,7 +305,7 @@ pub fn firstTrue(vec: anytype) ?VectorIndex(@TypeOf(vec)) {
     const len = vectorLength(@TypeOf(vec));
     const IndexInt = VectorIndex(@TypeOf(vec));
 
-    if (comptime builtin.cpu.arch.isX86() and (len == 16 or len == 32)) {
+    if (comptime builtin.cpu.arch.isX86() and (len == 2 or len == 4 or len == 8 or len == 16 or len == 32)) {
         const mask: u32 = @as(@Int(.unsigned, len), @bitCast(vec));
         if (mask == 0) return null;
         return @intCast(@ctz(mask));

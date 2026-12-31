@@ -309,25 +309,15 @@ pub fn lowerBitCast(self: *LowerCtx, src_ty: Type, dst_ty: Type, op_ref: Air.Ins
             }
         }
         if (dst_ty.zigTypeTag(zcu) == .int and dst_ty.intInfo(zcu).bits == src_blen) {
-            if (src_val == .vec_mask and src_val.vec_mask.elem == .i8) {
-                const vm = src_val.vec_mask;
-                var bits = try self.func.appendInst(self.gpa, self.cur_bb, .vmovemask, .i32, .{
-                    .un = .{ .a = vm.mask },
-                });
-                if (vm.inverted) {
-                    const full_mask: u64 = if (vm.sty == .v256) 0xFFFF_FFFF else 0xFFFF;
-                    const fm = try self.func.addIconst(self.gpa, self.cur_bb, .i32, full_mask);
-                    bits = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i32, .{
-                        .bin = .{ .a = bits, .b = fm },
-                    });
-                }
+            if (src_val == .vec_mask and src_val.vec_mask.len == src_blen) {
+                var bits = try vecMaskToBitmask(self, src_val.vec_mask);
                 const dst_sty = self.mapScalarType(dst_ty) orelse return self.fail("bitcast_ty");
                 if (dst_sty != .i32) {
                     bits = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{
                         .un = .{ .a = bits },
                     });
                 }
-                return .{ .scalar = bits };
+                return .{ .scalar = try self.canonOddIfNeeded(bits, dst_ty, dst_sty) };
             }
             if (src_val == .vec_bits) {
                 const dst_sty = self.mapScalarType(dst_ty) orelse return self.fail("bitcast_ty");
@@ -3145,7 +3135,75 @@ pub fn lowerSatArith(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, 
     }
 }
 
-/// Converts a `.vec_bits` or byte-lane `.vec_mask` (`@Vector(N, bool)` / `@Vector(N, u1)`)
+/// Extracts a dense `vm.len`-bit unsigned mask (in an `.i32` with upper bits zeroed) from a
+/// SIMD lane-mask vector (`vcmp` output where each lane is all-1s or all-0s).
+///
+/// How: `vmovemask` (`vpmovmskb`/`pmovmskb` on x86_64, pure NEON on AArch64) extracts the MSB
+/// of every byte. For `.i8` lanes that mask is already 1 bit per lane; for `.i16`/`.i32`/`.i64`
+/// lanes each lane produces 2/4/8 identical adjacent bits which branchless SWAR shift-or-mask
+/// compaction packs down to 1 bit per lane, followed by an optional full-width XOR for inverted
+/// predicates (`!=`, `<=`, `>=`).
+fn vecMaskToBitmask(self: *LowerCtx, vm: anytype) LowerError!InstId {
+    var bits = try self.func.appendInst(self.gpa, self.cur_bb, .vmovemask, .i32, .{
+        .un = .{ .a = vm.mask },
+    });
+    const is_v256 = (vm.sty == .v256);
+    switch (vm.elem) {
+        .i8 => {},
+        .i16 => {
+            bits = try emitSwarCompactStep(self, bits, 0x5555_5555, 0);
+            bits = try emitSwarCompactStep(self, bits, 0x3333_3333, 1);
+            bits = try emitSwarCompactStep(self, bits, 0x0F0F_0F0F, 2);
+            bits = try emitSwarCompactStep(self, bits, 0x00FF_00FF, 4);
+            if (is_v256) {
+                bits = try emitSwarCompactStep(self, bits, 0x0000_FFFF, 8);
+            }
+        },
+        .i32 => {
+            bits = try emitSwarCompactStep(self, bits, 0x1111_1111, 0);
+            bits = try emitSwarCompactStep(self, bits, 0x0303_0303, 3);
+            bits = try emitSwarCompactStep(self, bits, 0x000F_000F, 6);
+            if (is_v256) {
+                bits = try emitSwarCompactStep(self, bits, 0x0000_00FF, 12);
+            }
+        },
+        .i64 => {
+            bits = try emitSwarCompactStep(self, bits, 0x0101_0101, 0);
+            bits = try emitSwarCompactStep(self, bits, 0x0003_0003, 7);
+            if (is_v256) {
+                bits = try emitSwarCompactStep(self, bits, 0x0000_000F, 14);
+            }
+        },
+        else => return self.fail("vec_mask_to_bits"),
+    }
+    if (vm.inverted) {
+        const full_mask: u64 = if (vm.len == 32) 0xFFFF_FFFF else (@as(u64, 1) << @intCast(vm.len)) - 1;
+        const fm = try self.func.addIconst(self.gpa, self.cur_bb, .i32, full_mask);
+        bits = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i32, .{
+            .bin = .{ .a = bits, .b = fm },
+        });
+    }
+    return bits;
+}
+
+/// Emits one SWAR bit-compaction stage: `x & mask` when `shift == 0`, else `(x | (x >> shift)) & mask`.
+fn emitSwarCompactStep(self: *LowerCtx, x: InstId, mask_val: u32, shift: u5) LowerError!InstId {
+    const val = if (shift == 0) x else blk: {
+        const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, .i32, shift);
+        const shr = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i32, .{
+            .bin = .{ .a = x, .b = sh_c },
+        });
+        break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i32, .{
+            .bin = .{ .a = x, .b = shr },
+        });
+    };
+    const m_c = try self.func.addIconst(self.gpa, self.cur_bb, .i32, mask_val);
+    return self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i32, .{
+        .bin = .{ .a = val, .b = m_c },
+    });
+}
+
+/// Converts a `.vec_bits` or `.vec_mask` (`@Vector(N, bool)` / `@Vector(N, u1)`)
 /// into a canonical `.i64` bitmask with lane `i` in bit `i` and upper bits `len..64` zeroed.
 pub fn vecBoolToBits(self: *LowerCtx, val: LoweredVal, len: u8) LowerError!InstId {
     switch (val) {
@@ -3154,17 +3212,8 @@ pub fn vecBoolToBits(self: *LowerCtx, val: LoweredVal, len: u8) LowerError!InstI
             return vb.bits;
         },
         .vec_mask => |vm| {
-            if (vm.elem != .i8 or vm.len != len) return self.fail("vec_mask_to_bits");
-            var bits32 = try self.func.appendInst(self.gpa, self.cur_bb, .vmovemask, .i32, .{
-                .un = .{ .a = vm.mask },
-            });
-            if (vm.inverted) {
-                const full_mask: u64 = if (vm.sty == .v256) 0xFFFF_FFFF else 0xFFFF;
-                const fm = try self.func.addIconst(self.gpa, self.cur_bb, .i32, full_mask);
-                bits32 = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i32, .{
-                    .bin = .{ .a = bits32, .b = fm },
-                });
-            }
+            if (vm.len != len) return self.fail("vec_mask_to_bits");
+            const bits32 = try vecMaskToBitmask(self, vm);
             return self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = bits32 } });
         },
         else => return self.fail("vec_bool_val"),

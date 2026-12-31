@@ -115,6 +115,7 @@ pub const Stats = struct {
     maps_vectorized: u32 = 0,
     slp_vectorized: u32 = 0,
     fast_arms_vectorized: u32 = 0,
+    sentinel_scans_vectorized: u32 = 0,
     alias_checks_elided: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
@@ -386,6 +387,8 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
     defer candidates.deinit(gpa);
     var fast_candidates: std.ArrayListUnmanaged(FastArmLoop) = .empty;
     defer fast_candidates.deinit(gpa);
+    var sentinel_candidates: std.ArrayListUnmanaged(SentinelScanLoop) = .empty;
+    defer sentinel_candidates.deinit(gpa);
 
     var has_store_map = false;
     for (cfg.loops, 0..) |_, li| {
@@ -396,6 +399,8 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
             try candidates.append(gpa, m);
         } else if (try matchFastArmLoop(gpa, func, cfg, lid, vec_cfg)) |fm| {
             try fast_candidates.append(gpa, fm);
+        } else if (matchSentinelScanLoop(func, cfg, lid, vec_cfg)) |sm| {
+            try sentinel_candidates.append(gpa, sm);
         }
     }
 
@@ -413,7 +418,7 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
     for (candidates.items, 0..) |*cand, ci| {
         switch (cand.kind) {
             .slp_accum => {
-                try vectorizeSlpLoop(gpa, func, cand, vec_cfg, candidates.items[ci + 1 ..], fast_candidates.items);
+                try vectorizeSlpLoop(gpa, func, cand, vec_cfg, candidates.items[ci + 1 ..], fast_candidates.items, sentinel_candidates.items);
                 stats.loops_vectorized += 1;
                 stats.slp_vectorized += 1;
             },
@@ -434,6 +439,12 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
         try vectorizeFastArmLoop(gpa, func, fm, vec_cfg);
         stats.loops_vectorized += 1;
         stats.fast_arms_vectorized += 1;
+    }
+
+    for (sentinel_candidates.items, 0..) |*sm, si| {
+        try vectorizeSentinelScanLoop(gpa, func, sm, vec_cfg, sentinel_candidates.items[si + 1 ..]);
+        stats.loops_vectorized += 1;
+        stats.sentinel_scans_vectorized += 1;
     }
 
     return stats;
@@ -4623,6 +4634,7 @@ fn vectorizeSlpLoop(
     vec_cfg: VecConfig,
     remaining_cands: []MatchedLoop,
     remaining_fast_cands: []FastArmLoop,
+    remaining_sentinel_cands: []SentinelScanLoop,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
     const vec_bytes: u32 = if (vec_cfg.vec_bytes == 64 and m.slp_count >= 64 / m.elem_bytes) 64 else @min(vec_cfg.vec_bytes, 32);
@@ -4955,6 +4967,16 @@ fn vectorizeSlpLoop(
             fm.base_ptr = remapInstId(replace_map, fm.base_ptr);
             fm.limit_id = remapInstId(replace_map, fm.limit_id);
             for (fm.exit_args[0..fm.num_exit_args]) |*ea| {
+                switch (ea.*) {
+                    .invariant => |inv| ea.* = .{ .invariant = remapInstId(replace_map, inv) },
+                    else => {},
+                }
+            }
+        }
+        for (remaining_sentinel_cands) |*sm| {
+            sm.base_ptr = remapInstId(replace_map, sm.base_ptr);
+            sm.sentinel_val = remapInstId(replace_map, sm.sentinel_val);
+            for (sm.exit_args[0..sm.num_exit_args]) |*ea| {
                 switch (ea.*) {
                     .invariant => |inv| ea.* = .{ .invariant = remapInstId(replace_map, inv) },
                     else => {},
@@ -7006,6 +7028,492 @@ fn vectorizeFastArmLoop(
         _ = try func.addBrIf(gpa, vec_tail_check, more_scalar, m.header, after_vals[0..num_params], live_exit_bb, remapped_exit_args[0..m.num_exit_args]);
     } else {
         _ = try func.addBrIf(gpa, vec_step, more_vec, vec_body, vacc_next[0..num_updated], m.header, after_vals[0..num_params]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Page-Safe Unbounded Sentinel-Search Loop Vectorization (`strlen`/`span`/etc.)
+// ---------------------------------------------------------------------------
+
+/// Recipe for materializing one exit-edge argument of a vectorized sentinel scan loop.
+const SentinelExitArg = union(enum) {
+    invariant: InstId,
+    const_int: struct { ty: ScalarType, val: u64 },
+    /// Index (`i64`) or pointer (`ptr`) of the first matching sentinel byte.
+    matched_iv,
+    /// `matched_iv - 1`, used when a rotated loop passes its pre-increment IV on exit.
+    matched_iv_minus_one,
+};
+
+/// Flat descriptor for a matched unbounded byte-sentinel search loop (`while (p[i] != s) i += 1`
+/// or `while (p.* != s) p += 1`, in rotated 1-block or unrotated 1/2-block CFG form).
+///
+/// Why page-safe: because `W` (16 or 32 bytes) divides every hardware page size (`>= 4096`),
+/// aligning the initial pointer down to `start_ptr & ~(W - 1)` reads strictly within the exact
+/// same mapped page as `start_ptr`. Shifting out lanes below `start_ptr` (`m0 >> misalign`)
+/// ensures we never inspect bytes before `start_ptr` and only advance to `aligned_ptr + W`
+/// when no sentinel occurred in `[start_ptr, aligned_ptr + W)`, proving every subsequent
+/// `W`-byte aligned load also lies inside a mapped page before or containing the sentinel.
+const SentinelScanLoop = struct {
+    header: BlockId,
+    /// Latch block for unrotated 2-block loops; `.none` for 1-block loops.
+    body: BlockId,
+    exit_bb: BlockId,
+    /// True iff `header`'s `br_if` continues the loop on `then_bb` (so the live exit target is
+    /// `else_bb`); used to re-read `live_exit_bb` after earlier loop passes redirect headers.
+    cont_on_then: bool,
+    /// True for pointer-IV loops (`ptr` param stepped by `+1`); false for `i64` index-IV loops.
+    is_ptr_iv: bool,
+    /// True when the loop increments `iv` before loading (`iv_next = iv + 1; load base[iv_next]`).
+    is_rotated: bool,
+    /// Dominating base pointer for index-IV loops (`.none` for pointer-IV loops).
+    base_ptr: InstId,
+    /// Constant byte offset folded into the byte load instruction (typically 0).
+    load_off: i32,
+    /// Constant sentinel byte if known at compile time, else `null` (use `sentinel_val`).
+    sentinel_const: ?u8,
+    /// Dominating loop-invariant `.i8` sentinel value when `sentinel_const == null`.
+    sentinel_val: InstId,
+    /// Original loop IV value (`iv_param` or `iv_next`) corresponding to the loaded sentinel
+    /// byte; when `has_ext_use_loaded_iv` is true (single-predecessor `exit_bb` dominated by
+    /// `header`, e.g. pre-rotation `std.mem.findSentinel`), external uses of `loaded_iv` are
+    /// rewritten to the unified `vec_exit` block parameter.
+    loaded_iv: InstId,
+    has_ext_use_loaded_iv: bool = false,
+    num_exit_args: u8,
+    exit_args: [MAX_FAST_ARM_EXIT_ARGS]SentinelExitArg = undefined,
+};
+
+/// Recognizes a pure, single-IV unbounded byte sentinel scan loop (`load i8`, `icmp ne/eq`
+/// against a constant or loop-invariant byte, step `+1`) with zero external uses of loop-body
+/// values outside the exit edge arguments.
+fn matchSentinelScanLoop(
+    func: *const Func,
+    cfg: *const Cfg,
+    lid: LoopId,
+    vec_cfg: VecConfig,
+) ?SentinelScanLoop {
+    if (func.target.ptr_bits != 64 or func.target.endian != .little) return null;
+    if (vec_cfg.vec_bytes < 16) return null;
+
+    const lp = cfg.loops[lid.index()];
+    if (lp.blocks_len != 1 and lp.blocks_len != 2) return null;
+    const header = lp.header;
+    const hdr_blk = func.blockConst(header);
+    if (hdr_blk.params.items.len != 1) return null;
+
+    const iv_param = hdr_blk.params.items[0];
+    const iv_ty = func.instConst(iv_param).ty;
+    const is_ptr_iv = (iv_ty == .ptr);
+    if (!is_ptr_iv and iv_ty != .i64) return null;
+
+    const hdr_term_id = hdr_blk.terminator() orelse return null;
+    const hdr_term = func.instConst(hdr_term_id);
+    if (hdr_term.op != .br_if) return null;
+    const hbr = func.getBrIf(hdr_term.data.br_if.payload);
+    if (hbr.then_bb == hbr.else_bb) return null;
+
+    const cond_id = hdr_term.data.br_if.cond;
+    const cond_inst = func.instConst(cond_id);
+    if (cond_inst.op != .icmp or cond_inst.block != header) return null;
+
+    const then_in_loop = cfg.block_loop[hbr.then_bb.index()] == lid;
+    const else_in_loop = cfg.block_loop[hbr.else_bb.index()] == lid;
+    if (then_in_loop == else_in_loop) return null;
+
+    const cont_on_then = then_in_loop;
+    const cont_bb = if (cont_on_then) hbr.then_bb else hbr.else_bb;
+    const exit_bb = if (cont_on_then) hbr.else_bb else hbr.then_bb;
+    if (exit_bb == header) return null;
+
+    // Validate 1-block vs 2-block loop CFG and extract the backedge IV argument `iv_next`.
+    var body: BlockId = .none;
+    var iv_next: InstId = .none;
+    if (lp.blocks_len == 1) {
+        if (cont_bb != header) return null;
+        const back_args = func.extraInsts(if (cont_on_then) hbr.then_args else hbr.else_args);
+        if (back_args.len != 1) return null;
+        iv_next = back_args[0];
+    } else {
+        if (cont_bb == header or cont_bb == exit_bb) return null;
+        body = cont_bb;
+        const to_body_args = func.extraInsts(if (cont_on_then) hbr.then_args else hbr.else_args);
+        if (to_body_args.len != 0) return null;
+        const body_blk = func.blockConst(body);
+        if (body_blk.params.items.len != 0) return null;
+        const body_preds = cfg.preds(body);
+        if (body_preds.len != 1 or body_preds[0] != header) return null;
+        const body_tid = body_blk.terminator() orelse return null;
+        const body_term = func.instConst(body_tid);
+        if (body_term.op != .jmp or body_term.data.jmp.target != header) return null;
+        if (!blockHasOnlyPureInsts(func, body_blk, body_tid, .none)) return null;
+        const back_args = func.extraInsts(body_term.data.jmp.args);
+        if (back_args.len != 1) return null;
+        iv_next = back_args[0];
+    }
+
+    // Check `cond` tests `byte_load != sentinel` along the continue edge.
+    const want_cond: ICmpCond = if (cont_on_then) .ne else .eq;
+    if (cond_inst.data.icmp.cond != want_cond) return null;
+
+    const a_id = cond_inst.data.icmp.a;
+    const b_id = cond_inst.data.icmp.b;
+    const a_inst = func.instConst(a_id);
+    const b_inst = func.instConst(b_id);
+    const byte_load_id: InstId, const sentinel_id: InstId =
+        if (a_inst.op == .load and a_inst.ty == .i8 and a_inst.block == header)
+            .{ a_id, b_id }
+        else if (b_inst.op == .load and b_inst.ty == .i8 and b_inst.block == header)
+            .{ b_id, a_id }
+        else
+            return null;
+
+    // Header must be pure aside from the single non-volatile, non-atomic byte load and `br_if`.
+    if (!blockHasOnlyPureInsts(func, hdr_blk, hdr_term_id, byte_load_id)) return null;
+    const byte_load = func.instConst(byte_load_id);
+    if (byte_load.data.load.flags.is_volatile or byte_load.data.load.flags.is_atomic) return null;
+
+    const sentinel_inst = func.instConst(sentinel_id);
+    if (sentinel_inst.ty != .i8) return null;
+    var sentinel_const: ?u8 = null;
+    var sentinel_val: InstId = .none;
+    if (getConstInt(func, sentinel_id)) |sc| {
+        if (sc > 0xff) return null;
+        sentinel_const = @intCast(sc);
+    } else {
+        if (cfg.block_loop[sentinel_inst.block.index()] == lid or !cfg.dominates(sentinel_inst.block, header)) {
+            return null;
+        }
+        sentinel_val = sentinel_id;
+    }
+
+    // Verify `iv_next == iv_param + 1` (either `add` for `i64` or `ptr_add` for `ptr`).
+    const iv_next_inst = func.instConst(iv_next);
+    if (iv_next_inst.block != header and iv_next_inst.block != body) return null;
+    if (is_ptr_iv) {
+        if (iv_next_inst.op != .ptr_add) return null;
+        if (iv_next_inst.data.bin.a != iv_param) return null;
+        if ((getConstInt(func, iv_next_inst.data.bin.b) orelse return null) != 1) return null;
+    } else {
+        if (iv_next_inst.op != .add) return null;
+        const step_ok = (iv_next_inst.data.bin.a == iv_param and (getConstInt(func, iv_next_inst.data.bin.b) orelse 0) == 1) or
+            (iv_next_inst.data.bin.b == iv_param and (getConstInt(func, iv_next_inst.data.bin.a) orelse 0) == 1);
+        if (!step_ok) return null;
+    }
+
+    // Match the load pointer against `base + iv` (unrotated) or `base + iv_next` (rotated).
+    var is_rotated = false;
+    var base_ptr: InstId = .none;
+    const load_ptr = byte_load.data.load.ptr;
+    if (is_ptr_iv) {
+        if (load_ptr == iv_param) {
+            is_rotated = false;
+        } else if (load_ptr == iv_next) {
+            is_rotated = true;
+        } else {
+            return null;
+        }
+    } else {
+        const lpi = func.instConst(load_ptr);
+        if (lpi.op != .ptr_add or lpi.block != header) return null;
+        base_ptr = lpi.data.bin.a;
+        const base_blk = func.instConst(base_ptr).block;
+        if (cfg.block_loop[base_blk.index()] == lid or !cfg.dominates(base_blk, header)) return null;
+        if (lpi.data.bin.b == iv_param) {
+            is_rotated = false;
+        } else if (lpi.data.bin.b == iv_next) {
+            is_rotated = true;
+        } else {
+            return null;
+        }
+    }
+    const loaded_iv: InstId = if (is_rotated) iv_next else iv_param;
+
+    // Classify every exit-edge argument so it can be materialized after `ctz(mask)`.
+    const exit_slice = func.extraInsts(if (cont_on_then) hbr.else_args else hbr.then_args);
+    if (exit_slice.len > MAX_FAST_ARM_EXIT_ARGS) return null;
+    var exit_args: [MAX_FAST_ARM_EXIT_ARGS]SentinelExitArg = undefined;
+    for (exit_slice, 0..) |ea, ei| {
+        if (ea == loaded_iv) {
+            exit_args[ei] = .matched_iv;
+        } else if (is_rotated and ea == iv_param) {
+            exit_args[ei] = .matched_iv_minus_one;
+        } else if (getConstInt(func, ea)) |cv| {
+            exit_args[ei] = .{ .const_int = .{ .ty = func.instConst(ea).ty, .val = cv } };
+        } else {
+            const eblk = func.instConst(ea).block;
+            if (cfg.block_loop[eblk.index()] == lid or !cfg.dominates(eblk, header)) return null;
+            exit_args[ei] = .{ .invariant = ea };
+        }
+    }
+
+    // Soundness guard: no instruction outside the loop may directly reference any value
+    // defined in `header` or `body`, EXCEPT that when `exit_bb` has `header` as its unique
+    // predecessor (e.g. unrotated `while (p[i] != 0) i += 1; return i;` before loop rotation),
+    // external uses of `loaded_iv` are provably dominated by `vec_exit` and rewritten cleanly.
+    const exit_unique_pred = blk_up: {
+        const ep = cfg.preds(exit_bb);
+        break :blk_up ep.len == 1 and ep[0] == header;
+    };
+    const ExtCheck = struct {
+        func: *const Func,
+        header: BlockId,
+        body: BlockId,
+        loaded_iv: InstId,
+        allow_loaded_iv: bool,
+        saw_loaded_iv: bool = false,
+        bad: bool = false,
+
+        fn visit(self: *@This(), op: InstId) error{}!void {
+            if (self.bad or op == .none) return;
+            const b = self.func.instConst(op).block;
+            if (b == self.header or (self.body != .none and b == self.body)) {
+                if (self.allow_loaded_iv and op == self.loaded_iv) {
+                    self.saw_loaded_iv = true;
+                    return;
+                }
+                self.bad = true;
+            }
+        }
+    };
+    var chk: ExtCheck = .{
+        .func = func,
+        .header = header,
+        .body = body,
+        .loaded_iv = loaded_iv,
+        .allow_loaded_iv = exit_unique_pred,
+    };
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const bid = BlockId.fromIndex(@intCast(bi));
+        if (bid == header or (body != .none and bid == body)) continue;
+        for (blk.insts.items) |iid| {
+            func.forEachOperand(func.instConst(iid), &chk, error{}, ExtCheck.visit) catch unreachable;
+            if (chk.bad) return null;
+        }
+    }
+
+    return .{
+        .header = header,
+        .body = body,
+        .exit_bb = exit_bb,
+        .cont_on_then = cont_on_then,
+        .is_ptr_iv = is_ptr_iv,
+        .is_rotated = is_rotated,
+        .base_ptr = base_ptr,
+        .load_off = byte_load.data.load.off,
+        .sentinel_const = sentinel_const,
+        .sentinel_val = sentinel_val,
+        .loaded_iv = loaded_iv,
+        .has_ext_use_loaded_iv = chk.saw_loaded_iv,
+        .num_exit_args = @intCast(exit_slice.len),
+        .exit_args = exit_args,
+    };
+}
+
+/// Materializes remapped exit-edge arguments for a vectorized sentinel scan exit block.
+fn materializeSentinelExitArgs(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    recipes: []const SentinelExitArg,
+    is_ptr_iv: bool,
+    matched_iv: InstId,
+    out_args: []InstId,
+) Allocator.Error!void {
+    assert(recipes.len == out_args.len);
+    for (recipes, 0..) |rec, ei| {
+        out_args[ei] = switch (rec) {
+            .invariant => |inv| inv,
+            .const_int => |ci| try func.addIconst(gpa, bb, ci.ty, ci.val),
+            .matched_iv => matched_iv,
+            .matched_iv_minus_one => if (is_ptr_iv) blk: {
+                const neg1 = try func.addIconst(gpa, bb, .i64, @bitCast(@as(i64, -1)));
+                break :blk try func.appendInst(gpa, bb, .ptr_add, .ptr, .{ .bin = .{ .a = matched_iv, .b = neg1 } });
+            } else blk: {
+                const c1 = try func.addIconst(gpa, bb, .i64, 1);
+                break :blk try func.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = matched_iv, .b = c1 } });
+            },
+        };
+    }
+}
+
+/// Rewrites a matched sentinel scan loop in place into a page-safe aligned `v256`/`v128`
+/// `vcmp(.eq, .i8)` + `vmovemask` + `ctz` search loop:
+///   - `header` aligns `start_ptr` down to a `W`-byte boundary, loads the initial aligned vector,
+///     shifts out lanes below `start_ptr` (`m0 >> misalign`), and branches directly to `vec_found0`
+///     on hit or enters the tight 6-instruction aligned `vec_loop` at `aligned_ptr + W`.
+///   - `vec_loop` advances `next_ptr = ptr_add(cur_ptr, W)` immediately after the vector load and
+///     passes `next_ptr` (not `cur_ptr`) to `vec_found`, so `cur_ptr` dies in-place and coalesces
+///     to a single `add $W, reg` with zero loop-body register moves.
+fn vectorizeSentinelScanLoop(
+    gpa: Allocator,
+    func: *Func,
+    m: *const SentinelScanLoop,
+    vec_cfg: VecConfig,
+    remaining_sentinel_cands: []SentinelScanLoop,
+) Allocator.Error!void {
+    const vec_bytes: u32 = @min(vec_cfg.vec_bytes, 32);
+    const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
+    const align_mask: u64 = vec_bytes - 1;
+    const iv_param = func.blockConst(m.header).params.items[0];
+
+    // Snapshot the live exit target from `m.header`'s current `br_if` terminator BEFORE clearing
+    // `m.header.insts`: an earlier `vectorizeSlpLoop`/`vectorizeLoop` pass may have retargeted
+    // `m.exit_bb` to its new `pack_bb`/`vec_entry` via `redirectOutsidePreds`.
+    const live_hdr_term = func.instConst(func.blockConst(m.header).terminator().?);
+    const live_hbr = func.getBrIf(live_hdr_term.data.br_if.payload);
+    const live_exit_bb = if (m.cont_on_then) live_hbr.else_bb else live_hbr.then_bb;
+
+    const vec_found0 = try func.addBlock(gpa);
+    const vec_loop = try func.addBlock(gpa);
+    const vec_found = try func.addBlock(gpa);
+    const vec_exit = try func.addBlock(gpa);
+    const cur_ptr = try func.addBlockParam(gpa, vec_loop, .ptr);
+    const found_iv_ty: ScalarType = if (m.is_ptr_iv) .ptr else .i64;
+    const merged_found_iv = try func.addBlockParam(gpa, vec_exit, found_iv_ty);
+
+    func.blockPtr(m.header).insts.clearRetainingCapacity();
+    if (m.body != .none) {
+        func.blockPtr(m.body).insts.clearRetainingCapacity();
+        _ = try func.appendInst(gpa, m.body, .unreach, .void, .{ .none = {} });
+    }
+
+    // 1. `header`: compute `start_iv`, `start_ptr`, `v_sentinel`, and run the page-safe first check.
+    const start_iv: InstId = if (!m.is_rotated) iv_param else if (m.is_ptr_iv) blk: {
+        const c1 = try func.addIconst(gpa, m.header, .i64, 1);
+        break :blk try func.appendInst(gpa, m.header, .ptr_add, .ptr, .{ .bin = .{ .a = iv_param, .b = c1 } });
+    } else blk: {
+        const c1 = try func.addIconst(gpa, m.header, .i64, 1);
+        break :blk try func.appendInst(gpa, m.header, .add, .i64, .{ .bin = .{ .a = iv_param, .b = c1 } });
+    };
+
+    var start_ptr: InstId = if (m.is_ptr_iv)
+        start_iv
+    else
+        try func.appendInst(gpa, m.header, .ptr_add, .ptr, .{ .bin = .{ .a = m.base_ptr, .b = start_iv } });
+    if (m.load_off != 0) {
+        const off_c = try func.addIconst(gpa, m.header, .i64, @bitCast(@as(i64, m.load_off)));
+        start_ptr = try func.appendInst(gpa, m.header, .ptr_add, .ptr, .{ .bin = .{ .a = start_ptr, .b = off_c } });
+    }
+
+    const v_sentinel: InstId = if (m.sentinel_const != null and m.sentinel_const.? == 0)
+        try func.appendInst(gpa, m.header, .vzero, vec_ty, .{ .none = {} })
+    else blk: {
+        const s_val = if (m.sentinel_const) |sc|
+            try func.addIconst(gpa, m.header, .i8, sc)
+        else
+            m.sentinel_val;
+        break :blk try func.appendInst(gpa, m.header, .vsplat, vec_ty, .{
+            .vsplat = .{ .elem = .i8, .a = s_val },
+        });
+    };
+
+    const start_int = try func.appendInst(gpa, m.header, .ptr_to_int, .i64, .{ .un = .{ .a = start_ptr } });
+    const c_amask = try func.addIconst(gpa, m.header, .i64, align_mask);
+    const misalign64 = try func.appendInst(gpa, m.header, .bit_and, .i64, .{ .bin = .{ .a = start_int, .b = c_amask } });
+    const c_inv_mask = try func.addIconst(gpa, m.header, .i64, ~align_mask);
+    const aligned_int = try func.appendInst(gpa, m.header, .bit_and, .i64, .{ .bin = .{ .a = start_int, .b = c_inv_mask } });
+    const aligned_ptr = try func.appendInst(gpa, m.header, .int_to_ptr, .ptr, .{ .un = .{ .a = aligned_int } });
+
+    const vec_flags = MemFlags.fromAlign(vec_bytes);
+    const v0 = try func.appendInst(gpa, m.header, .load, vec_ty, .{
+        .load = .{ .ptr = aligned_ptr, .off = 0, .flags = vec_flags },
+    });
+    const cmp0 = try func.appendInst(gpa, m.header, .vcmp, vec_ty, .{
+        .vcmp = .{ .elem = .i8, .is_float = false, .cond = @backingInt(ICmpCond.eq), .a = v0, .b = v_sentinel },
+    });
+    const m0 = try func.appendInst(gpa, m.header, .vmovemask, .i32, .{ .un = .{ .a = cmp0 } });
+    const misalign32 = try func.appendInst(gpa, m.header, .trunc, .i32, .{ .un = .{ .a = misalign64 } });
+    const m0_sh = try func.appendInst(gpa, m.header, .shr_u, .i32, .{ .bin = .{ .a = m0, .b = misalign32 } });
+    const c0_32 = try func.addIconst(gpa, m.header, .i32, 0);
+    const hit0 = try func.appendInst(gpa, m.header, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m0_sh, .b = c0_32 } });
+    const c_w = try func.addIconst(gpa, m.header, .i64, vec_bytes);
+    const first_loop_ptr = try func.appendInst(gpa, m.header, .ptr_add, .ptr, .{ .bin = .{ .a = aligned_ptr, .b = c_w } });
+    _ = try func.addBrIf(gpa, m.header, hit0, vec_found0, &.{}, vec_loop, &.{first_loop_ptr});
+
+    // 2. `vec_found0`: sentinel found inside the first aligned block.
+    const tz0 = try func.appendInst(gpa, vec_found0, .ctz, .i32, .{ .un = .{ .a = m0_sh } });
+    const tz0_64 = try func.appendInst(gpa, vec_found0, .zext, .i64, .{ .un = .{ .a = tz0 } });
+    const matched_iv0 = if (m.is_ptr_iv)
+        try func.appendInst(gpa, vec_found0, .ptr_add, .ptr, .{ .bin = .{ .a = start_iv, .b = tz0_64 } })
+    else
+        try func.appendInst(gpa, vec_found0, .add, .i64, .{ .bin = .{ .a = start_iv, .b = tz0_64 } });
+    _ = try func.addJmp(gpa, vec_found0, vec_exit, &.{matched_iv0});
+
+    // 3. `vec_loop`: aligned `W`-byte hot loop (`vmovdqu` + `add $W` + `vpcmpeqb` + `vpmovmskb` + `test` + `jz`).
+    const v = try func.appendInst(gpa, vec_loop, .load, vec_ty, .{
+        .load = .{ .ptr = cur_ptr, .off = 0, .flags = vec_flags },
+    });
+    const next_ptr = try func.appendInst(gpa, vec_loop, .ptr_add, .ptr, .{ .bin = .{ .a = cur_ptr, .b = c_w } });
+    const cmp = try func.appendInst(gpa, vec_loop, .vcmp, vec_ty, .{
+        .vcmp = .{ .elem = .i8, .is_float = false, .cond = @backingInt(ICmpCond.eq), .a = v, .b = v_sentinel },
+    });
+    const mask = try func.appendInst(gpa, vec_loop, .vmovemask, .i32, .{ .un = .{ .a = cmp } });
+    const hit = try func.appendInst(gpa, vec_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = mask, .b = c0_32 } });
+    _ = try func.addBrIf(gpa, vec_loop, hit, vec_found, &.{}, vec_loop, &.{next_ptr});
+
+    // 4. `vec_found`: sentinel found at `(next_ptr - W) + ctz(mask)`.
+    const tz = try func.appendInst(gpa, vec_found, .ctz, .i32, .{ .un = .{ .a = mask } });
+    const tz64 = try func.appendInst(gpa, vec_found, .zext, .i64, .{ .un = .{ .a = tz } });
+    const next_int = try func.appendInst(gpa, vec_found, .ptr_to_int, .i64, .{ .un = .{ .a = next_ptr } });
+    const cur_int = try func.appendInst(gpa, vec_found, .sub, .i64, .{ .bin = .{ .a = next_int, .b = c_w } });
+    const delta_base = try func.appendInst(gpa, vec_found, .sub, .i64, .{ .bin = .{ .a = cur_int, .b = start_int } });
+    const delta = try func.appendInst(gpa, vec_found, .add, .i64, .{ .bin = .{ .a = delta_base, .b = tz64 } });
+    const matched_iv = if (m.is_ptr_iv)
+        try func.appendInst(gpa, vec_found, .ptr_add, .ptr, .{ .bin = .{ .a = start_iv, .b = delta } })
+    else
+        try func.appendInst(gpa, vec_found, .add, .i64, .{ .bin = .{ .a = start_iv, .b = delta } });
+    _ = try func.addJmp(gpa, vec_found, vec_exit, &.{matched_iv});
+
+    // 5. `vec_exit`: materialize exit edge args and rewrite any direct external uses of `loaded_iv`
+    //    (when `exit_bb` had `header` as its unique predecessor, so `vec_exit` strictly dominates it).
+    var exit_args_out: [MAX_FAST_ARM_EXIT_ARGS]InstId = undefined;
+    try materializeSentinelExitArgs(
+        gpa,
+        func,
+        vec_exit,
+        m.exit_args[0..m.num_exit_args],
+        m.is_ptr_iv,
+        merged_found_iv,
+        exit_args_out[0..m.num_exit_args],
+    );
+    _ = try func.addJmp(gpa, vec_exit, live_exit_bb, exit_args_out[0..m.num_exit_args]);
+
+    if (m.has_ext_use_loaded_iv) {
+        const RemapCtx = struct {
+            old: InstId,
+            new: InstId,
+            fn map(self: @This(), op: InstId) InstId {
+                return if (op == self.old) self.new else op;
+            }
+        };
+        const rctx: RemapCtx = .{ .old = m.loaded_iv, .new = merged_found_iv };
+        for (func.blocks.items, 0..) |*blk, bi| {
+            const bid = BlockId.fromIndex(@intCast(bi));
+            if (bid == m.header or bid == vec_found0 or bid == vec_loop or bid == vec_found or bid == vec_exit or
+                (m.body != .none and bid == m.body))
+            {
+                continue;
+            }
+            for (blk.insts.items) |iid| {
+                func.remapOperands(func.instPtr(iid), rctx, RemapCtx.map);
+            }
+        }
+        // Keep cached `InstId`s in subsequent sentinel candidates synchronized so chained
+        // sentinel scans (where loop 2 starts from loop 1's matched pointer/index) never
+        // read the stale pre-loop `iv_param` or deleted rotated `iv_next`.
+        for (remaining_sentinel_cands) |*rem| {
+            if (rem.base_ptr == m.loaded_iv) rem.base_ptr = merged_found_iv;
+            if (rem.sentinel_val == m.loaded_iv) rem.sentinel_val = merged_found_iv;
+            for (rem.exit_args[0..rem.num_exit_args]) |*ea| {
+                switch (ea.*) {
+                    .invariant => |inv| if (inv == m.loaded_iv) {
+                        ea.* = .{ .invariant = merged_found_iv };
+                    },
+                    else => {},
+                }
+            }
+        }
     }
 }
 
