@@ -42,6 +42,11 @@ pub const pprof = @import("zest/pprof.zig");
 /// Open-Core stub for GPU/accelerator integration (`zest-accel` external plugin seam).
 pub const gpu = @import("zest/gpu.zig");
 
+/// Core-Zest-safe handle-based build graph facade (`std.zest.Build`) for `build.zest`.
+pub const build_facade = @import("zest/build.zig");
+/// Opaque `Value`-universe builder handle accepted by `build.zest`'s `pub fn build(b: *std.zest.Build) void`.
+pub const Build = build_facade.Build;
+
 /// Zero-overhead allocation budget and leak assertions for unit tests.
 pub const AllocBudget = @import("zest/alloc_budget.zig").AllocBudget;
 
@@ -4830,6 +4835,7 @@ test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and 
 test {
     _ = @import("zest/arena_math.zest");
     _ = @import("zest/arena_test.zig");
+    _ = @import("zest/build_test.zig");
     _ = @import("zest/gpu.zig");
     _ = @import("zest/slot_map.zest");
     _ = @import("zest/slot_map_test.zig");

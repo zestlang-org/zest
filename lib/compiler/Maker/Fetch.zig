@@ -84,8 +84,14 @@ manifest: Manifest,
 manifest_ast: std.zig.Ast,
 have_manifest: bool,
 computed_hash: ComputedHash,
-/// Fetch logic notices whether a package has a build.zig file and sets this flag.
+/// Fetch logic notices whether a package has a `build.zest` or `build.zig` file and sets this flag.
 has_build_zig: bool,
+/// Resolved build script basename (`build.zest` preferred over `build.zig`).
+build_file_basename: []const u8 = std.zig.build_zig_basename,
+/// Resolved package manifest basename (`build.zest.zon` preferred over `build.zig.zon`).
+manifest_basename: []const u8 = Manifest.basename,
+/// Parent package manifest basename used when formatting dependency diagnostics.
+parent_manifest_basename: []const u8 = Manifest.basename,
 /// Indicates whether the task aborted due to an out-of-memory condition.
 oom_flag: bool,
 /// If `use_latest_commit` was true, this will be set to the commit that was used.
@@ -174,6 +180,7 @@ pub const JobQueue = struct {
         path: Path,
         manifest_ast: std.zig.Ast,
         manifest: Package.Manifest,
+        manifest_basename: []const u8 = Manifest.basename,
         uses: usize,
 
         pub const Context = struct {
@@ -611,6 +618,7 @@ pub fn run(f: *Fetch) RunError!void {
             f.remote_package_root = f.package_root;
             f.manifest_ast = fork.manifest_ast;
             f.manifest = fork.manifest;
+            f.manifest_basename = fork.manifest_basename;
             f.have_manifest = true;
             try checkBuildFileExistence(f);
             if (!job_queue.recursive) return;
@@ -861,53 +869,63 @@ pub fn computedPackageHash(f: *const Fetch) Package.Hash {
     return .init(f.computed_hash.digest, "N", "V", 0xffff, saturated_size);
 }
 
-/// `computeHash` gets a free check for the existence of `build.zig`, but when
-/// not computing a hash, we need to do a syscall to check for it.
+/// `computeHash` gets a free check for the existence of `build.zest`/`build.zig`,
+/// but when not computing a hash, we need to probe them explicitly (preferring
+/// `build.zest` over `build.zig`).
 fn checkBuildFileExistence(f: *Fetch) RunError!void {
     const io = f.job_queue.io;
     const eb = &f.error_bundle;
-    if (f.package_root.access(io, std.zig.build_zig_basename, .{})) |_| {
-        f.has_build_zig = true;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => |e| {
-            try eb.addRootErrorMessage(.{
-                .msg = try eb.printString("unable to access {f}/{s}: {t}", .{
-                    f.package_root, std.zig.build_zig_basename, e,
-                }),
-            });
-            return error.FetchFailed;
-        },
+    for ([_][]const u8{ std.zig.build_zest_basename, std.zig.build_zig_basename }) |candidate| {
+        if (f.package_root.access(io, candidate, .{})) |_| {
+            f.has_build_zig = true;
+            f.build_file_basename = candidate;
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| {
+                try eb.addRootErrorMessage(.{
+                    .msg = try eb.printString("unable to access {f}/{s}: {t}", .{
+                        f.package_root, candidate, e,
+                    }),
+                });
+                return error.FetchFailed;
+            },
+        }
     }
 }
 
-/// This function populates `f.manifest` or leaves it `null`.
+/// Probes `build.zest.zon` before falling back to `build.zig.zon` and populates
+/// `f.manifest` + `f.manifest_basename` when found.
 fn loadManifest(f: *Fetch, pkg_root: Path) RunError!void {
     const io = f.job_queue.io;
     const eb = &f.error_bundle;
     const arena = f.arena.allocator();
-    const manifest_path = try pkg_root.join(arena, Manifest.basename);
 
-    Manifest.load(
-        io,
-        arena,
-        manifest_path,
-        &f.manifest_ast,
-        eb,
-        &f.manifest,
-        f.allow_missing_paths_field,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return,
-        error.Canceled => |e| return e,
-        error.ErrorsBundled => return error.FetchFailed,
-        else => |e| {
-            try eb.addRootErrorMessage(.{
-                .msg = try eb.printString("unable to load package manifest '{f}': {t}", .{ manifest_path, e }),
-            });
-            return error.FetchFailed;
-        },
-    };
-    f.have_manifest = true;
+    for ([_][]const u8{ Manifest.zest_basename, Manifest.basename }) |candidate| {
+        const manifest_path = try pkg_root.join(arena, candidate);
+        Manifest.load(
+            io,
+            arena,
+            manifest_path,
+            &f.manifest_ast,
+            eb,
+            &f.manifest,
+            f.allow_missing_paths_field,
+        ) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            error.Canceled => |e| return e,
+            error.ErrorsBundled => return error.FetchFailed,
+            else => |e| {
+                try eb.addRootErrorMessage(.{
+                    .msg = try eb.printString("unable to load package manifest '{f}': {t}", .{ manifest_path, e }),
+                });
+                return error.FetchFailed;
+            },
+        };
+        f.manifest_basename = candidate;
+        f.have_manifest = true;
+        return;
+    }
 }
 
 fn queueJobsForDeps(f: *Fetch) RunError!void {
@@ -1015,6 +1033,7 @@ fn queueJobsForDeps(f: *Fetch) RunError!void {
                 .parent_package_root = f.package_root,
                 .remote_package_root = f.remote_package_root,
                 .parent_manifest_ast = &f.manifest_ast,
+                .parent_manifest_basename = f.manifest_basename,
                 .prog_node = f.prog_node,
                 .job_queue = f.job_queue,
                 .omit_missing_hash_error = false,
@@ -1071,7 +1090,7 @@ fn srcLoc(
     const ast = f.parent_manifest_ast orelse return .none;
     const eb = &f.error_bundle;
     const start_loc = ast.tokenLocation(0, tok);
-    const src_path = try eb.printString("{f}" ++ fs.path.sep_str ++ Manifest.basename, .{f.parent_package_root});
+    const src_path = try eb.printString("{f}" ++ fs.path.sep_str ++ "{s}", .{ f.parent_package_root, f.parent_manifest_basename });
     const msg_off = 0;
     return eb.addSourceLocation(.{
         .src_path = src_path,
@@ -1789,8 +1808,15 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
                 )),
             };
 
-            if (std.mem.eql(u8, entry_pkg_path, std.zig.build_zig_basename))
+            if (std.mem.eql(u8, entry_pkg_path, std.zig.build_zest_basename)) {
                 f.has_build_zig = true;
+                f.build_file_basename = std.zig.build_zest_basename;
+            } else if (std.mem.eql(u8, entry_pkg_path, std.zig.build_zig_basename) and
+                !std.mem.eql(u8, f.build_file_basename, std.zig.build_zest_basename))
+            {
+                f.has_build_zig = true;
+                f.build_file_basename = std.zig.build_zig_basename;
+            }
 
             const fs_path = try arena.dupe(u8, entry.path);
             const hashed_file = try arena.create(HashedFile);

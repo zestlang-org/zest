@@ -9128,20 +9128,23 @@ fn sortAndDeduplicateLocations(gpa: Allocator, list: *std.ArrayList(Location)) v
 }
 
 /// Walks up ancestor directories from `start_dir` (up to 64 levels) to find the
-/// nearest directory containing a `build.zig` file.
+/// nearest directory containing a `build.zest` or `build.zig` file (preferring
+/// `build.zest` over `build.zig`).
 pub fn findNearestBuildZigDir(gpa: Allocator, io: Io, start_dir: []const u8) Allocator.Error!?[]u8 {
     var cur = try gpa.dupe(u8, start_dir);
     errdefer gpa.free(cur);
 
     var depth: usize = 0;
     while (depth < 64) : (depth += 1) {
-        const probe = try fs.path.join(gpa, &.{ cur, "build.zig" });
-        defer gpa.free(probe);
+        for ([_][]const u8{ "build.zest", "build.zig" }) |candidate| {
+            const probe = try fs.path.join(gpa, &.{ cur, candidate });
+            defer gpa.free(probe);
 
-        if (Io.Dir.cwd().openFile(io, probe, .{})) |f| {
-            f.close(io);
-            return cur;
-        } else |_| {}
+            if (Io.Dir.cwd().openFile(io, probe, .{})) |f| {
+                f.close(io);
+                return cur;
+            } else |_| {}
+        }
 
         const parent = fs.path.dirname(cur) orelse break;
         if (mem.eql(u8, parent, cur)) break;
@@ -9154,11 +9157,19 @@ pub fn findNearestBuildZigDir(gpa: Allocator, io: Io, start_dir: []const u8) All
     return null;
 }
 
-/// Performs a bounded 64 KiB read of `<build_dir>/build.zig` and scans it with
-/// `std.zig.Tokenizer` to detect `.zest = true`.
-/// Why/how: using the Zig tokenizer avoids false positives inside comments or
-/// string literals while handling arbitrary whitespace/newlines around `=`.
+/// Returns `true` when `<build_dir>` uses `build.zest` (which defaults modules to
+/// Core Zest verification) or when `<build_dir>/build.zig` contains `.zest = true`.
+/// Why/how: using the Zig tokenizer for `build.zig` avoids false positives inside
+/// comments or string literals while handling arbitrary whitespace/newlines around `=`.
 pub fn buildZigEnablesZest(gpa: Allocator, io: Io, build_dir: []const u8) bool {
+    if (fs.path.join(gpa, &.{ build_dir, "build.zest" })) |build_zest_path| {
+        defer gpa.free(build_zest_path);
+        if (Io.Dir.cwd().openFile(io, build_zest_path, .{})) |f| {
+            f.close(io);
+            return true;
+        } else |_| {}
+    } else |_| {}
+
     const build_zig_path = fs.path.join(gpa, &.{ build_dir, "build.zig" }) catch return false;
     defer gpa.free(build_zig_path);
 
@@ -16180,6 +16191,37 @@ test "findNearestBuildZigDir and buildZigEnablesZest detect .zest = true in ance
     const found_dir = (try findNearestBuildZigDir(gpa, io, cwd_real)).?;
     defer gpa.free(found_dir);
     try std.testing.expect(mem.endsWith(u8, found_dir, "test-lsp-buildzig"));
+    try std.testing.expect(buildZigEnablesZest(gpa, io, found_dir));
+}
+
+test "findNearestBuildZigDir and buildZigEnablesZest recognize build.zest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-buildzest";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    const sub_dir = base ++ "/src/nested";
+    try Io.Dir.cwd().createDirPath(io, sub_dir);
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/build.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\const std = @import("std");
+            \\pub fn build(b: *std.zest.Build) void {
+            \\    _ = b;
+            \\}
+        );
+    }
+
+    const cwd_real = try Io.Dir.cwd().realPathFileAlloc(io, sub_dir, gpa);
+    defer gpa.free(cwd_real);
+
+    const found_dir = (try findNearestBuildZigDir(gpa, io, cwd_real)).?;
+    defer gpa.free(found_dir);
+    try std.testing.expect(mem.endsWith(u8, found_dir, "test-lsp-buildzest"));
     try std.testing.expect(buildZigEnablesZest(gpa, io, found_dir));
 }
 

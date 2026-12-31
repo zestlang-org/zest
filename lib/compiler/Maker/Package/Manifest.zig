@@ -12,8 +12,21 @@ const Package = @import("../Package.zig");
 
 pub const max_bytes = 10 * 1024 * 1024;
 pub const basename = "build.zig.zon";
+pub const zest_basename = "build.zest.zon";
 pub const max_name_len = 32;
 pub const max_version_len = 32;
+
+/// Returns the manifest basename present in `dir`, preferring `build.zest.zon`
+/// over `build.zig.zon`. Returns `null` if neither manifest file exists.
+pub fn findExistingBasename(io: Io, dir: Io.Dir) ?[]const u8 {
+    if (dir.access(io, zest_basename, .{})) |_| {
+        return zest_basename;
+    } else |_| {}
+    if (dir.access(io, basename, .{})) |_| {
+        return basename;
+    } else |_| {}
+    return null;
+}
 
 pub const Dependency = struct {
     location: Location,
@@ -731,4 +744,24 @@ test "minimum_zig_version - invalid version" {
     try testing.expect(manifest.dependencies.count() == 0);
 
     try testing.expect(manifest.minimum_zig_version == null);
+}
+
+test "findExistingBasename prefers build.zest.zon over build.zig.zon" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try testing.expectEqual(@as(?[]const u8, null), findExistingBasename(io, tmp.dir));
+
+    {
+        const f = try tmp.dir.createFile(io, basename, .{});
+        f.close(io);
+    }
+    try testing.expectEqualStrings(basename, findExistingBasename(io, tmp.dir).?);
+
+    {
+        const f = try tmp.dir.createFile(io, zest_basename, .{});
+        f.close(io);
+    }
+    try testing.expectEqualStrings(zest_basename, findExistingBasename(io, tmp.dir).?);
 }

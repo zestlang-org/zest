@@ -2152,8 +2152,19 @@ fn dependencyResolved(
 }
 
 /// Build system implementation detail.
+///
+/// Supports both upstream `build.zig` scripts (`fn (*std.Build)`) and Core Zest
+/// `build.zest` scripts (`fn (*std.zest.Build)`) by wrapping `b` in the handle-based
+/// `std.zest.Build` facade for the duration of the script invocation.
 pub inline fn runPackageScript(b: *Build, comptime build_zig: anytype) void {
-    const result: anyerror!void = build_zig.build(b);
+    const build_fn_info = @typeInfo(@TypeOf(build_zig.build)).@"fn";
+    const takes_zest_build = comptime (build_fn_info.param_types.len == 1 and
+        build_fn_info.param_types[0] == *std.zest.Build);
+    const result: anyerror!void = if (takes_zest_build) blk: {
+        var zest_b = std.zest.Build.wrap(b);
+        defer zest_b.deinit();
+        break :blk build_zig.build(&zest_b);
+    } else build_zig.build(b);
     result catch |err| switch (err) {
         error.LazyDependencyNeeded => assert(b.graph.needed_lazy_dependencies.count() != 0),
         else => {
