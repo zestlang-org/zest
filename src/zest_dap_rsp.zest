@@ -1,0 +1,790 @@
+//! Pure Core `.zest` GDB Remote Serial Protocol (RSP) packet codec for `zest dap`.
+//!
+//! Why: macOS Apple Silicon (`aarch64-macos`) ships Apple's signed `debugserver`
+//! (and `lldb-server`), which speaks GDB RSP over localhost TCP without needing
+//! CodeLLDB or elevated `task_for_pid` entitlements on the `zest` binary itself.
+//! Keeping the entire packet encoder, checksum verifier, RLE/escape decoder,
+//! command builder, stop-reply parser, and `arm64` register decoder in 100%
+//! `-fzest`-verified Core Zest keeps the unsafe macOS substrate in `src/zest_dap.zig`
+//! down to thin `debugserver` process spawning and socket I/O.
+//!
+//! How:
+//! - Zero heap allocations on every hot-path encode/decode call: callers pass
+//!   stack-backed or struct-backed flat slices (`[]u8`).
+//! - Implements full GDB RSP framing (`$<escaped-data>#<xx>`), binary escaping
+//!   (`}` + `byte ^ 0x20`), RLE expansion (`<char>*<count>`), ACK/NACK (`+`/`-`),
+//!   `qSupported`, `QStartNoAckMode`, `vCont`, `Z0`/`z0`, `g`/`p`, `m`/`M`, `k`,
+//!   `T`/`S`/`W`/`X`/`O` stop replies, and `arm64` register packet decoding.
+
+const std = @import("std");
+const Io = std.Io;
+const mem = std.mem;
+
+/// Upper bound for a single encoded or decoded GDB RSP packet in `zest dap`.
+pub const max_packet_bytes: usize = 8192;
+
+/// Whether a `Z0`/`z0` packet inserts or removes a software breakpoint.
+pub const BreakpointOp = enum {
+    insert,
+    remove,
+};
+
+/// Decoded `arm64` general-purpose register bank returned by `debugserver` `g` packets.
+///
+/// Layout matches `debugserver`'s `arm64` register order:
+/// `x0..x30` (31 x 8B LE) + `sp` (8B LE) + `pc` (8B LE) + `cpsr` (4B LE).
+pub const Arm64Regs = struct {
+    x: [31]u64 = @splat(0),
+    sp: u64 = 0,
+    pc: u64 = 0,
+    cpsr: u32 = 0,
+};
+
+/// Result of parsing the leading frame from a GDB RSP TCP stream buffer.
+pub const FrameParseResult = union(enum) {
+    /// Positive acknowledgement (`+`).
+    ack: usize,
+    /// Negative acknowledgement (`-`), requesting retransmission.
+    nack: usize,
+    /// Complete checksum-verified packet payload written into caller's `out_payload`.
+    packet: struct {
+        payload_len: usize,
+        consumed: usize,
+    },
+    /// Packet framed with `$`..`#xx` whose two-hex-digit checksum did not match.
+    checksum_mismatch: struct {
+        consumed: usize,
+    },
+    /// More bytes are needed from the socket before a complete frame can be decoded.
+    incomplete,
+};
+
+/// Parsed GDB RSP stop-reply / response packet.
+pub const StopReply = union(enum) {
+    /// Target stopped due to signal/breakpoint/step (`T<sig>...` or `S<sig>`).
+    signal_stop: struct {
+        signal: u8 = 0,
+        thread_id: u64 = 1,
+        pc: ?u64 = null,
+        sp: ?u64 = null,
+        fp: ?u64 = null,
+        has_swbreak: bool = false,
+    },
+    /// Target exited cleanly with `exit_code` (`W<xx>`).
+    exited: struct {
+        exit_code: u8 = 0,
+    },
+    /// Target terminated by signal (`X<xx>`).
+    terminated: struct {
+        signal: u8 = 0,
+    },
+    /// Hex-encoded target console output emitted by `debugserver` (`O<hex>`).
+    console_output: struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+
+        pub fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    },
+    /// Generic `OK` acknowledgement.
+    ok,
+    /// Error reply `E<xx>`.
+    err: struct {
+        code: u8 = 0,
+    },
+    /// Unrecognized or empty payload.
+    unknown,
+};
+
+/// Computes the standard GDB RSP 8-bit modular checksum over wire payload bytes.
+pub fn checksum(wire_payload: []const u8) u8 {
+    var sum: u8 = 0;
+    for (wire_payload) |b| {
+        sum +%= b;
+    }
+    return sum;
+}
+
+/// Converts a single hexadecimal ASCII character to its 4-bit nibble value.
+pub fn hexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Decodes a 2-character hex byte (e.g. `"2a"` -> `0x2a`).
+pub fn decodeHexByte(hi: u8, lo: u8) ?u8 {
+    const h = hexNibble(hi) orelse return null;
+    const l = hexNibble(lo) orelse return null;
+    return (h << 4) | l;
+}
+
+/// Decodes an even-length hexadecimal string into `out`, returning decoded byte count.
+pub fn decodeHexBytes(hex: []const u8, out: []u8) ?usize {
+    if ((hex.len & 1) != 0) return null;
+    const n = hex.len / 2;
+    if (n > out.len) return null;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        out[i] = decodeHexByte(hex[i * 2], hex[i * 2 + 1]) orelse return null;
+    }
+    return n;
+}
+
+/// Encodes `raw` bytes as lowercase ASCII hex into `out`, returning written byte count.
+pub fn encodeHexBytes(raw: []const u8, out: []u8) error{BufferTooSmall}!usize {
+    if (raw.len * 2 > out.len) return error.BufferTooSmall;
+    const digits = "0123456789abcdef";
+    for (raw, 0..) |b, idx| {
+        out[idx * 2] = digits[b >> 4];
+        out[idx * 2 + 1] = digits[b & 0x0f];
+    }
+    return raw.len * 2;
+}
+
+/// Decodes a 16-hex-char target-little-endian `u64` (used by `g` and `T` register replies).
+pub fn decodeHexLeU64(hex: []const u8) ?u64 {
+    if (hex.len < 16) return null;
+    var raw: [8]u8 = @splat(0);
+    _ = decodeHexBytes(hex[0..16], &raw) orelse return null;
+    return mem.readInt(u64, &raw, .little);
+}
+
+/// Decodes an 8-hex-char target-little-endian `u32` (used for `arm64` `cpsr`).
+pub fn decodeHexLeU32(hex: []const u8) ?u32 {
+    if (hex.len < 8) return null;
+    var raw: [4]u8 = @splat(0);
+    _ = decodeHexBytes(hex[0..8], &raw) orelse return null;
+    return mem.readInt(u32, &raw, .little);
+}
+
+/// Decodes a variable-length big-endian hex integer (used for thread IDs, addresses, and reg numbers).
+pub fn decodeHexBeU64(hex: []const u8) ?u64 {
+    if (hex.len == 0 or hex.len > 16) return null;
+    var val: u64 = 0;
+    for (hex) |ch| {
+        const nib = hexNibble(ch) orelse return null;
+        val = (val << 4) | nib;
+    }
+    return val;
+}
+
+/// Encodes `payload` into a GDB RSP wire packet `$<escaped>#<xx>` in `out`.
+///
+/// Escapes reserved wire characters (`#`, `$`, `}`, `*`) using GDB's `}` prefix +
+/// `byte ^ 0x20` rule and computes the 2-hex-digit checksum over the escaped payload.
+pub fn encodePacket(payload: []const u8, out: []u8) error{BufferTooSmall}!usize {
+    if (out.len < 4) return error.BufferTooSmall;
+    var pos: usize = 0;
+    out[pos] = '$';
+    pos += 1;
+
+    var csum: u8 = 0;
+    for (payload) |b| {
+        if (b == '#' or b == '$' or b == '}' or b == '*') {
+            if (pos + 2 > out.len - 3) return error.BufferTooSmall;
+            const esc: u8 = b ^ 0x20;
+            out[pos] = '}';
+            out[pos + 1] = esc;
+            csum +%= '}';
+            csum +%= esc;
+            pos += 2;
+        } else {
+            if (pos + 1 > out.len - 3) return error.BufferTooSmall;
+            out[pos] = b;
+            csum +%= b;
+            pos += 1;
+        }
+    }
+
+    const digits = "0123456789abcdef";
+    out[pos] = '#';
+    out[pos + 1] = digits[csum >> 4];
+    out[pos + 2] = digits[csum & 0x0f];
+    return pos + 3;
+}
+
+/// Decodes the next GDB RSP frame from `wire` into `out_payload`.
+///
+/// Handles leading ACK (`+`), NACK (`-`), checksum validation, escape unwrapping
+/// (`}` XOR `0x20`), and GDB run-length encoding (`<ch>*<rep>`, repeat count `rep - 29`).
+pub fn decodeFrame(wire: []const u8, out_payload: []u8) error{BufferTooSmall}!FrameParseResult {
+    if (wire.len == 0) return .incomplete;
+    if (wire[0] == '+') return .{ .ack = 1 };
+    if (wire[0] == '-') return .{ .nack = 1 };
+
+    // Skip any stray non-frame prefix bytes before `$`, `+`, or `-`.
+    var start: usize = 0;
+    while (start < wire.len and wire[start] != '$' and wire[start] != '+' and wire[start] != '-') : (start += 1) {}
+    if (start >= wire.len) return .incomplete;
+    if (wire[start] == '+') return .{ .ack = start + 1 };
+    if (wire[start] == '-') return .{ .nack = start + 1 };
+
+    // Locate unescaped `#` followed by 2 hex checksum bytes.
+    var i: usize = start + 1;
+    var hash_pos: ?usize = null;
+    while (i < wire.len) : (i += 1) {
+        if (wire[i] == '}' and i + 1 < wire.len) {
+            i += 1;
+            continue;
+        }
+        if (wire[i] == '#') {
+            hash_pos = i;
+            break;
+        }
+    }
+    const hp = hash_pos orelse return .incomplete;
+    if (hp + 3 > wire.len) return .incomplete;
+
+    const expected_csum = decodeHexByte(wire[hp + 1], wire[hp + 2]) orelse {
+        return .{ .checksum_mismatch = .{ .consumed = hp + 3 } };
+    };
+    const raw_body = wire[start + 1 .. hp];
+    if (checksum(raw_body) != expected_csum) {
+        return .{ .checksum_mismatch = .{ .consumed = hp + 3 } };
+    }
+
+    // Unescape and expand GDB RLE (`<prev_char>*<rep_byte>` where count = rep_byte - 29).
+    var out_len: usize = 0;
+    var j: usize = 0;
+    while (j < raw_body.len) : (j += 1) {
+        const ch = raw_body[j];
+        if (ch == '}' and j + 1 < raw_body.len) {
+            j += 1;
+            if (out_len >= out_payload.len) return error.BufferTooSmall;
+            out_payload[out_len] = raw_body[j] ^ 0x20;
+            out_len += 1;
+        } else if (ch == '*' and j + 1 < raw_body.len and out_len > 0) {
+            j += 1;
+            const rep_byte = raw_body[j];
+            if (rep_byte < 29) {
+                if (out_len >= out_payload.len) return error.BufferTooSmall;
+                out_payload[out_len] = ch;
+                out_len += 1;
+                continue;
+            }
+            const repeat_count: usize = @intCast(rep_byte - 29);
+            const prev_char = out_payload[out_len - 1];
+            if (out_len + repeat_count > out_payload.len) return error.BufferTooSmall;
+            @memset(out_payload[out_len .. out_len + repeat_count], prev_char);
+            out_len += repeat_count;
+        } else {
+            if (out_len >= out_payload.len) return error.BufferTooSmall;
+            out_payload[out_len] = ch;
+            out_len += 1;
+        }
+    }
+
+    return .{
+        .packet = .{
+            .payload_len = out_len,
+            .consumed = hp + 3,
+        },
+    };
+}
+
+// ============================================================================
+// GDB RSP Command Builders
+// ============================================================================
+
+/// Builds `$qSupported:swbreak+;hwbreak+;vContSupported+#xx`.
+pub fn buildSupported(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("qSupported:swbreak+;hwbreak+;vContSupported+", out);
+    return out[0..n];
+}
+
+/// Builds `$QStartNoAckMode#xx` to disable per-packet `+`/`-` overhead on localhost TCP.
+pub fn buildStartNoAckMode(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("QStartNoAckMode", out);
+    return out[0..n];
+}
+
+/// Builds `$vCont;c#xx` to continue target execution.
+pub fn buildVContContinue(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("vCont;c", out);
+    return out[0..n];
+}
+
+/// Builds `$vCont;s#xx` to single-step the active thread by one instruction.
+pub fn buildVContStep(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("vCont;s", out);
+    return out[0..n];
+}
+
+/// Builds `$Z0,<addr>,<kind>#xx` (insert) or `$z0,<addr>,<kind>#xx` (remove) software breakpoint.
+pub fn buildBreakpoint(op: BreakpointOp, addr: u64, kind: u32, out: []u8) error{BufferTooSmall}![]const u8 {
+    var cmd_buf: [64]u8 = @splat(0);
+    var fw: Io.Writer = .fixed(&cmd_buf);
+    const prefix: u8 = switch (op) {
+        .insert => 'Z',
+        .remove => 'z',
+    };
+    fw.print("{c}0,{x},{d}", .{ prefix, addr, kind }) catch return error.BufferTooSmall;
+    const n = try encodePacket(cmd_buf[0..fw.end], out);
+    return out[0..n];
+}
+
+/// Builds `$g#xx` to read the general-purpose register bank.
+pub fn buildReadRegs(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("g", out);
+    return out[0..n];
+}
+
+/// Builds `$p<reg_hex>#xx` to read a single register by target register number.
+pub fn buildReadReg(reg_num: u32, out: []u8) error{BufferTooSmall}![]const u8 {
+    var cmd_buf: [24]u8 = @splat(0);
+    var fw: Io.Writer = .fixed(&cmd_buf);
+    fw.print("p{x}", .{reg_num}) catch return error.BufferTooSmall;
+    const n = try encodePacket(cmd_buf[0..fw.end], out);
+    return out[0..n];
+}
+
+/// Builds `$m<addr_hex>,<len_hex>#xx` to read `len` bytes from target address `addr`.
+pub fn buildReadMem(addr: u64, len: usize, out: []u8) error{BufferTooSmall}![]const u8 {
+    var cmd_buf: [64]u8 = @splat(0);
+    var fw: Io.Writer = .fixed(&cmd_buf);
+    fw.print("m{x},{x}", .{ addr, len }) catch return error.BufferTooSmall;
+    const n = try encodePacket(cmd_buf[0..fw.end], out);
+    return out[0..n];
+}
+
+/// Builds `$M<addr_hex>,<len_hex>:<hex_bytes>#xx` to write `data` to target address `addr`.
+pub fn buildWriteMem(out: []u8, addr: u64, data: []const u8) error{BufferTooSmall}![]const u8 {
+    var cmd_buf: [max_packet_bytes]u8 = @splat(0);
+    var fw: Io.Writer = .fixed(&cmd_buf);
+    fw.print("M{x},{x}:", .{ addr, data.len }) catch return error.BufferTooSmall;
+    const prefix_len = fw.end;
+    const hex_written = try encodeHexBytes(data, cmd_buf[prefix_len..]);
+    const n = try encodePacket(cmd_buf[0 .. prefix_len + hex_written], out);
+    return out[0..n];
+}
+
+/// Builds `$k#xx` to terminate the remote debuggee cleanly.
+pub fn buildKill(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("k", out);
+    return out[0..n];
+}
+
+/// Builds `$jGetLoadedDynamicLibrariesInfos:{"fetch_all_solibs":true,"report_load_commands":false}#xx`
+/// to query `debugserver` for loaded Mach-O images and their exact runtime `load_address`
+/// (required to compute ASLR slide cleanly even when stopped at `_dyld_start`).
+pub fn buildGetLoadedLibraries(out: []u8) error{BufferTooSmall}![]const u8 {
+    const n = try encodePacket("jGetLoadedDynamicLibrariesInfos:{\"fetch_all_solibs\":true,\"report_load_commands\":false}", out);
+    return out[0..n];
+}
+
+/// Skips a JSON string literal starting at `src[start] == '"'` (honoring `\"` and `\\`
+/// escapes), returning the index immediately after the closing `"` or `null` if truncated.
+fn skipJsonString(src: []const u8, start: usize) ?usize {
+    if (start >= src.len or src[start] != '"') return null;
+    var i: usize = start + 1;
+    while (i < src.len) : (i += 1) {
+        if (src[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (src[i] == '"') return i + 1;
+    }
+    return null;
+}
+
+/// Skips a JSON `{ ... }` or `[ ... ]` composite value starting at `src[start]`, respecting
+/// nested braces/brackets and quoted string literals.
+fn skipJsonComposite(src: []const u8, start: usize) usize {
+    if (start >= src.len) return src.len;
+    const open_ch = src[start];
+    const close_ch: u8 = if (open_ch == '{') '}' else if (open_ch == '[') ']' else return start + 1;
+    var depth: usize = 1;
+    var i: usize = start + 1;
+    while (i < src.len and depth > 0) {
+        const ch = src[i];
+        if (ch == '"') {
+            i = skipJsonString(src, i) orelse return src.len;
+            continue;
+        }
+        if (ch == open_ch) {
+            depth += 1;
+        } else if (ch == close_ch) {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+/// Parses a single JSON image object (`{ ... }`), reading ONLY top-level (depth-1)
+/// `"load_address"` and `"pathname"` fields while safely skipping nested objects/arrays
+/// such as `"mach_header":{...}` and `"segments":[{...}]`.
+fn parseImageObject(src: []const u8, obj_start: usize, obj_end: usize) struct {
+    load_addr: ?u64 = null,
+    path_start: usize = 0,
+    path_end: usize = 0,
+} {
+    var load_addr: ?u64 = null;
+    var path_start: usize = 0;
+    var path_end: usize = 0;
+
+    var i: usize = obj_start + 1;
+    while (i < obj_end) {
+        while (i < obj_end and (src[i] == ' ' or src[i] == '\t' or src[i] == '\r' or src[i] == '\n' or src[i] == ',')) : (i += 1) {}
+        if (i >= obj_end or src[i] == '}') break;
+        if (src[i] != '"') {
+            i += 1;
+            continue;
+        }
+        const key_end = skipJsonString(src, i) orelse break;
+        const key = src[i + 1 .. key_end - 1];
+        i = key_end;
+        while (i < obj_end and (src[i] == ' ' or src[i] == '\t' or src[i] == '\r' or src[i] == '\n')) : (i += 1) {}
+        if (i >= obj_end or src[i] != ':') break;
+        i += 1;
+        while (i < obj_end and (src[i] == ' ' or src[i] == '\t' or src[i] == '\r' or src[i] == '\n')) : (i += 1) {}
+        if (i >= obj_end) break;
+
+        if (src[i] == '{' or src[i] == '[') {
+            // Skip nested structures like `"mach_header":{...}` or `"segments":[{...}]`.
+            i = skipJsonComposite(src, i);
+        } else if (src[i] == '"') {
+            const val_end = skipJsonString(src, i) orelse break;
+            const raw = src[i + 1 .. val_end - 1];
+            if (mem.eql(u8, key, "pathname")) {
+                path_start = i + 1;
+                path_end = val_end - 1;
+            } else if (mem.eql(u8, key, "load_address")) {
+                if (mem.startsWith(u8, raw, "0x") or mem.startsWith(u8, raw, "0X")) {
+                    load_addr = std.fmt.parseInt(u64, raw[2..], 16) catch null;
+                } else {
+                    load_addr = std.fmt.parseInt(u64, raw, 10) catch null;
+                }
+            }
+            i = val_end;
+        } else {
+            const val_start = i;
+            while (i < obj_end and src[i] != ',' and src[i] != '}' and src[i] != ' ' and src[i] != '\t' and src[i] != '\r' and src[i] != '\n') : (i += 1) {}
+            if (mem.eql(u8, key, "load_address")) {
+                load_addr = std.fmt.parseInt(u64, src[val_start..i], 10) catch null;
+            }
+        }
+    }
+
+    return .{
+        .load_addr = load_addr,
+        .path_start = path_start,
+        .path_end = path_end,
+    };
+}
+
+/// Parses a `debugserver` `jGetLoadedDynamicLibrariesInfos` JSON reply and returns
+/// the runtime `load_address` of the main executable image matching `program_basename`
+/// (or the first non-empty, non-`dyld` image when `program_basename` is empty).
+///
+/// Pure Core `.zest` brace-depth and quote-aware scanner so nested `"mach_header":{...}`,
+/// `"segments":[{...}]`, and escaped quotes never prematurely truncate an image object.
+pub fn parseMainImageLoadAddress(json_payload: []const u8, program_basename: []const u8) ?u64 {
+    if (json_payload.len < 2 or json_payload[0] == 'E') return null;
+
+    // Locate `"images":[` array.
+    const images_key = mem.indexOf(u8, json_payload, "\"images\"") orelse return null;
+    const arr_start = mem.indexOfScalarPos(u8, json_payload, images_key + "\"images\"".len, '[') orelse return null;
+    const arr_end = skipJsonComposite(json_payload, arr_start);
+
+    var fallback_addr: ?u64 = null;
+    var i: usize = arr_start + 1;
+    while (i < arr_end) {
+        while (i < arr_end and json_payload[i] != '{' and json_payload[i] != ']') : (i += 1) {}
+        if (i >= arr_end or json_payload[i] == ']') break;
+        const obj_start = i;
+        const obj_end = skipJsonComposite(json_payload, obj_start);
+        const parsed = parseImageObject(json_payload, obj_start, obj_end);
+
+        if (parsed.load_addr) |addr| {
+            const img_path = if (parsed.path_end > parsed.path_start)
+                json_payload[parsed.path_start..parsed.path_end]
+            else
+                "";
+            if (program_basename.len > 0 and img_path.len > 0) {
+                if (mem.eql(u8, pathBasenameLocal(img_path), program_basename)) return addr;
+            }
+            // Never allow an empty `pathname` to hijack the non-dyld fallback.
+            if (fallback_addr == null and img_path.len > 0 and mem.indexOf(u8, img_path, "/dyld") == null) {
+                fallback_addr = addr;
+            }
+        }
+        i = obj_end;
+    }
+
+    return fallback_addr;
+}
+
+fn pathBasenameLocal(path: []const u8) []const u8 {
+    var i: usize = path.len;
+    while (i > 0) {
+        i -= 1;
+        if (path[i] == '/' or path[i] == '\\') return path[i + 1 ..];
+    }
+    return path;
+}
+
+// ============================================================================
+// Stop-Reply & Arm64 Register Decoders
+// ============================================================================
+
+/// Parses a decoded GDB RSP stop-reply or status packet payload (`T`, `S`, `W`, `X`, `O`, `OK`, `E`).
+///
+/// Recognizes `arm64` inline stop-reply registers sent by Apple `debugserver`
+/// (`1d` = `fp`/`x29`, `1f` = `sp`, `20` = `pc`) alongside `thread:<tid>` and `swbreak:`.
+pub fn parseStopReply(payload: []const u8) StopReply {
+    if (payload.len == 0) return .unknown;
+    if (mem.eql(u8, payload, "OK")) return .ok;
+
+    switch (payload[0]) {
+        'E' => {
+            if (payload.len >= 3) {
+                if (decodeHexByte(payload[1], payload[2])) |code| {
+                    return .{ .err = .{ .code = code } };
+                }
+            }
+            return .{ .err = .{ .code = 0 } };
+        },
+        'W' => {
+            if (payload.len >= 3) {
+                if (decodeHexByte(payload[1], payload[2])) |code| {
+                    return .{ .exited = .{ .exit_code = code } };
+                }
+            }
+            return .{ .exited = .{ .exit_code = 0 } };
+        },
+        'X' => {
+            if (payload.len >= 3) {
+                if (decodeHexByte(payload[1], payload[2])) |sig| {
+                    return .{ .terminated = .{ .signal = sig } };
+                }
+            }
+            return .{ .terminated = .{ .signal = 0 } };
+        },
+        'O' => {
+            var out: StopReply = .{ .console_output = .{} };
+            const hex = payload[1..];
+            const max_bytes = @min(hex.len / 2, out.console_output.buf.len);
+            if (decodeHexBytes(hex[0 .. max_bytes * 2], out.console_output.buf[0..max_bytes])) |n| {
+                out.console_output.len = n;
+            }
+            return out;
+        },
+        'S' => {
+            if (payload.len < 3) return .unknown;
+            const sig = decodeHexByte(payload[1], payload[2]) orelse return .unknown;
+            return .{ .signal_stop = .{ .signal = sig } };
+        },
+        'T' => {
+            if (payload.len < 3) return .unknown;
+            const sig = decodeHexByte(payload[1], payload[2]) orelse return .unknown;
+            var reply: StopReply = .{ .signal_stop = .{ .signal = sig } };
+
+            var it = mem.splitScalar(u8, payload[3..], ';');
+            while (it.next()) |pair| {
+                if (pair.len == 0) continue;
+                const colon = mem.indexOfScalar(u8, pair, ':') orelse continue;
+                const k = pair[0..colon];
+                const v = pair[colon + 1 ..];
+
+                if (mem.eql(u8, k, "thread")) {
+                    if (decodeHexBeU64(v)) |tid| reply.signal_stop.thread_id = tid;
+                } else if (mem.eql(u8, k, "swbreak")) {
+                    reply.signal_stop.has_swbreak = true;
+                } else if (mem.eql(u8, k, "1d") or mem.eql(u8, k, "1D")) {
+                    reply.signal_stop.fp = decodeHexLeU64(v);
+                } else if (mem.eql(u8, k, "1f") or mem.eql(u8, k, "1F")) {
+                    reply.signal_stop.sp = decodeHexLeU64(v);
+                } else if (mem.eql(u8, k, "20")) {
+                    reply.signal_stop.pc = decodeHexLeU64(v);
+                }
+            }
+            return reply;
+        },
+        else => return .unknown,
+    }
+}
+
+/// Decodes a `g` reply hex payload from `arm64` `debugserver` into `Arm64Regs`.
+///
+/// Requires at least `33 * 16 = 528` hex characters (`x0..x30`, `sp`, `pc`), plus
+/// optional 8 hex characters for `cpsr`/`pstate`.
+pub fn decodeArm64RegPacket(hex_payload: []const u8) ?Arm64Regs {
+    const min_hex_len = 33 * 16;
+    if (hex_payload.len < min_hex_len) return null;
+
+    var regs: Arm64Regs = .{};
+    var i: usize = 0;
+    while (i < 31) : (i += 1) {
+        regs.x[i] = decodeHexLeU64(hex_payload[i * 16 .. (i + 1) * 16]) orelse return null;
+    }
+    regs.sp = decodeHexLeU64(hex_payload[31 * 16 .. 32 * 16]) orelse return null;
+    regs.pc = decodeHexLeU64(hex_payload[32 * 16 .. 33 * 16]) orelse return null;
+    if (hex_payload.len >= min_hex_len + 8) {
+        regs.cpsr = decodeHexLeU32(hex_payload[min_hex_len .. min_hex_len + 8]) orelse 0;
+    }
+    return regs;
+}
+
+// ============================================================================
+// Pure Core .zest Unit Tests
+// ============================================================================
+
+test "GDB RSP encodePacket and decodeFrame round-trip with escaping, RLE, ACK/NACK, and bad checksum" {
+    var wire: [256]u8 = @splat(0);
+    var decoded: [256]u8 = @splat(0);
+
+    // 1. Standard command framing & checksum verification.
+    const pkt = try buildSupported(&wire);
+    try std.testing.expect(pkt[0] == '$');
+    try std.testing.expect(pkt[pkt.len - 3] == '#');
+    const res = try decodeFrame(pkt, &decoded);
+    switch (res) {
+        .packet => |p| {
+            try std.testing.expectEqual(pkt.len, p.consumed);
+            try std.testing.expectEqualStrings("qSupported:swbreak+;hwbreak+;vContSupported+", decoded[0..p.payload_len]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. Binary escaping (`$`, `#`, `}`, `*`).
+    const tricky = "A$B#C}D*E";
+    const tricky_len = try encodePacket(tricky, &wire);
+    const res2 = try decodeFrame(wire[0..tricky_len], &decoded);
+    switch (res2) {
+        .packet => |p| try std.testing.expectEqualStrings(tricky, decoded[0..p.payload_len]),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. RLE decoding: "0* " repeats '0' (32 - 29 = 3) additional times -> "0000".
+    const rle_body = "0* ";
+    const rle_csum = checksum(rle_body);
+    var rle_wire: [16]u8 = @splat(0);
+    var fw: Io.Writer = .fixed(&rle_wire);
+    try fw.print("${s}#{x:0>2}", .{ rle_body, rle_csum });
+    const res3 = try decodeFrame(rle_wire[0..fw.end], &decoded);
+    switch (res3) {
+        .packet => |p| try std.testing.expectEqualStrings("0000", decoded[0..p.payload_len]),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. ACK / NACK and checksum mismatch rejection.
+    try std.testing.expectEqual(FrameParseResult{ .ack = 1 }, try decodeFrame("+$OK#9a", &decoded));
+    try std.testing.expectEqual(FrameParseResult{ .nack = 1 }, try decodeFrame("-$OK#9a", &decoded));
+    const bad = try decodeFrame("$OK#00", &decoded);
+    switch (bad) {
+        .checksum_mismatch => |m| try std.testing.expectEqual(@as(usize, 6), m.consumed),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(FrameParseResult.incomplete, try decodeFrame("$OK#9", &decoded));
+}
+
+test "GDB RSP command builders produce exact wire packets" {
+    var wire: [256]u8 = @splat(0);
+    var decoded: [256]u8 = @splat(0);
+
+    const z_ins = try buildBreakpoint(.insert, 0x100003f40, 4, &wire);
+    const p1 = (try decodeFrame(z_ins, &decoded)).packet;
+    try std.testing.expectEqualStrings("Z0,100003f40,4", decoded[0..p1.payload_len]);
+
+    const z_rem = try buildBreakpoint(.remove, 0x100003f40, 4, &wire);
+    const p2 = (try decodeFrame(z_rem, &decoded)).packet;
+    try std.testing.expectEqualStrings("z0,100003f40,4", decoded[0..p2.payload_len]);
+
+    const rmem = try buildReadMem(0x16fdff000, 16, &wire);
+    const p3 = (try decodeFrame(rmem, &decoded)).packet;
+    try std.testing.expectEqualStrings("m16fdff000,10", decoded[0..p3.payload_len]);
+
+    const wmem = try buildWriteMem(&wire, 0x1000, &.{ 0x00, 0x00, 0x20, 0xd4 });
+    const p4 = (try decodeFrame(wmem, &decoded)).packet;
+    try std.testing.expectEqualStrings("M1000,4:000020d4", decoded[0..p4.payload_len]);
+
+    const vcont_c = try buildVContContinue(&wire);
+    const p5 = (try decodeFrame(vcont_c, &decoded)).packet;
+    try std.testing.expectEqualStrings("vCont;c", decoded[0..p5.payload_len]);
+
+    const vcont_s = try buildVContStep(&wire);
+    const p6 = (try decodeFrame(vcont_s, &decoded)).packet;
+    try std.testing.expectEqualStrings("vCont;s", decoded[0..p6.payload_len]);
+
+    const rreg = try buildReadReg(32, &wire);
+    const p7 = (try decodeFrame(rreg, &decoded)).packet;
+    try std.testing.expectEqualStrings("p20", decoded[0..p7.payload_len]);
+}
+
+test "GDB RSP parseStopReply and decodeArm64RegPacket parse debugserver replies accurately" {
+    // 1. T05 stop reply with arm64 thread, swbreak, fp (1d), sp (1f), and pc (20).
+    // Little-endian hex for 0x0000000100003f40 = "403f000001000000"
+    const t_reply = parseStopReply("T05thread:1a2b;swbreak:;1d:10f0fd6f01000000;1f:00f0fd6f01000000;20:403f000001000000;");
+    switch (t_reply) {
+        .signal_stop => |s| {
+            try std.testing.expectEqual(@as(u8, 5), s.signal);
+            try std.testing.expectEqual(@as(u64, 0x1a2b), s.thread_id);
+            try std.testing.expect(s.has_swbreak);
+            try std.testing.expectEqual(@as(u64, 0x000000016ffdf010), s.fp.?);
+            try std.testing.expectEqual(@as(u64, 0x000000016ffdf000), s.sp.?);
+            try std.testing.expectEqual(@as(u64, 0x0000000100003f40), s.pc.?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. Exited, terminated, and hex console output replies.
+    try std.testing.expectEqual(@as(u8, 0), parseStopReply("W00").exited.exit_code);
+    try std.testing.expectEqual(@as(u8, 6), parseStopReply("X06").terminated.signal);
+    const out_rep = parseStopReply("O68656c6c6f0a");
+    try std.testing.expectEqualStrings("hello\n", out_rep.console_output.slice());
+
+    // 3. Full arm64 `g` register packet (33 x 8B + 4B cpsr = 536 hex chars).
+    var g_hex: [536]u8 = @splat('0');
+    // x0 = 0x42
+    @memcpy(g_hex[0..16], "4200000000000000");
+    // x29 (fp) = 0x000000016ffdf010
+    @memcpy(g_hex[29 * 16 .. 30 * 16], "10f0fd6f01000000");
+    // sp (reg 31) = 0x000000016ffdf000
+    @memcpy(g_hex[31 * 16 .. 32 * 16], "00f0fd6f01000000");
+    // pc (reg 32) = 0x0000000100003f40
+    @memcpy(g_hex[32 * 16 .. 33 * 16], "403f000001000000");
+    // cpsr = 0x60000000
+    @memcpy(g_hex[33 * 16 .. 33 * 16 + 8], "00000060");
+
+    const regs = decodeArm64RegPacket(&g_hex).?;
+    try std.testing.expectEqual(@as(u64, 0x42), regs.x[0]);
+    try std.testing.expectEqual(@as(u64, 0x000000016ffdf010), regs.x[29]);
+    try std.testing.expectEqual(@as(u64, 0x000000016ffdf000), regs.sp);
+    try std.testing.expectEqual(@as(u64, 0x0000000100003f40), regs.pc);
+    try std.testing.expectEqual(@as(u32, 0x60000000), regs.cpsr);
+}
+
+test "GDB RSP buildGetLoadedLibraries and parseMainImageLoadAddress resolve Mach-O load address past dyld and nested braces" {
+    var wire: [256]u8 = @splat(0);
+    var decoded: [256]u8 = @splat(0);
+
+    const pkt = try buildGetLoadedLibraries(&wire);
+    const frame = (try decodeFrame(pkt, &decoded)).packet;
+    try std.testing.expectEqualStrings("jGetLoadedDynamicLibrariesInfos:{\"fetch_all_solibs\":true,\"report_load_commands\":false}", decoded[0..frame.payload_len]);
+
+    // Realistic Apple debugserver JSON: dyld first, nested `mach_header` + `segments` +
+    // escaped quotes appearing BETWEEN `load_address` and `pathname`, plus an empty-pathname entry!
+    const json_nested =
+        "{\"images\":[" ++
+        "{\"load_address\":4362076160,\"mach_header\":{\"cputype\":16777228,\"magic\":4277009103},\"pathname\":\"/usr/lib/dyld\"}," ++
+        "{\"load_address\":1111111111,\"mach_header\":{\"cputype\":16777228},\"pathname\":\"\"}," ++
+        "{\"load_address\":4302553088,\"mach_header\":{\"cputype\":16777228},\"segments\":[{\"name\":\"__TEXT\",\"vmaddr\":4294967296,\"note\":\"a\\\"b}c\"}],\"pathname\":\"/Users/dev/zest/my_app\"}" ++
+        "]}";
+    try std.testing.expectEqual(@as(u64, 4302553088), parseMainImageLoadAddress(json_nested, "my_app").?);
+    // Fallback skips BOTH `/usr/lib/dyld` AND empty `pathname`!
+    try std.testing.expectEqual(@as(u64, 4302553088), parseMainImageLoadAddress(json_nested, "").?);
+
+    // Also supports pathname-before-load_address and hex string load_address.
+    const json_hex = "{\"images\":[{\"pathname\":\"/tmp/zest_demo\",\"mach_header\":{\"cputype\":16777228},\"load_address\":\"0x100400000\"}]}";
+    try std.testing.expectEqual(@as(u64, 0x100400000), parseMainImageLoadAddress(json_hex, "zest_demo").?);
+
+    // Error / empty payloads return null cleanly.
+    try std.testing.expect(parseMainImageLoadAddress("E01", "my_app") == null);
+    try std.testing.expect(parseMainImageLoadAddress("{\"images\":[]}", "my_app") == null);
+}
