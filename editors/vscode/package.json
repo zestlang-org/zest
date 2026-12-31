@@ -73,6 +73,20 @@
           ".zon"
         ],
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "zest-zon",
+        "aliases": [
+          "Zest ZON",
+          "zest-zon"
+        ],
+        "extensions": [
+          ".zest.zon"
+        ],
+        "filenames": [
+          "build.zest.zon"
+        ],
+        "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
@@ -85,6 +99,11 @@
         "language": "zig",
         "scopeName": "source.zig",
         "path": "./syntaxes/zig.tmLanguage.json"
+      },
+      {
+        "language": "zest-zon",
+        "scopeName": "source.zest",
+        "path": "./syntaxes/zest.tmLanguage.json"
       }
     ],
     "snippets": [

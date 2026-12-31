@@ -164,6 +164,7 @@ const GeneratedFile = struct {
 pub const CliModule = struct {
     name: []const u8,
     root_path: []const u8,
+    build_file_basename: []const u8 = std.zig.build_zig_basename,
     deps: Deps = .empty,
 
     const Deps = std.array_hash_map.String(*CliModule);
@@ -1145,6 +1146,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                 .path = fork.path,
                 .manifest_ast = fork.manifest_ast,
                 .manifest = fork.manifest,
+                .manifest_basename = fork.manifest_basename,
                 .uses = 0,
             }, {});
         }
@@ -1242,6 +1244,10 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                 if (target_arch_os_abi) |triple|
                     config_man_allocation.hash.addBytes(triple);
 
+                // Invalidate configuration cache when switching between `build.zig` and
+                // `build.zest` (or passing a different `--build-file` basename).
+                config_man_allocation.hash.addBytes(options.build_root.build_zig_basename);
+
                 // Prevents a `zig build` from getting a false positive cache hit following
                 // a `zig build --cache-poison=ignored`.
                 config_man_allocation.hash.add(options.cache_poison == .ignored);
@@ -1312,6 +1318,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                     .have_manifest = false,
                     .computed_hash = undefined,
                     .has_build_zig = true,
+                    .build_file_basename = options.build_root.build_zig_basename,
                     .oom_flag = false,
                     .latest_commit = null,
 
@@ -1423,6 +1430,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                                     m.* = .{
                                         .root_path = try f.package_root.toString(arena),
                                         .name = path,
+                                        .build_file_basename = f.build_file_basename,
                                     };
                                     gop.value_ptr.* = m;
                                     f.cli_module = m;
@@ -1435,17 +1443,22 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                         m.* = .{
                             .root_path = try f.package_root.toString(arena),
                             .name = hash_slice,
+                            .build_file_basename = f.build_file_basename,
                         };
                         deps_mod.deps.putAssumeCapacityNoClobber(hash_slice, m);
                         f.cli_module = m;
                     }
 
-                    // Each build.zig module needs access to each of its dependencies' build.zig modules by
-                    // name. Also, ensure build.zig.zon files are added to the configuration cache manifest.
+                    // Each build script module needs access to each of its dependencies' build script modules by
+                    // name. Also, ensure build.zest.zon / build.zig.zon files are added to the configuration cache manifest
+                    // and hash each package's resolved build script basename so adding build.zest invalidates the cache.
                     for (fetches) |f| {
+                        if (config_man) |man| {
+                            if (f.has_build_zig) man.hash.addBytes(f.build_file_basename);
+                        }
                         if (!f.have_manifest) continue;
                         if (config_man) |man| {
-                            const manifest_path = try f.package_root.join(arena, Package.Manifest.basename);
+                            const manifest_path = try f.package_root.join(arena, f.manifest_basename);
                             _ = try man.addInputPath(manifest_path, .{});
                         }
                         const mod = f.cli_module orelse continue;
@@ -1480,7 +1493,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                         }
                     }
                     build_configurer_argv.appendAssumeCapacity(try arena.print("-M{s}={s}/{s}", .{
-                        dep.name, dep.root_path, std.zig.build_zig_basename,
+                        dep.name, dep.root_path, dep.build_file_basename,
                     }));
                 }
                 try deps_mod.lower(arena, gpa, &build_configurer_argv);
@@ -1860,16 +1873,21 @@ fn cmdFetch(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
         .yes, .exact => |name| name: {
             if (name) |n| break :name n;
             if (!fetch.have_manifest)
-                fatal("unable to determine name; fetched package has no build.zig.zon file", .{});
+                fatal("unable to determine name; fetched package has no build.zest.zon or build.zig.zon file", .{});
             break :name fetch.manifest.name;
         },
     };
 
     // The name to use in case the manifest file needs to be created now.
     const init_root_name = Dir.path.basename(build_root.directory.path orelse cwd_path);
-    var manifest, var ast = try loadManifest(gpa, arena, io, .{
+    const default_manifest_basename = if (mem.eql(u8, build_root.build_zig_basename, std.zig.build_zest_basename))
+        Package.Manifest.zest_basename
+    else
+        Package.Manifest.basename;
+    var manifest, var ast, const manifest_basename = try loadManifest(gpa, arena, io, .{
         .root_name = try sanitizeExampleName(arena, init_root_name),
         .dir = build_root.directory.handle,
+        .default_basename = default_manifest_basename,
         .color = color,
     });
     defer {
@@ -1975,8 +1993,8 @@ fn cmdFetch(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
     try ast.render(gpa, &aw.writer, fixups);
     const rendered = aw.written();
 
-    build_root.directory.handle.writeFile(io, .{ .sub_path = Package.Manifest.basename, .data = rendered }) catch |err| {
-        fatal("unable to write {s} file: {t}", .{ Package.Manifest.basename, err });
+    build_root.directory.handle.writeFile(io, .{ .sub_path = manifest_basename, .data = rendered }) catch |err| {
+        fatal("unable to write {s} file: {t}", .{ manifest_basename, err });
     };
 
     return process.cleanExit(io);
@@ -4118,12 +4136,8 @@ const FindBuildRootOptions = struct {
 };
 
 fn findBuildRoot(arena: Allocator, io: Io, options: FindBuildRootOptions) !BuildRoot {
-    const build_zig_basename = if (options.build_file) |bf|
-        Dir.path.basename(bf)
-    else
-        std.zig.build_zig_basename;
-
     if (options.build_file) |bf| {
+        const build_zig_basename = Dir.path.basename(bf);
         if (Dir.path.dirname(bf)) |dirname| {
             const dir = Io.Dir.cwd().openDir(io, dirname, .{}) catch |err| {
                 fatal("failed opening directory containing {q}: {t}", .{ bf, err });
@@ -4141,39 +4155,42 @@ fn findBuildRoot(arena: Allocator, io: Io, options: FindBuildRootOptions) !Build
             .close_directory = false,
         };
     }
-    // Search up parent directories until we find build.zig.
+    // Search up parent directories, preferring `build.zest` over `build.zig` in each directory.
     var dirname: ?[]const u8 = null;
     while (true) {
-        const joined_path = if (dirname) |d|
-            try Dir.path.join(arena, &.{ d, build_zig_basename })
-        else
-            build_zig_basename;
-        if (Io.Dir.cwd().access(io, joined_path, .{})) |_| {
-            const dir = if (dirname) |d|
-                Io.Dir.cwd().openDir(io, d, .{}) catch |err| {
-                    fatal("unable to open directory while searching for build.zig file, {q}: {t}", .{ d, err });
-                }
+        for ([_][]const u8{ std.zig.build_zest_basename, std.zig.build_zig_basename }) |candidate| {
+            const joined_path = if (dirname) |d|
+                try Dir.path.join(arena, &.{ d, candidate })
             else
-                Io.Dir.cwd();
-            return .{
-                .build_zig_basename = build_zig_basename,
-                .directory = .{
-                    .path = dirname,
-                    .handle = dir,
-                },
-                .close_directory = dirname != null,
-            };
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                dirname = Dir.path.dirname(dirname orelse options.cwd_path) orelse {
-                    log.info("initialize {s} template file with \"zest init\"", .{std.zig.build_zig_basename});
-                    log.info("see \"zest --help\" for more options", .{});
-                    fatal("no build.zig file found, in the current directory or any parent directories", .{});
+                candidate;
+            if (Io.Dir.cwd().access(io, joined_path, .{})) |_| {
+                const dir = if (dirname) |d|
+                    Io.Dir.cwd().openDir(io, d, .{}) catch |err| {
+                        fatal("unable to open directory while searching for build file, {q}: {t}", .{ d, err });
+                    }
+                else
+                    Io.Dir.cwd();
+                return .{
+                    .build_zig_basename = candidate,
+                    .directory = .{
+                        .path = dirname,
+                        .handle = dir,
+                    },
+                    .close_directory = dirname != null,
                 };
-                continue;
-            },
-            else => |e| return e,
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => |e| return e,
+            }
         }
+        dirname = Dir.path.dirname(dirname orelse options.cwd_path) orelse {
+            log.info("initialize {s} or {s} template file with \"zest init\"", .{
+                std.zig.build_zest_basename,
+                std.zig.build_zig_basename,
+            });
+            log.info("see \"zest --help\" for more options", .{});
+            fatal("no build.zest or build.zig file found, in the current directory or any parent directories", .{});
+        };
     }
 }
 
@@ -4181,6 +4198,7 @@ const Fork = struct {
     path: Path,
     manifest_ast: std.zig.Ast,
     manifest: Package.Manifest,
+    manifest_basename: []const u8,
     error_bundle: std.zig.ErrorBundle.Wip,
     failed: bool,
     arena_allocator: std.heap.ArenaAllocator,
@@ -4189,6 +4207,7 @@ const Fork = struct {
         return .{
             .manifest_ast = undefined,
             .manifest = undefined,
+            .manifest_basename = Package.Manifest.basename,
             .error_bundle = undefined,
             .arena_allocator = undefined,
             .path = .{
@@ -4217,7 +4236,14 @@ const Fork = struct {
         var error_bundle: std.zig.ErrorBundle.Wip = try .init(gpa);
         defer error_bundle.deinit();
 
-        const manifest_path = try fork.path.join(arena, Package.Manifest.basename);
+        const manifest_basename, const manifest_path = blk: {
+            for ([_][]const u8{ Package.Manifest.zest_basename, Package.Manifest.basename }) |candidate| {
+                const p = try fork.path.join(arena, candidate);
+                if (p.root_dir.handle.access(io, p.sub_path, .{})) |_| break :blk .{ candidate, p } else |_| {}
+            }
+            break :blk .{ Package.Manifest.basename, try fork.path.join(arena, Package.Manifest.basename) };
+        };
+        fork.manifest_basename = manifest_basename;
 
         Package.Manifest.load(
             io,
@@ -4287,6 +4313,7 @@ else
 const LoadManifestOptions = struct {
     root_name: []const u8,
     dir: Io.Dir,
+    default_basename: []const u8 = Package.Manifest.basename,
     color: Color,
 };
 
@@ -4295,20 +4322,22 @@ fn loadManifest(
     arena: Allocator,
     io: Io,
     options: LoadManifestOptions,
-) !struct { Package.Manifest, std.zig.Ast } {
+) !struct { Package.Manifest, std.zig.Ast, []const u8 } {
     const rng: std.Random.IoSource = .{ .io = io };
+
+    const active_basename = Package.Manifest.findExistingBasename(io, options.dir) orelse options.default_basename;
 
     const manifest_bytes = while (true) {
         break options.dir.readFileAllocOptions(
             io,
-            Package.Manifest.basename,
+            active_basename,
             arena,
             .limited(Package.Manifest.max_bytes),
             .@"1",
             0,
         ) catch |err| switch (err) {
             error.FileNotFound => {
-                Templates.writeSimpleFile(io, options.dir, Package.Manifest.basename,
+                Templates.writeSimpleFile(io, options.dir, active_basename,
                     \\.{{
                     \\    .name = .{s},
                     \\    .version = "0.0.1",
@@ -4322,18 +4351,18 @@ fn loadManifest(
                     builtin.zig_version_string,
                     Package.Fingerprint.generate(rng.interface(), options.root_name).int(),
                 }) catch |e| {
-                    fatal("unable to write {s}: {t}", .{ Package.Manifest.basename, e });
+                    fatal("unable to write {s}: {t}", .{ active_basename, e });
                 };
                 continue;
             },
-            else => |e| fatal("unable to load {s}: {t}", .{ Package.Manifest.basename, e }),
+            else => |e| fatal("unable to load {s}: {t}", .{ active_basename, e }),
         };
     };
     var ast = try std.zig.Ast.parse(gpa, manifest_bytes, .{ .mode = .zon });
     errdefer ast.deinit(gpa);
 
     if (ast.errors.len > 0) {
-        try std.zig.printAstErrorsToStderr(gpa, io, ast, Package.Manifest.basename, options.color);
+        try std.zig.printAstErrorsToStderr(gpa, io, ast, active_basename, options.color);
         process.exit(2);
     }
 
@@ -4351,7 +4380,7 @@ fn loadManifest(
         var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
         defer wip_errors.deinit();
 
-        const src_path = try wip_errors.addString(Package.Manifest.basename);
+        const src_path = try wip_errors.addString(active_basename);
         try manifest.copyErrorsIntoBundle(ast, src_path, &wip_errors);
         if (active_zest_version) |actual_zest| {
             _ = try manifest.validateMinimumZestVersion(ast, src_path, actual_zest, &wip_errors);
@@ -4363,7 +4392,7 @@ fn loadManifest(
 
         process.exit(2);
     }
-    return .{ manifest, ast };
+    return .{ manifest, ast, active_basename };
 }
 
 fn sanitizeExampleName(arena: Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {

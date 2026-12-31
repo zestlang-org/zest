@@ -56,6 +56,19 @@ pub const c_translation = struct {
 
 pub const default_local_zig_cache_basename = ".zig-cache";
 pub const build_zig_basename = "build.zig";
+pub const build_zest_basename = "build.zest";
+
+/// Returns the preferred build script basename present in `dir`, checking
+/// `build.zest` before falling back to `build.zig`, or `null` if neither exists.
+pub fn findBuildFileBasename(io: Io, dir: Io.Dir) ?[]const u8 {
+    if (dir.access(io, build_zest_basename, .{})) |_| {
+        return build_zest_basename;
+    } else |_| {}
+    if (dir.access(io, build_zig_basename, .{})) |_| {
+        return build_zig_basename;
+    } else |_| {}
+    return null;
+}
 
 pub const SrcHasher = std.crypto.hash.Blake3;
 pub const SrcHash = [16]u8;
@@ -1732,22 +1745,22 @@ pub fn resolveGlobalCacheDir(arena: Allocator, environ_map: *const std.process.E
     }
 }
 
-/// Searches upwards from `cwd` for a directory containing a `build.zig` file.
+/// Searches upwards from `cwd` for a directory containing a `build.zest` or `build.zig` file.
 /// If such a directory is found, returns the path to it joined to the `.zig_cache` name.
 /// Otherwise, returns `null`, indicating no suitable local cache location.
 pub fn resolveSuitableLocalCacheDir(arena: Allocator, io: Io, cwd: []const u8) Allocator.Error!?[]u8 {
     var cur_dir = cwd;
     while (true) {
-        const joined = try Dir.path.join(arena, &.{ cur_dir, build_zig_basename });
-        if (Dir.cwd().access(io, joined, .{})) |_| {
-            return try Dir.path.join(arena, &.{ cur_dir, default_local_zig_cache_basename });
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                cur_dir = Dir.path.dirname(cur_dir) orelse return null;
-                continue;
-            },
-            else => return null,
+        for ([_][]const u8{ build_zest_basename, build_zig_basename }) |candidate| {
+            const joined = try Dir.path.join(arena, &.{ cur_dir, candidate });
+            if (Dir.cwd().access(io, joined, .{})) |_| {
+                return try Dir.path.join(arena, &.{ cur_dir, default_local_zig_cache_basename });
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return null,
+            }
         }
+        cur_dir = Dir.path.dirname(cur_dir) orelse return null;
     }
 }
 

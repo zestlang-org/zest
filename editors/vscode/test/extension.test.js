@@ -763,6 +763,26 @@ describe("Zest VS Code extension", () => {
     }
   });
 
+  it("zest.check and zest.test recognize build.zest workspaces", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "zest-vscode-buildzest-"));
+    fs.writeFileSync(path.join(tmpBase, "build.zest"), "// stub\n");
+    try {
+      harness = createHarness({
+        workspaceFolders: [{ uri: { fsPath: tmpBase } }],
+        activeTextEditor: undefined,
+      });
+      await harness.ext.activate(harness.context);
+
+      await harness.registeredCommands.get("zest.check")();
+      assert.deepEqual(harness.execCalls[0].args, ["build"]);
+
+      await harness.registeredCommands.get("zest.test")();
+      assert.deepEqual(harness.execCalls[1].args, ["build", "test"]);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
   it("zest.doc handles default file, quoted args, cancellation, and invalid quotes", async () => {
     harness = createHarness({
       activeTextEditor: {

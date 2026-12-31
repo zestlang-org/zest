@@ -591,12 +591,15 @@ async function explainDiagnosticCode() {
 }
 
 /**
- * Resolves workspace CLI arguments when no `.zest` file is active: prefers `build.zig`
- * (`buildArgs`), then probes `src/main.zest` / `src/root.zest` with `fileSubcommand`,
- * returning `null` if no valid Zest entrypoint exists.
+ * Resolves workspace CLI arguments when no `.zest` file is active: prefers `build.zest`
+ * or `build.zig` (`buildArgs`), then probes `src/main.zest` / `src/root.zest` with
+ * `fileSubcommand`, returning `null` if no valid Zest entrypoint exists.
  */
 function resolveWorkspaceArgs(workspaceRoot, buildArgs, fileSubcommand) {
-  if (fs.existsSync(path.join(workspaceRoot, "build.zig"))) {
+  if (
+    fs.existsSync(path.join(workspaceRoot, "build.zest")) ||
+    fs.existsSync(path.join(workspaceRoot, "build.zig"))
+  ) {
     return buildArgs;
   }
   for (const candidate of [path.join("src", "main.zest"), path.join("src", "root.zest")]) {
@@ -647,7 +650,7 @@ async function runCheck() {
   const args = resolveWorkspaceArgs(workspaceRoot, ["build"], "check");
   if (!args) {
     vscode.window.showWarningMessage(
-      "Open a .zest/.zig file (or a workspace with build.zig) to run 'zest check'."
+      "Open a .zest/.zig file (or a workspace with build.zest or build.zig) to run 'zest check'."
     );
     return;
   }
@@ -700,7 +703,7 @@ async function runTests() {
   const args = resolveWorkspaceArgs(workspaceRoot, ["build", "test"], "test");
   if (!args) {
     vscode.window.showWarningMessage(
-      "Open a .zest/.zig file (or a workspace with build.zig or src/main.zest) to run Zest tests."
+      "Open a .zest/.zig file (or a workspace with build.zest, build.zig, or src/main.zest) to run Zest tests."
     );
     return;
   }
