@@ -1241,12 +1241,44 @@ describe("Zest VS Code extension", () => {
     assert.ok(pkg.activationEvents.includes("onLanguage:zest"));
     assert.ok(pkg.activationEvents.includes("onLanguage:zig"));
 
-    // Unique grammar scopeNames and thin source.zig -> source.zest wrapper
+    // Unique grammar scopeNames and thin wrappers pointing to source.zest
     const scopeNames = pkg.contributes.grammars.map((g) => g.scopeName);
     assert.equal(new Set(scopeNames).size, scopeNames.length, "grammar scopeNames must be unique");
-    assert.deepEqual(scopeNames, ["source.zest", "source.zig"]);
+    assert.deepEqual(scopeNames, ["source.zest", "source.zig", "source.zest.zon"]);
     assert.equal(zigGrammar.scopeName, "source.zig");
     assert.deepEqual(zigGrammar.patterns, [{ include: "source.zest" }]);
+    const zestZonGrammar = JSON.parse(
+      fs.readFileSync(path.join(extDir, "syntaxes", "zest-zon.tmLanguage.json"), "utf8")
+    );
+    assert.equal(zestZonGrammar.scopeName, "source.zest.zon");
+    assert.deepEqual(zestZonGrammar.patterns, [{ include: "source.zest" }]);
+
+    // Breakpoint gutter support enabled for both .zest and .zig files
+    const bpLangs = (pkg.contributes.breakpoints || []).map((b) => b.language);
+    assert.ok(bpLangs.includes("zest"), "contributes.breakpoints must include 'zest'");
+    assert.ok(bpLangs.includes("zig"), "contributes.breakpoints must include 'zig'");
+
+    // Built-in `zest` debugger contribution discoverable in Run & Debug + launch.json
+    const zestDebugger = (pkg.contributes.debuggers || []).find((d) => d.type === "zest");
+    assert.ok(zestDebugger, "contributes.debuggers must declare type 'zest'");
+    assert.deepEqual(zestDebugger.languages, ["zest", "zig"]);
+    assert.ok(Array.isArray(zestDebugger.initialConfigurations), "initialConfigurations must be present");
+    const initNames = zestDebugger.initialConfigurations.map((c) => c.name);
+    assert.ok(initNames.includes("Zest: Launch (zest dap)"));
+    assert.ok(initNames.includes("Zest: Debug Current Test (zest dap)"));
+    for (const cfg of zestDebugger.initialConfigurations) {
+      assert.equal(cfg.type, "zest");
+      assert.equal(cfg.request, "launch");
+      assert.ok(typeof cfg.program === "string" && cfg.program.length > 0);
+    }
+    assert.ok(Array.isArray(zestDebugger.configurationSnippets), "configurationSnippets must be present");
+    const snippetLabels = zestDebugger.configurationSnippets.map((s) => s.label);
+    assert.ok(snippetLabels.includes("Zest: Launch (zest dap)"));
+    assert.ok(snippetLabels.includes("Zest: Debug Current Test (zest dap)"));
+    assert.ok(zestDebugger.configurationAttributes?.launch?.properties?.program);
+    assert.ok(zestDebugger.configurationAttributes?.launch?.properties?.cwd);
+    assert.ok(zestDebugger.configurationAttributes?.launch?.properties?.args);
+    assert.ok(zestDebugger.configurationAttributes?.launch?.properties?.stopOnEntry);
 
     // Snippets registered for both zest and zig without stripped gpu_kernel
     const snippetLangs = pkg.contributes.snippets.map((s) => s.language);
@@ -2063,43 +2095,49 @@ describe("Zest VS Code extension", () => {
     await harness.ext.deactivate();
     harness.restore();
 
-    // Auto-detect on Linux x64 defaults straight to built-in "zest" with ZERO external extensions
+    // Auto-detect on all 4 Tier-1 platforms defaults straight to built-in "zest" with ZERO external extensions
     harness = createHarness({ installedExtensions: [] });
     await harness.ext.activate(harness.context);
     assert.equal(harness.ext.resolveDebuggerType("linux", "x64"), "zest");
+    assert.equal(harness.ext.resolveDebuggerType("linux", "arm64"), "zest");
+    assert.equal(harness.ext.resolveDebuggerType("darwin", "arm64"), "zest");
+    assert.equal(harness.ext.resolveDebuggerType("win32", "x64"), "zest");
 
     // Explicit overrides beat auto-detection on any platform
     harness.settings["zest.debug.type"] = "cppdbg";
     assert.equal(harness.ext.resolveDebuggerType("linux", "x64"), "cppdbg");
+    assert.equal(harness.ext.resolveDebuggerType("win32", "x64"), "cppdbg");
     harness.settings["zest.debug.type"] = "lldb";
     assert.equal(harness.ext.resolveDebuggerType("linux", "x64"), "lldb");
+    assert.equal(harness.ext.resolveDebuggerType("darwin", "arm64"), "lldb");
     harness.settings["zest.debug.type"] = "zest";
-    assert.equal(harness.ext.resolveDebuggerType("darwin", "arm64"), "zest");
+    assert.equal(harness.ext.resolveDebuggerType("freebsd", "x64"), "zest");
     await harness.ext.deactivate();
     harness.restore();
 
-    // Non-Linux/non-x64 auto-detect prefers CodeLLDB over cpptools
+    // Non-Tier-1 platforms auto-detect CodeLLDB over cpptools as explicit fallback
     harness = createHarness({
       installedExtensions: ["vadimcn.vscode-lldb", "ms-vscode.cpptools"],
     });
     await harness.ext.activate(harness.context);
-    assert.equal(harness.ext.resolveDebuggerType("darwin", "arm64"), "lldb");
+    assert.equal(harness.ext.resolveDebuggerType("darwin", "x64"), "lldb");
+    assert.equal(harness.ext.resolveDebuggerType("freebsd", "x64"), "lldb");
     await harness.ext.deactivate();
     harness.restore();
 
-    // Non-Linux/non-x64 auto-detect falls back to cpptools when CodeLLDB is absent
+    // Non-Tier-1 platforms fall back to cpptools when CodeLLDB is absent
     harness = createHarness({
       installedExtensions: ["ms-vscode.cpptools"],
     });
     await harness.ext.activate(harness.context);
-    assert.equal(harness.ext.resolveDebuggerType("darwin", "arm64"), "cppdbg");
+    assert.equal(harness.ext.resolveDebuggerType("darwin", "x64"), "cppdbg");
     await harness.ext.deactivate();
     harness.restore();
 
-    // Non-Linux/non-x64 with neither installed -> returns null and shows helpful error
+    // Non-Tier-1 platform with neither installed -> returns null and shows helpful error
     harness = createHarness({ installedExtensions: [] });
     await harness.ext.activate(harness.context);
-    assert.equal(harness.ext.resolveDebuggerType("darwin", "arm64"), null);
+    assert.equal(harness.ext.resolveDebuggerType("freebsd", "x64"), null);
     assert.equal(harness.errorMessages.length, 1);
     assert.match(harness.errorMessages[0].msg, /vadimcn\.vscode-lldb/);
     assert.match(harness.errorMessages[0].msg, /ms-vscode\.cpptools/);
@@ -2403,6 +2441,22 @@ describe("Zest VS Code extension", () => {
           { name: "app_lib", relPath: "src/app_lib.zest", deps: ["core"] },
         ]
       );
+
+      // build.zest takes precedence over build.zig and supports direct string literal .root_source_file
+      fs.writeFileSync(
+        path.join(tmpBase, "build.zest"),
+        [
+          'const std = @import("std");',
+          "pub fn build(b: *std.zest.Build) void {",
+          '    _ = b.addModule("zest_core", .{ .root_source_file = "src/root.zest" });',
+          "}",
+        ].join("\n")
+      );
+      const zestMods = harness.ext.findBuildZigModules(tmpBase);
+      assert.deepEqual(
+        zestMods.map((m) => ({ name: m.name, relPath: m.relPath, deps: m.deps })),
+        [{ name: "zest_core", relPath: "src/root.zest", deps: [] }]
+      );
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
@@ -2543,7 +2597,7 @@ describe("Zest VS Code extension", () => {
 
       // 4. Missing debugger extension (when debug API unavailable or platform lacks built-in zest dap) marks failed without spawning compiler
       const origPlatform = process.platform;
-      Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+      Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
       try {
         harness = createHarness({
           workspaceFolders: [{ uri: { fsPath: tmpBase } }],

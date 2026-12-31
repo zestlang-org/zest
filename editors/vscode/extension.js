@@ -1804,11 +1804,22 @@ async function executeTestTask(run, task, token) {
 }
 
 /**
+ * Returns `true` when `(platform, arch)` is a Tier-1 native `zest dap` target
+ * with an in-tree backend (`linux` x64/arm64, `darwin` arm64, `win32` x64).
+ */
+function isNativeZestDapPlatform(platform, arch) {
+  if (platform === "linux" && (arch === "x64" || arch === "arm64")) return true;
+  if (platform === "darwin" && arch === "arm64") return true;
+  if (platform === "win32" && arch === "x64") return true;
+  return false;
+}
+
+/**
  * Resolves the native debugger type (`"zest"`, `"lldb"`, or `"cppdbg"`) for **Debug Test**.
  * Honors explicit `zest.debug.type` overrides. When `"auto"`, defaults directly to the
- * built-in `"zest"` DAP server (`zest dap`) on Linux `x64` (zero external extensions needed);
- * on other platforms, auto-detects CodeLLDB (`vadimcn.vscode-lldb`) first and falls back to
- * C/C++ (`ms-vscode.cpptools`).
+ * built-in `"zest"` DAP server (`zest dap`) on all 4 Tier-1 platforms (Linux x64/arm64,
+ * macOS arm64, Windows x64 — zero external extensions needed); on other platforms,
+ * falls back to CodeLLDB (`vadimcn.vscode-lldb`) first and then C/C++ (`ms-vscode.cpptools`).
  */
 function resolveDebuggerType(platform = process.platform, arch = process.arch) {
   const configured = vscode.workspace.getConfiguration("zest").get("debug.type", "auto");
@@ -1816,7 +1827,7 @@ function resolveDebuggerType(platform = process.platform, arch = process.arch) {
     return configured;
   }
 
-  if (platform === "linux" && arch === "x64") {
+  if (isNativeZestDapPlatform(platform, arch)) {
     return "zest";
   }
 
@@ -1897,21 +1908,24 @@ function stripLineComments(source) {
 }
 
 /**
- * Parses `addModule("<name>", .{ ... .root_source_file = b.path("<rel>") ... })`
- * declarations from `build.zig` using balanced brace scanning. Only matches
- * `.root_source_file` at brace depth 1 (avoiding nested `.imports` entries), ignores
- * reserved builtin module names (`root`, `builtin`, `std`), and records declared
+ * Parses `addModule("<name>", .{ ... .root_source_file = b.path("<rel>") | "<rel>" ... })`
+ * declarations from `build.zest` (preferred) or `build.zig` using balanced brace scanning.
+ * Only matches `.root_source_file` at brace depth 1 (avoiding nested `.imports` entries),
+ * ignores reserved builtin module names (`root`, `builtin`, `std`), and records declared
  * sibling module imports so multi-module debug retries wire `--dep` correctly.
  */
 function findBuildZigModules(buildZigDir) {
   if (typeof buildZigDir !== "string" || buildZigDir.length === 0) return [];
-  const buildZigPath = path.join(buildZigDir, "build.zig");
-  let content;
-  try {
-    content = fs.readFileSync(buildZigPath, "utf8");
-  } catch {
-    return [];
+  let content = null;
+  for (const candidate of ["build.zest", "build.zig"]) {
+    try {
+      content = fs.readFileSync(path.join(buildZigDir, candidate), "utf8");
+      break;
+    } catch {
+      // Try next candidate.
+    }
   }
+  if (content === null) return [];
 
   const stripped = stripLineComments(content);
   const modules = [];
@@ -1962,7 +1976,7 @@ function findBuildZigModules(buildZigDir) {
     }
 
     if (closeBrace < 0) continue;
-    const rootMatch = /\.root_source_file\s*=\s*b\.path\s*\(\s*"([^"]+)"\s*\)/.exec(topLevelText);
+    const rootMatch = /\.root_source_file\s*=\s*(?:b\.path\s*\(\s*"([^"]+)"\s*\)|"([^"]+)")/.exec(topLevelText);
     if (!rootMatch) continue;
 
     // Collect any `.name = "<dep>"` references inside the module block for inter-module wiring.
@@ -1978,7 +1992,7 @@ function findBuildZigModules(buildZigDir) {
     }
 
     seenNames.add(modName);
-    const relPath = rootMatch[1];
+    const relPath = rootMatch[1] || rootMatch[2];
     modules.push({
       name: modName,
       relPath,

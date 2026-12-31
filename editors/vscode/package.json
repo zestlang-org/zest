@@ -37,6 +37,8 @@
   "activationEvents": [
     "onLanguage:zest",
     "onLanguage:zig",
+    "onDebug:zest",
+    "onDebugInitialConfigurations",
     "onCommand:zest.restartLsp",
     "onCommand:zest.explainCode",
     "onCommand:zest.check",
@@ -102,8 +104,8 @@
       },
       {
         "language": "zest-zon",
-        "scopeName": "source.zest",
-        "path": "./syntaxes/zest.tmLanguage.json"
+        "scopeName": "source.zest.zon",
+        "path": "./syntaxes/zest-zon.tmLanguage.json"
       }
     ],
     "snippets": [
@@ -212,6 +214,14 @@
         "title": "Zest: Explain Diagnostic Code"
       }
     ],
+    "breakpoints": [
+      {
+        "language": "zest"
+      },
+      {
+        "language": "zig"
+      }
+    ],
     "debuggers": [
       {
         "type": "zest",
@@ -219,6 +229,54 @@
         "languages": [
           "zest",
           "zig"
+        ],
+        "initialConfigurations": [
+          {
+            "type": "zest",
+            "request": "launch",
+            "name": "Zest: Launch (zest dap)",
+            "program": "${workspaceFolder}/zig-out/bin/${workspaceFolderBasename}",
+            "cwd": "${workspaceFolder}",
+            "args": [],
+            "stopOnEntry": false
+          },
+          {
+            "type": "zest",
+            "request": "launch",
+            "name": "Zest: Debug Current Test (zest dap)",
+            "program": "${workspaceFolder}/zig-out/bin/test",
+            "cwd": "${workspaceFolder}",
+            "args": [],
+            "stopOnEntry": false
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Zest: Launch (zest dap)",
+            "description": "Launch a compiled Zest/Zig executable with the built-in zest dap debugger.",
+            "body": {
+              "type": "zest",
+              "request": "launch",
+              "name": "${1:Zest: Launch (zest dap)}",
+              "program": "^\"\\${workspaceFolder}/${2:zig-out/bin/app}\"",
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "args": [],
+              "stopOnEntry": false
+            }
+          },
+          {
+            "label": "Zest: Debug Current Test (zest dap)",
+            "description": "Launch a compiled Zest/Zig test binary with the built-in zest dap debugger.",
+            "body": {
+              "type": "zest",
+              "request": "launch",
+              "name": "${1:Zest: Debug Current Test (zest dap)}",
+              "program": "^\"\\${workspaceFolder}/${2:zig-out/bin/test}\"",
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "args": [],
+              "stopOnEntry": false
+            }
+          }
         ],
         "configurationAttributes": {
           "launch": {
@@ -278,7 +336,7 @@
             "cppdbg"
           ],
           "default": "auto",
-          "description": "Native debugger used when debugging Zest tests ('auto' uses the built-in 'zest' DAP debugger on Linux x64, and otherwise detects CodeLLDB vadimcn.vscode-lldb or C/C++ ms-vscode.cpptools)."
+          "description": "Native debugger used when debugging Zest tests ('auto' uses the built-in 'zest' DAP debugger on all Tier-1 platforms — Linux x64/arm64, macOS arm64, Windows x64 — and otherwise detects CodeLLDB vadimcn.vscode-lldb or C/C++ ms-vscode.cpptools)."
         }
       }
     }

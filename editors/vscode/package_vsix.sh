@@ -69,6 +69,7 @@ for (const file of [
   "language-configuration.json",
   "syntaxes/zest.tmLanguage.json",
   "syntaxes/zig.tmLanguage.json",
+  "syntaxes/zest-zon.tmLanguage.json",
   "snippets/zest.json",
 ]) {
   JSON.parse(fs.readFileSync(file, "utf8"));
