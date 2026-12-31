@@ -37,6 +37,7 @@ const usage_lsp =
     \\  Start the in-tree Zest Language Server (LSP over JSON-RPC 2.0 stdio).
     \\
     \\Options:
+    \\  --stdio          Speak JSON-RPC 2.0 over stdin/stdout (default; accepted for LSP client compatibility)
     \\  -h, --help       Print this help and exit
     \\
     \\Environment:
@@ -551,8 +552,37 @@ const CachedDiagnostics = struct {
     }
 };
 
+/// Action selected when parsing CLI arguments for `zest lsp`.
+///
+/// Why: `--stdio` is accepted as an explicit no-op alongside empty args because
+/// LSP clients (including `vscode-languageclient`, Neovim, Helix, and `eglot`)
+/// routinely pass `--stdio` when launching stdio-based language servers.
+pub const CliAction = union(enum) {
+    serve,
+    help,
+    unknown_arg: []const u8,
+};
+
+/// Parses CLI arguments for `zest lsp` into a typed `CliAction`.
+///
+/// Accepts empty args or `--stdio` to start the stdio JSON-RPC server, returns
+/// `.help` when `-h` or `--help` is encountered (even when combined with
+/// `--stdio`), and fails fast with `.unknown_arg` on the first unrecognized flag.
+pub fn parseCliArgs(args: []const []const u8) CliAction {
+    for (args) |arg| {
+        if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
+            return .help;
+        } else if (mem.eql(u8, arg, "--stdio")) {
+            continue;
+        } else {
+            return .{ .unknown_arg = arg };
+        }
+    }
+    return .serve;
+}
+
 /// CLI entry point for `zig lsp` / `zest lsp`.
-/// Parses `--help` / `-h`, resolves the current compiler binary path, and serves
+/// Parses CLI options, resolves the current compiler binary path, and serves
 /// LSP JSON-RPC 2.0 requests over stdin/stdout until `exit` or EOF.
 pub fn run(
     gpa: Allocator,
@@ -562,16 +592,18 @@ pub fn run(
     environ_map: *const process.Environ.Map,
     zest_version: []const u8,
 ) !void {
-    for (args) |arg| {
-        if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
+    switch (parseCliArgs(args)) {
+        .serve => {},
+        .help => {
             try Io.File.stdout().writeStreamingAll(io, usage_lsp);
             return process.cleanExit(io);
-        } else {
+        },
+        .unknown_arg => |arg| {
             var err_buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&err_buf, "error: unrecognized parameter for 'zig lsp': '{s}'\n", .{arg}) catch "error: unrecognized parameter for 'zig lsp'\n";
+            const msg = std.fmt.bufPrint(&err_buf, "error: unrecognized parameter for 'zest lsp': '{s}'\n", .{arg}) catch "error: unrecognized parameter for 'zest lsp'\n";
             try Io.File.stderr().writeStreamingAll(io, msg);
             process.exit(1);
-        }
+        },
     }
 
     const self_exe_path = process.executablePathAlloc(io, arena) catch null;
@@ -7232,6 +7264,12 @@ const ScopedContainerMember = struct {
 /// -> base `.ident("mod")`, members `["Greeter", "greet"]`).
 const max_member_chain_depth: usize = 8;
 
+/// Maximum number of cross-file `@import(...)` re-export hops followed during
+/// `textDocument/definition` so transitive re-exports like
+/// `std.zig -> zest.zig -> zest/slot_map_arena.zig` land on the real declaration
+/// while bounding filesystem I/O and preventing runaway recursion.
+const max_import_hops: usize = 6;
+
 const AccessChainBase = union(enum) {
     none,
     ident: []const u8,
@@ -7870,7 +7908,13 @@ fn resolveSameFileMemberChain(tree: *const Ast, tok: Ast.TokenIndex) SameFileCha
 }
 
 /// Unwraps an AST `.field_access` expression node into its target import and member
-/// chain (e.g. `mod.symbol` or `@import("foo.zest").symbol` or `mod.Type.member`).
+/// chain (e.g. `mod.symbol`, `@import("foo.zest").symbol`, or `mod.Type.member`),
+/// following bounded same-file identifier alias chains up to `max_import_hops`.
+///
+/// Why/how: resolves each identifier base at its own token byte offset
+/// (`tree.tokenStart(tree.nodeMainToken(cur))`) rather than the caller's `cursor_offset`
+/// so a shadowed local variable at the use site cannot hijack a top-level alias
+/// (e.g. `const a = @import("real.zest"); const alias = a.Target; fn f() { const a = ...; _ = alias; }`).
 const ResolvedExprImport = struct {
     import: ImportTarget,
     members: [max_member_chain_depth][]const u8 = undefined,
@@ -7878,33 +7922,36 @@ const ResolvedExprImport = struct {
 };
 
 fn resolveImportChainFromExpr(tree: *const Ast, expr_node: Ast.Node.Index, cursor_offset: usize) ?ResolvedExprImport {
+    _ = cursor_offset;
     var rev: [max_member_chain_depth][]const u8 = undefined;
     var rev_len: usize = 0;
 
     var cur = expr_node;
-    while (tree.nodeTag(cur) == .field_access and rev_len < max_member_chain_depth) {
-        const pair = tree.nodeData(cur).node_and_token;
-        const field_tok = pair[1];
-        if (tree.tokenTag(field_tok) != .identifier) return null;
-        rev[rev_len] = tree.tokenSlice(field_tok);
-        rev_len += 1;
-        cur = pair[0];
-    }
+    var alias_hops: usize = 0;
+    while (alias_hops <= max_import_hops) : (alias_hops += 1) {
+        while (tree.nodeTag(cur) == .field_access and rev_len < max_member_chain_depth) {
+            const pair = tree.nodeData(cur).node_and_token;
+            const field_tok = pair[1];
+            if (tree.tokenTag(field_tok) != .identifier) return null;
+            rev[rev_len] = tree.tokenSlice(field_tok);
+            rev_len += 1;
+            cur = pair[0];
+        }
+        if (tree.nodeTag(cur) == .field_access) return null;
 
-    if (extractImportFromExpr(tree, cur)) |imp| {
-        var out: ResolvedExprImport = .{ .import = imp, .len = rev_len };
-        for (0..rev_len) |i| out.members[i] = rev[rev_len - 1 - i];
-        return out;
-    }
-
-    if (tree.nodeTag(cur) == .identifier) {
-        const base_name = tree.tokenSlice(tree.nodeMainToken(cur));
-        const base_init = findBindingInitNode(tree, base_name, cursor_offset) orelse return null;
-        if (extractImportFromExpr(tree, base_init)) |imp| {
+        if (extractImportFromExpr(tree, cur)) |imp| {
             var out: ResolvedExprImport = .{ .import = imp, .len = rev_len };
             for (0..rev_len) |i| out.members[i] = rev[rev_len - 1 - i];
             return out;
         }
+
+        if (tree.nodeTag(cur) == .identifier and alias_hops < max_import_hops) {
+            const base_tok = tree.nodeMainToken(cur);
+            const base_name = tree.tokenSlice(base_tok);
+            cur = findBindingInitNode(tree, base_name, tree.tokenStart(base_tok)) orelse return null;
+            continue;
+        }
+        return null;
     }
     return null;
 }
@@ -9019,9 +9066,17 @@ fn treeImportsTarget(
 }
 
 /// Import classification of a `.member` access chain without performing disk I/O.
+///
+/// Both `.external` (`std`, `builtin`, or named `build.zig` modules) and `.relative`
+/// (`"./foo.zest"`, `"sub/helper.zig"`) preserve the full left-to-right member chain
+/// so `definitionAt` can follow them while `references`/`rename` still reject `.external`.
 const MemberChainImport = union(enum) {
     none,
-    external,
+    external: struct {
+        module_name: []const u8,
+        members: [max_member_chain_depth + 1][]const u8 = undefined,
+        len: usize = 0,
+    },
     relative: struct {
         rel_path: []const u8,
         members: [max_member_chain_depth + 1][]const u8 = undefined,
@@ -9029,47 +9084,53 @@ const MemberChainImport = union(enum) {
     },
 };
 
+/// Packs an `ImportTarget` plus optional prefix/suffix member slices into a `MemberChainImport`.
+fn makeMemberChainImport(
+    imp: ImportTarget,
+    prefix: []const []const u8,
+    suffix: []const []const u8,
+) MemberChainImport {
+    const total = prefix.len + suffix.len;
+    switch (imp) {
+        .external => |m| {
+            var out: MemberChainImport = .{ .external = .{ .module_name = m, .len = 0 } };
+            if (total <= out.external.members.len) {
+                for (prefix, 0..) |seg, i| out.external.members[i] = seg;
+                for (suffix, 0..) |seg, i| out.external.members[prefix.len + i] = seg;
+                out.external.len = total;
+            }
+            return out;
+        },
+        .relative => |p| {
+            var out: MemberChainImport = .{ .relative = .{ .rel_path = p, .len = 0 } };
+            if (total <= out.relative.members.len) {
+                for (prefix, 0..) |seg, i| out.relative.members[i] = seg;
+                for (suffix, 0..) |seg, i| out.relative.members[prefix.len + i] = seg;
+                out.relative.len = total;
+            }
+            return out;
+        },
+    }
+}
+
 /// Resolves whether a member-access chain ending at `tok` is rooted at an external
-/// import (`std.debug.print`), a relative workspace import (`other_mod.greet`,
-/// `@import("foo.zest").Type.member`, or `AliasType.member`), or neither.
+/// import (`std.zest.SlotMap`, `my_lib.sumRange`), a relative workspace import
+/// (`other_mod.greet`, `@import("foo.zest").Type.member`, or `AliasType.member`),
+/// or neither.
 fn classifyMemberChainImport(tree: *const Ast, tok: Ast.TokenIndex) MemberChainImport {
     const chain = extractMemberAccessChain(tree, tok);
     if (chain.len == 0) return .none;
+    const suffix = chain.members[0..chain.len];
 
     switch (chain.base) {
-        .import => |imp| switch (imp) {
-            .external => return .external,
-            .relative => |p| {
-                var out: MemberChainImport = .{ .relative = .{ .rel_path = p, .len = chain.len } };
-                for (0..chain.len) |i| out.relative.members[i] = chain.members[i];
-                return out;
-            },
-        },
+        .import => |imp| return makeMemberChainImport(imp, &.{}, suffix),
         .ident => |base_name| {
             const init_node = findBindingInitNode(tree, base_name, tree.tokenStart(tok)) orelse return .none;
             if (extractImportFromExpr(tree, init_node)) |imp| {
-                switch (imp) {
-                    .external => return .external,
-                    .relative => |p| {
-                        var out: MemberChainImport = .{ .relative = .{ .rel_path = p, .len = chain.len } };
-                        for (0..chain.len) |i| out.relative.members[i] = chain.members[i];
-                        return out;
-                    },
-                }
+                return makeMemberChainImport(imp, &.{}, suffix);
             }
             if (resolveImportChainFromExpr(tree, init_node, tree.tokenStart(tok))) |alias_chain| {
-                switch (alias_chain.import) {
-                    .external => return .external,
-                    .relative => |p| {
-                        var out: MemberChainImport = .{ .relative = .{ .rel_path = p, .len = 0 } };
-                        if (alias_chain.len + chain.len <= out.relative.members.len) {
-                            for (0..alias_chain.len) |i| out.relative.members[i] = alias_chain.members[i];
-                            for (0..chain.len) |i| out.relative.members[alias_chain.len + i] = chain.members[i];
-                            out.relative.len = alias_chain.len + chain.len;
-                        }
-                        return out;
-                    },
-                }
+                return makeMemberChainImport(alias_chain.import, alias_chain.members[0..alias_chain.len], suffix);
             }
             return .none;
         },
@@ -9152,6 +9213,280 @@ pub fn findNearestBuildZigDir(gpa: Allocator, io: Io, start_dir: []const u8) All
 
     gpa.free(cur);
     return null;
+}
+
+/// Unquotes a single-line Zig string literal AST node, rejecting escapes or NUL bytes.
+fn unquoteStringLiteralNode(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+    if (tree.nodeTag(node) != .string_literal) return null;
+    const raw = tree.tokenSlice(tree.nodeMainToken(node));
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
+    const inner = raw[1 .. raw.len - 1];
+    if (inner.len == 0 or mem.indexOfScalar(u8, inner, 0) != null) return null;
+    if (mem.indexOfScalar(u8, inner, '\\') != null) return null;
+    return inner;
+}
+
+/// Returns the field value expression for `.field_name = <expr>` inside a struct init.
+fn structInitFieldValue(tree: *const Ast, si: Ast.full.StructInit, field_name: []const u8) ?Ast.Node.Index {
+    for (si.ast.fields) |field_expr| {
+        const val_first = tree.firstToken(field_expr);
+        if (val_first < 3) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        if (tree.tokenTag(val_first - 2) != .identifier) continue;
+        if (tree.tokenTag(val_first - 3) != .period) continue;
+        if (mem.eql(u8, tree.tokenSlice(val_first - 2), field_name)) {
+            return field_expr;
+        }
+    }
+    return null;
+}
+
+/// Extracts `<rel>` from a `b.path("<rel>")` call expression in `build.zig`.
+fn extractBPathLiteral(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, node) orelse return null;
+    if (call.ast.params.len != 1) return null;
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const method_tok = tree.nodeData(call.ast.fn_expr).node_and_token[1];
+    if (tree.tokenTag(method_tok) != .identifier) return null;
+    if (!mem.eql(u8, tree.tokenSlice(method_tok), "path")) return null;
+    return unquoteStringLiteralNode(tree, call.ast.params[0]);
+}
+
+/// Extracts `.root_source_file = b.path("<rel>")` from a module options struct literal.
+fn extractModuleRootFromStructInit(tree: *const Ast, opts_node: Ast.Node.Index) ?[]const u8 {
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, opts_node) orelse return null;
+    const root_expr = structInitFieldValue(tree, si, "root_source_file") orelse return null;
+    return extractBPathLiteral(tree, root_expr);
+}
+
+/// Extracts the relative root source path from `b.createModule(.{ ... })` or
+/// `b.addModule("<name>", .{ ... })`.
+fn extractModuleCallRoot(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, node) orelse return null;
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const method_tok = tree.nodeData(call.ast.fn_expr).node_and_token[1];
+    if (tree.tokenTag(method_tok) != .identifier) return null;
+    const method_name = tree.tokenSlice(method_tok);
+    if (mem.eql(u8, method_name, "createModule") and call.ast.params.len == 1) {
+        return extractModuleRootFromStructInit(tree, call.ast.params[0]);
+    }
+    if (mem.eql(u8, method_name, "addModule") and call.ast.params.len == 2) {
+        return extractModuleRootFromStructInit(tree, call.ast.params[1]);
+    }
+    return null;
+}
+
+/// Resolves a module expression to its relative `root_source_file` path via either
+/// an inline `createModule`/`addModule` call or a lexically scoped binding lookup
+/// (`const mod = ...`) anchored at the identifier's use site.
+///
+/// Why: a flat name->path map would let reused `const mod = ...` variables across
+/// blocks or helper functions clobber each other or leak bindings into `dep.module(...)`.
+fn extractModuleRootFromExpr(tree: *const Ast, expr_node: Ast.Node.Index) ?[]const u8 {
+    if (tree.nodeTag(expr_node) == .identifier) {
+        const main_tok = tree.nodeMainToken(expr_node);
+        const name = tree.tokenSlice(main_tok);
+        const init_node = findBindingInitNode(tree, name, tree.tokenStart(main_tok)) orelse return null;
+        return extractModuleCallRoot(tree, init_node);
+    }
+    return extractModuleCallRoot(tree, expr_node);
+}
+
+/// Parses a `build.zig` AST in-process (zero subprocesses and zero heap allocations)
+/// to extract the relative `root_source_file` path for a named module `module_name`.
+///
+/// Why/how: two linear passes over `tree.nodes` avoid recursive AST boilerplate and
+/// catch modules regardless of nesting inside `build()` or helper functions:
+/// - Pass 1 matches direct `b.addModule("<name>", .{ .root_source_file = b.path("<rel>") })`.
+/// - Pass 2 matches `<x>.addImport("<name>", mod)` and `.{ .name = "<name>", .module = mod }`,
+///   resolving identifier `mod` lexically at its use site via `findBindingInitNode`.
+fn findBuildZigModuleRelPath(tree: *const Ast, module_name: []const u8) ?[]const u8 {
+    if (module_name.len == 0 or mem.indexOfScalar(u8, module_name, 0) != null) return null;
+
+    var cbuf: [1]Ast.Node.Index = undefined;
+    var sbuf: [2]Ast.Node.Index = undefined;
+
+    // Pass 1: direct `addModule("<name>", .{ .root_source_file = b.path("<rel>") })`.
+    for (1..tree.nodes.len) |raw_idx| {
+        const node: Ast.Node.Index = @enumFromInt(raw_idx);
+        const call = tree.fullCall(&cbuf, node) orelse continue;
+        if (call.ast.params.len != 2) continue;
+        if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+        const method_tok = tree.nodeData(call.ast.fn_expr).node_and_token[1];
+        if (tree.tokenTag(method_tok) != .identifier) continue;
+        if (!mem.eql(u8, tree.tokenSlice(method_tok), "addModule")) continue;
+        const name = unquoteStringLiteralNode(tree, call.ast.params[0]) orelse continue;
+        if (mem.eql(u8, name, module_name)) {
+            if (extractModuleRootFromStructInit(tree, call.ast.params[1])) |rel| return rel;
+        }
+    }
+
+    // Pass 2: `addImport("<name>", mod)` and `.{ .name = "<name>", .module = mod }`.
+    for (1..tree.nodes.len) |raw_idx| {
+        const node: Ast.Node.Index = @enumFromInt(raw_idx);
+        if (tree.fullCall(&cbuf, node)) |call| {
+            if (call.ast.params.len != 2) continue;
+            if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+            const method_tok = tree.nodeData(call.ast.fn_expr).node_and_token[1];
+            if (tree.tokenTag(method_tok) != .identifier) continue;
+            if (!mem.eql(u8, tree.tokenSlice(method_tok), "addImport")) continue;
+            const name = unquoteStringLiteralNode(tree, call.ast.params[0]) orelse continue;
+            if (!mem.eql(u8, name, module_name)) continue;
+            if (extractModuleRootFromExpr(tree, call.ast.params[1])) |rel| return rel;
+            continue;
+        }
+        if (tree.fullStructInit(&sbuf, node)) |si| {
+            const name_expr = structInitFieldValue(tree, si, "name") orelse continue;
+            const name = unquoteStringLiteralNode(tree, name_expr) orelse continue;
+            if (!mem.eql(u8, name, module_name)) continue;
+            const mod_expr = structInitFieldValue(tree, si, "module") orelse continue;
+            if (extractModuleRootFromExpr(tree, mod_expr)) |rel| return rel;
+        }
+    }
+
+    return null;
+}
+
+/// Maximum number of external `build.zig` module dependencies forwarded to `zest check`
+/// via `--dep <name> -M<name>=<path>` for a single checked file.
+const max_check_module_deps: usize = 32;
+
+/// Resolved named `build.zig` module dependency passed to `zest check`.
+const CheckModuleDep = struct {
+    name: []const u8,
+    abs_path: []u8,
+};
+
+/// Scans `source` with `std.zig.Tokenizer` to collect deduplicated external module
+/// names referenced via `@import("<name>")` (excluding relative `.zig`/`.zest` paths
+/// and compiler-provided `"std"`, `"builtin"`, `"root"`), capped at `max_check_module_deps`.
+///
+/// Why/how: using the Zig tokenizer avoids false positives inside comments or string
+/// literals, works even when the buffer has syntax errors mid-edit, and rejects names
+/// containing `=`, `:`, NUL, or whitespace so `-M<name>=<path>` arguments stay unambiguous.
+fn collectExternalImportNames(gpa: Allocator, source: [:0]const u8) Allocator.Error![][]const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer names.deinit(gpa);
+
+    var tok = std.zig.Tokenizer.init(source);
+    var stage: u8 = 0; // 0: start, 1: '@import', 2: '(', 3: string literal
+    var pending_name: []const u8 = "";
+
+    while (names.items.len < max_check_module_deps) {
+        const t = tok.next();
+        if (t.tag == .eof) break;
+        switch (stage) {
+            0 => if (t.tag == .builtin and mem.eql(u8, source[t.loc.start..t.loc.end], "@import")) {
+                stage = 1;
+            },
+            1 => {
+                stage = if (t.tag == .l_paren) 2 else if (t.tag == .builtin and mem.eql(u8, source[t.loc.start..t.loc.end], "@import")) 1 else 0;
+            },
+            2 => {
+                if (t.tag == .string_literal) {
+                    const raw = source[t.loc.start..t.loc.end];
+                    if (classifyImportStringLiteral(raw)) |imp| {
+                        switch (imp) {
+                            .external => |mod_name| {
+                                pending_name = mod_name;
+                                stage = 3;
+                            },
+                            .relative => stage = 0,
+                        }
+                    } else {
+                        stage = 0;
+                    }
+                } else {
+                    stage = 0;
+                }
+            },
+            3 => {
+                if (t.tag == .r_paren) {
+                    if (!mem.eql(u8, pending_name, "std") and
+                        !mem.eql(u8, pending_name, "builtin") and
+                        !mem.eql(u8, pending_name, "root") and
+                        isSafeCheckModuleName(pending_name))
+                    {
+                        var dup = false;
+                        for (names.items) |existing| {
+                            if (mem.eql(u8, existing, pending_name)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try names.append(gpa, pending_name);
+                    }
+                }
+                stage = if (t.tag == .builtin and mem.eql(u8, source[t.loc.start..t.loc.end], "@import")) 1 else 0;
+            },
+            else => stage = 0,
+        }
+    }
+
+    return try names.toOwnedSlice(gpa);
+}
+
+/// Rejects module names containing characters that would corrupt `-M<name>=<path>` CLI syntax.
+fn isSafeCheckModuleName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (c == 0 or c == '=' or c == ':' or std.ascii.isWhitespace(c)) return false;
+    }
+    return true;
+}
+
+/// Builds the `argv` slice for `zest check --error-format=json`, adding
+/// `--dep <mod> -Mroot=<target_path> -M<mod>=<abs_mod_path>` whenever one or
+/// more named `build.zig` modules resolve for the checked file.
+///
+/// Why/how: without explicit `-M` mappings, `zest check` compiles the file in
+/// isolation and emits false `no module named '...'` diagnostics on `zest init --zest`
+/// projects where `src/main.zest` imports sibling modules from `build.zig`. Formatted
+/// `-M...=` strings are appended to `owned_args` for deterministic caller cleanup.
+fn buildCheckArgv(
+    gpa: Allocator,
+    exe: []const u8,
+    pass_fzest: bool,
+    zig_cache_dir: []const u8,
+    target_path: []const u8,
+    deps: []const CheckModuleDep,
+    owned_args: *std.ArrayList([]u8),
+) Allocator.Error![][]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(gpa);
+
+    try argv.appendSlice(gpa, &.{ exe, "check", "--error-format=json" });
+    if (pass_fzest) try argv.append(gpa, "-fzest");
+    try argv.appendSlice(gpa, &.{ "--cache-dir", zig_cache_dir });
+
+    if (deps.len == 0) {
+        try argv.append(gpa, target_path);
+        return try argv.toOwnedSlice(gpa);
+    }
+
+    for (deps) |dep| {
+        try argv.appendSlice(gpa, &.{ "--dep", dep.name });
+    }
+    const root_arg = try std.fmt.allocPrint(gpa, "-Mroot={s}", .{target_path});
+    owned_args.append(gpa, root_arg) catch |err| {
+        gpa.free(root_arg);
+        return err;
+    };
+    try argv.append(gpa, root_arg);
+
+    for (deps) |dep| {
+        const mod_arg = try std.fmt.allocPrint(gpa, "-M{s}={s}", .{ dep.name, dep.abs_path });
+        owned_args.append(gpa, mod_arg) catch |err| {
+            gpa.free(mod_arg);
+            return err;
+        };
+        try argv.append(gpa, mod_arg);
+    }
+
+    return try argv.toOwnedSlice(gpa);
 }
 
 /// Performs a bounded 64 KiB read of `<build_dir>/build.zig` and scans it with
@@ -12806,13 +13141,266 @@ pub const Server = struct {
         try writeMessage(writer, buf.written());
     }
 
+    /// Returns the canonical path (as a plain `[]u8`, since `realPathFileAlloc`
+    /// allocates `[:0]u8`) if `candidate` exists on disk as a regular file.
+    fn resolveRegularFileCanonical(self: *Server, candidate: []const u8) Allocator.Error!?[]u8 {
+        const canon_z = Io.Dir.cwd().realPathFileAlloc(self.io, candidate, self.gpa) catch return null;
+        defer self.gpa.free(canon_z);
+
+        var file = Io.Dir.cwd().openFile(self.io, canon_z, .{}) catch return null;
+        defer file.close(self.io);
+
+        const st = file.stat(self.io) catch return null;
+        if (st.kind != .file) return null;
+        return try self.gpa.dupe(u8, canon_z);
+    }
+
+    /// Resolves the canonical filesystem path to `std/std.zig` for Go-to-Definition.
+    ///
+    /// Lookup order (first existing regular file wins):
+    /// 1. `ZIG_LIB_DIR` in `self.options.environ_map` -> `<dir>/std/std.zig`
+    /// 2. `<exe_dir>/../lib/zig/std/std.zig` (release tarball / `zest-out` layout)
+    /// 3. `<exe_dir>/../lib/std/std.zig` (source-tree layout)
+    /// 4. `<self.workspace_root_path>/lib/std/std.zig`
+    pub fn resolveStdRootPath(self: *Server) Allocator.Error!?[]u8 {
+        if (self.options.environ_map) |env| {
+            if (env.get("ZIG_LIB_DIR")) |lib_dir| {
+                if (lib_dir.len > 0) {
+                    const cand = try fs.path.join(self.gpa, &.{ lib_dir, "std", "std.zig" });
+                    defer self.gpa.free(cand);
+                    if (try self.resolveRegularFileCanonical(cand)) |canon| return canon;
+                }
+            }
+        }
+
+        if (self.options.self_exe_path) |exe_path| {
+            if (fs.path.dirname(exe_path)) |exe_dir| {
+                const layouts = [_][]const []const u8{
+                    &.{ exe_dir, "..", "lib", "zig", "std", "std.zig" },
+                    &.{ exe_dir, "..", "lib", "std", "std.zig" },
+                };
+                for (layouts) |parts| {
+                    const cand = try fs.path.join(self.gpa, parts);
+                    defer self.gpa.free(cand);
+                    if (try self.resolveRegularFileCanonical(cand)) |canon| return canon;
+                }
+            }
+        }
+
+        if (self.workspace_root_path) |ws_root| {
+            const cand = try fs.path.join(self.gpa, &.{ ws_root, "lib", "std", "std.zig" });
+            defer self.gpa.free(cand);
+            if (try self.resolveRegularFileCanonical(cand)) |canon| return canon;
+        }
+
+        return null;
+    }
+
+    /// Canonical module root path paired with the `build.zig` directory that owns it
+    /// so transitive relative imports (including `../` within the package) stay contained.
+    const ResolvedBuildZigModule = struct {
+        module_path: []u8,
+        build_dir: []u8,
+
+        fn deinit(self: ResolvedBuildZigModule, gpa: Allocator) void {
+            gpa.free(self.module_path);
+            gpa.free(self.build_dir);
+        }
+    };
+
+    /// Resolves a named module declared in the nearest ancestor `build.zig` relative
+    /// to `from_uri`, enforcing strict containment inside that `build.zig` directory,
+    /// regular-file verification, and the `max_imported_file_bytes` read cap.
+    fn resolveBuildZigModule(
+        self: *Server,
+        from_uri: []const u8,
+        module_name: []const u8,
+    ) Allocator.Error!?ResolvedBuildZigModule {
+        if (module_name.len == 0 or mem.indexOfScalar(u8, module_name, 0) != null) return null;
+
+        const from_path = (try uriToPath(self.gpa, from_uri)) orelse return null;
+        defer self.gpa.free(from_path);
+        const from_dir = fs.path.dirname(from_path) orelse return null;
+
+        const build_dir = (try findNearestBuildZigDir(self.gpa, self.io, from_dir)) orelse return null;
+        defer self.gpa.free(build_dir);
+
+        const build_zig_path = try fs.path.join(self.gpa, &.{ build_dir, "build.zig" });
+        defer self.gpa.free(build_zig_path);
+
+        var build_file = Io.Dir.cwd().openFile(self.io, build_zig_path, .{}) catch return null;
+        defer build_file.close(self.io);
+
+        const build_src = (try readOpenFileSentinel(self.gpa, self.io, build_file)) orelse return null;
+        defer self.gpa.free(build_src);
+
+        var build_tree = try Ast.parse(self.gpa, build_src, .{ .mode = .zig, .is_zest = false });
+        defer build_tree.deinit(self.gpa);
+
+        const rel = findBuildZigModuleRelPath(&build_tree, module_name) orelse return null;
+        if (rel.len == 0 or mem.indexOfScalar(u8, rel, 0) != null) return null;
+        if (fs.path.isAbsolute(rel)) return null;
+        if (!mem.endsWith(u8, rel, ".zest") and !mem.endsWith(u8, rel, ".zig")) return null;
+
+        const resolved_path = try fs.path.resolve(self.gpa, &.{ build_dir, rel });
+        defer self.gpa.free(resolved_path);
+
+        const canon_root_z = Io.Dir.cwd().realPathFileAlloc(self.io, build_dir, self.gpa) catch return null;
+        defer self.gpa.free(canon_root_z);
+
+        const canon_target = (try self.resolveRegularFileCanonical(resolved_path)) orelse return null;
+        errdefer self.gpa.free(canon_target);
+
+        if (!isPathStrictlyInsideRoot(canon_target, canon_root_z)) {
+            self.gpa.free(canon_target);
+            return null;
+        }
+
+        return .{
+            .module_path = canon_target,
+            .build_dir = try self.gpa.dupe(u8, canon_root_z),
+        };
+    }
+
+    /// Resolves the canonical filesystem path for a named module declared in the
+    /// nearest ancestor `build.zig` relative to `from_uri`.
+    pub fn resolveBuildZigModulePath(
+        self: *Server,
+        from_uri: []const u8,
+        module_name: []const u8,
+    ) Allocator.Error!?[]u8 {
+        const mod = (try self.resolveBuildZigModule(from_uri, module_name)) orelse return null;
+        self.gpa.free(mod.build_dir);
+        return mod.module_path;
+    }
+
+    /// Returns true when `canon_target` lies strictly inside `canon_root` along a
+    /// `/` or `\` separator boundary (never equal to `canon_root`, never matching empty root).
+    fn isPathStrictlyInsideRoot(canon_target: []const u8, canon_root: []const u8) bool {
+        if (canon_root.len == 0) return false;
+        if (!isPathWithinOrEqual(canon_target, canon_root)) return false;
+        const clean_target = mem.trimEnd(u8, canon_target, "/\\");
+        const clean_root = mem.trimEnd(u8, canon_root, "/\\");
+        return clean_target.len > clean_root.len;
+    }
+
+    /// Looks up an already-open in-memory document matching `abs_path` (exact URI or normalized path).
+    fn findOpenDocumentByPath(self: *Server, abs_path: []const u8, candidate_uri: []const u8) Allocator.Error!?LoadedDocument {
+        if (self.documents.getEntry(candidate_uri)) |entry| {
+            return .{
+                .uri = entry.key_ptr.*,
+                .source = entry.value_ptr.source,
+                .owns_uri = false,
+                .owns_source = false,
+            };
+        }
+
+        var doc_it = self.documents.iterator();
+        while (doc_it.next()) |entry| {
+            const open_path = (try uriToPath(self.gpa, entry.key_ptr.*)) orelse continue;
+            defer self.gpa.free(open_path);
+            const norm_open = try fs.path.resolve(self.gpa, &.{open_path});
+            defer self.gpa.free(norm_open);
+            if (mem.eql(u8, norm_open, abs_path)) {
+                return .{
+                    .uri = entry.key_ptr.*,
+                    .source = entry.value_ptr.source,
+                    .owns_uri = false,
+                    .owns_source = false,
+                };
+            }
+        }
+        return null;
+    }
+
+    /// Loads an external module (`"std"` or a named `build.zig` module) along with its
+    /// canonical containment root directory for safe transitive relative imports.
+    const ResolvedExternalImport = struct {
+        doc: LoadedDocument,
+        root_dir: []u8,
+
+        fn deinit(self: ResolvedExternalImport, gpa: Allocator) void {
+            self.doc.deinit(gpa);
+            gpa.free(self.root_dir);
+        }
+    };
+
+    /// Resolves and loads an external module (`"std"` or a named `build.zig` module)
+    /// along with its canonical containment root directory.
+    ///
+    /// Why/how: `"std"` always resolves via `resolveStdRootPath` before consulting
+    /// `build.zig` so projects cannot shadow the standard library. Open in-memory
+    /// `Server.documents` buffers take precedence over disk so unsaved edits are seen
+    /// immediately; disk fallback uses `readOpenFileSentinel` (capped at
+    /// `max_imported_file_bytes`). The returned `root_dir` scopes transitive relative
+    /// imports (including `../` within `std` or the module's package) safely.
+    fn loadExternalImport(
+        self: *Server,
+        from_uri: []const u8,
+        module_name: []const u8,
+    ) Allocator.Error!?ResolvedExternalImport {
+        var target_path: []u8 = undefined;
+        var root_dir: []u8 = undefined;
+
+        if (mem.eql(u8, module_name, "std")) {
+            target_path = (try self.resolveStdRootPath()) orelse return null;
+            errdefer self.gpa.free(target_path);
+            const dir = fs.path.dirname(target_path) orelse {
+                self.gpa.free(target_path);
+                return null;
+            };
+            root_dir = try self.gpa.dupe(u8, dir);
+        } else {
+            const mod = (try self.resolveBuildZigModule(from_uri, module_name)) orelse return null;
+            target_path = mod.module_path;
+            root_dir = mod.build_dir;
+        }
+        defer self.gpa.free(target_path);
+        errdefer self.gpa.free(root_dir);
+
+        const candidate_uri = try pathToUri(self.gpa, target_path);
+        var keep_uri = false;
+        defer if (!keep_uri) self.gpa.free(candidate_uri);
+
+        if (try self.findOpenDocumentByPath(target_path, candidate_uri)) |open_doc| {
+            return .{ .doc = open_doc, .root_dir = root_dir };
+        }
+
+        var file = Io.Dir.cwd().openFile(self.io, target_path, .{}) catch {
+            self.gpa.free(root_dir);
+            return null;
+        };
+        defer file.close(self.io);
+
+        const src_z = (try readOpenFileSentinel(self.gpa, self.io, file)) orelse {
+            self.gpa.free(root_dir);
+            return null;
+        };
+        keep_uri = true;
+        return .{
+            .doc = .{
+                .uri = candidate_uri,
+                .source = src_z,
+                .owns_uri = true,
+                .owns_source = true,
+            },
+            .root_dir = root_dir,
+        };
+    }
+
     /// Loads an imported relative `.zest`/`.zig` file resolved against `from_uri`.
     ///
     /// Why/how: checks open in-memory `Server.documents` first so unsaved edits take
     /// precedence and virtual in-memory buffers work without filesystem writes; falls
-    /// back to disk with canonical workspace-root containment (`build.zig` ancestor or
-    /// document directory), regular-file verification, and a 4 MiB read cap.
-    fn loadRelativeImport(self: *Server, from_uri: []const u8, rel_path: []const u8) Allocator.Error!?LoadedDocument {
+    /// back to disk with canonical workspace-root containment (`containment_root`,
+    /// `build.zig` ancestor, or document directory), regular-file verification, and
+    /// a 4 MiB read cap (`max_imported_file_bytes`).
+    fn loadRelativeImportFromRoot(
+        self: *Server,
+        from_uri: []const u8,
+        rel_path: []const u8,
+        containment_root: ?[]const u8,
+    ) Allocator.Error!?LoadedDocument {
         if (rel_path.len == 0 or mem.indexOfScalar(u8, rel_path, 0) != null) return null;
         if (fs.path.isAbsolute(rel_path)) return null;
         if (!mem.endsWith(u8, rel_path, ".zest") and !mem.endsWith(u8, rel_path, ".zig")) return null;
@@ -12829,33 +13417,15 @@ pub const Server = struct {
         var keep_candidate_uri = false;
         defer if (!keep_candidate_uri) self.gpa.free(candidate_uri);
 
-        if (self.documents.getEntry(candidate_uri)) |entry| {
-            return .{
-                .uri = entry.key_ptr.*,
-                .source = entry.value_ptr.source,
-                .owns_uri = false,
-                .owns_source = false,
-            };
+        if (try self.findOpenDocumentByPath(resolved_path, candidate_uri)) |open_doc| {
+            return open_doc;
         }
 
-        var doc_it = self.documents.iterator();
-        while (doc_it.next()) |entry| {
-            const open_path = (try uriToPath(self.gpa, entry.key_ptr.*)) orelse continue;
-            defer self.gpa.free(open_path);
-            const norm_open = try fs.path.resolve(self.gpa, &.{open_path});
-            defer self.gpa.free(norm_open);
-            if (mem.eql(u8, norm_open, resolved_path)) {
-                return .{
-                    .uri = entry.key_ptr.*,
-                    .source = entry.value_ptr.source,
-                    .owns_uri = false,
-                    .owns_source = false,
-                };
-            }
-        }
-
-        // 2. Fall back to disk with strict workspace containment and 4 MiB read bound.
-        const root_dir = (try findNearestBuildZigDir(self.gpa, self.io, from_dir)) orelse try self.gpa.dupe(u8, from_dir);
+        // 2. Fall back to disk with strict containment and 4 MiB read bound.
+        const root_dir = if (containment_root) |cr|
+            try self.gpa.dupe(u8, cr)
+        else
+            (try findNearestBuildZigDir(self.gpa, self.io, from_dir)) orelse try self.gpa.dupe(u8, from_dir);
         defer self.gpa.free(root_dir);
 
         const canon_root = Io.Dir.cwd().realPathFileAlloc(self.io, root_dir, self.gpa) catch return null;
@@ -12864,9 +13434,7 @@ pub const Server = struct {
         const canon_target = Io.Dir.cwd().realPathFileAlloc(self.io, resolved_path, self.gpa) catch return null;
         defer self.gpa.free(canon_target);
 
-        if (!mem.startsWith(u8, canon_target, canon_root)) return null;
-        if (canon_target.len <= canon_root.len) return null;
-        if (canon_root[canon_root.len - 1] != fs.path.sep and canon_target[canon_root.len] != fs.path.sep) return null;
+        if (!isPathStrictlyInsideRoot(canon_target, canon_root)) return null;
 
         var file = Io.Dir.cwd().openFile(self.io, canon_target, .{}) catch return null;
         defer file.close(self.io);
@@ -12879,6 +13447,10 @@ pub const Server = struct {
             .owns_uri = true,
             .owns_source = true,
         };
+    }
+
+    fn loadRelativeImport(self: *Server, from_uri: []const u8, rel_path: []const u8) Allocator.Error!?LoadedDocument {
+        return self.loadRelativeImportFromRoot(from_uri, rel_path, null);
     }
 
     /// Loads a document by `uri`, preferring `Server.documents` and falling back to a
@@ -12962,10 +13534,196 @@ pub const Server = struct {
         } };
     }
 
+    /// Follows an `@import(...)` target (relative, `std`, or named `build.zig` module)
+    /// and member chain across transitive `pub const X = @import(...)` re-exports up to
+    /// `max_import_hops` hops.
+    ///
+    /// Why/how: real stdlib definitions like `std.zest.SlotMap` traverse multiple
+    /// re-export files (`std.zig -> zest.zig -> zest/slot_map_arena.zig`). An arena holds
+    /// copied `(uri, members)` visited states so cycles (e.g. `a.Ping <-> b.Pong`) stop
+    /// immediately and all intermediate buffers are released cleanly on every return path.
+    fn resolveImportChainWithHops(
+        self: *Server,
+        from_uri: []const u8,
+        initial_import: ImportTarget,
+        initial_members: []const []const u8,
+    ) Allocator.Error!?Location {
+        var hop_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer hop_arena.deinit();
+        const aa = hop_arena.allocator();
+
+        const VisitedState = struct {
+            uri: []const u8,
+            members: []const []const u8,
+
+            fn eql(self_v: @This(), uri: []const u8, members: []const []const u8) bool {
+                if (!mem.eql(u8, self_v.uri, uri)) return false;
+                if (self_v.members.len != members.len) return false;
+                for (self_v.members, members) |a, b| {
+                    if (!mem.eql(u8, a, b)) return false;
+                }
+                return true;
+            }
+        };
+
+        var cur_doc: LoadedDocument = undefined;
+        var cur_root_dir: ?[]u8 = null;
+        defer if (cur_root_dir) |rd| self.gpa.free(rd);
+
+        switch (initial_import) {
+            .relative => |rel_path| {
+                cur_doc = (try self.loadRelativeImport(from_uri, rel_path)) orelse return null;
+            },
+            .external => |mod_name| {
+                const ext = (try self.loadExternalImport(from_uri, mod_name)) orelse return null;
+                cur_doc = ext.doc;
+                cur_root_dir = ext.root_dir;
+            },
+        }
+        defer cur_doc.deinit(self.gpa);
+
+        var cur_members: []const []const u8 = try aa.dupe([]const u8, initial_members);
+        for (initial_members, 0..) |m, i| {
+            @constCast(cur_members)[i] = try aa.dupe(u8, m);
+        }
+
+        var visited: std.ArrayList(VisitedState) = .empty;
+        var hop: usize = 0;
+        while (hop <= max_import_hops) : (hop += 1) {
+            if (cur_members.len == 0) {
+                return .{
+                    .uri = try self.gpa.dupe(u8, cur_doc.uri),
+                    .range = .{
+                        .start = .{ .line = 0, .character = 0 },
+                        .end = .{ .line = 0, .character = 0 },
+                    },
+                };
+            }
+
+            for (visited.items) |prev| {
+                if (prev.eql(cur_doc.uri, cur_members)) return null;
+            }
+            try visited.append(aa, .{
+                .uri = try aa.dupe(u8, cur_doc.uri),
+                .members = cur_members,
+            });
+
+            var target_tree = try Ast.parse(self.gpa, cur_doc.source, .{
+                .mode = .zig,
+                .is_zest = isZestPath(cur_doc.uri),
+            });
+            defer target_tree.deinit(self.gpa);
+
+            const StepOutcome = union(enum) {
+                not_found,
+                found: Range,
+                reexport: struct {
+                    import: ImportTarget,
+                    members: []const []const u8,
+                },
+            };
+
+            var step: StepOutcome = .not_found;
+            var current_decls = target_tree.rootDecls();
+            var idx: usize = 0;
+            while (idx < cur_members.len) {
+                const seg = cur_members[idx];
+                var matched_var_decl = false;
+                var descended = false;
+                for (current_decls) |decl| {
+                    const vd = target_tree.fullVarDecl(decl) orelse continue;
+                    const name_tok = vd.ast.mut_token + 1;
+                    if (name_tok >= target_tree.tokens.len or target_tree.tokenTag(name_tok) != .identifier) continue;
+                    if (!mem.eql(u8, target_tree.tokenSlice(name_tok), seg)) continue;
+                    matched_var_decl = true;
+
+                    if (vd.ast.init_node.unwrap()) |init_node| {
+                        if (resolveImportChainFromExpr(&target_tree, init_node, target_tree.tokenStart(name_tok))) |imp_chain| {
+                            const tail = cur_members[idx + 1 ..];
+                            const next_len = imp_chain.len + tail.len;
+                            const next_members = try aa.alloc([]const u8, next_len);
+                            for (0..imp_chain.len) |j| next_members[j] = try aa.dupe(u8, imp_chain.members[j]);
+                            for (tail, 0..) |t, j| next_members[imp_chain.len + j] = t;
+
+                            const next_imp: ImportTarget = switch (imp_chain.import) {
+                                .relative => |p| .{ .relative = try aa.dupe(u8, p) },
+                                .external => |m| .{ .external = try aa.dupe(u8, m) },
+                            };
+                            step = .{ .reexport = .{ .import = next_imp, .members = next_members } };
+                            break;
+                        }
+                        if (idx + 1 < cur_members.len) {
+                            var cbuf: [2]Ast.Node.Index = undefined;
+                            if (target_tree.fullContainerDecl(&cbuf, init_node)) |cdecl| {
+                                current_decls = cdecl.ast.members;
+                                idx += 1;
+                                descended = true;
+                                break;
+                            }
+                            break;
+                        }
+                    } else if (idx + 1 < cur_members.len) {
+                        break;
+                    }
+
+                    if (idx + 1 == cur_members.len) {
+                        step = .{ .found = tokenRange(&target_tree, name_tok) };
+                    }
+                    break;
+                }
+
+                switch (step) {
+                    .found, .reexport => break,
+                    .not_found => {},
+                }
+                if (matched_var_decl) {
+                    if (descended) continue;
+                    break;
+                }
+                if (idx + 1 == cur_members.len) {
+                    if (resolveInDeclList(&target_tree, current_decls, seg)) |found| {
+                        step = .{ .found = tokenRange(&target_tree, found.name_token) };
+                    }
+                }
+                break;
+            }
+
+            switch (step) {
+                .not_found => return null,
+                .found => |range| return .{
+                    .uri = try self.gpa.dupe(u8, cur_doc.uri),
+                    .range = range,
+                },
+                .reexport => |re| {
+                    if (hop >= max_import_hops) return null;
+                    switch (re.import) {
+                        .relative => |rel_path| {
+                            const next_doc = (try self.loadRelativeImportFromRoot(cur_doc.uri, rel_path, cur_root_dir)) orelse return null;
+                            cur_doc.deinit(self.gpa);
+                            cur_doc = next_doc;
+                        },
+                        .external => |mod_name| {
+                            const ext = (try self.loadExternalImport(cur_doc.uri, mod_name)) orelse return null;
+                            cur_doc.deinit(self.gpa);
+                            cur_doc = ext.doc;
+                            if (cur_root_dir) |old_rd| self.gpa.free(old_rd);
+                            cur_root_dir = ext.root_dir;
+                        },
+                    }
+                    cur_members = re.members;
+                },
+            }
+        }
+
+        return null;
+    }
+
     /// Resolves `textDocument/definition` at `(uri, pos)`, supporting:
-    /// - Jumping from `@import("foo.zest")` string literals directly to line 0, col 0
-    /// - Cross-file `mod.symbol`, `mod.Container.member`, and inline `@import("...").symbol`
-    /// - Following `const alias = mod.symbol;` and `const alias = @import("...").symbol;`
+    /// - Jumping from `@import("foo.zest")`, `@import("std")`, and named `build.zig`
+    ///   module string literals directly to line 0, col 0
+    /// - Cross-file `mod.symbol`, `std.zest.SlotMap`, `mod.Container.member`, and inline
+    ///   `@import("...").symbol`, following transitive re-exports up to `max_import_hops`
+    /// - Following `const alias = mod.symbol;` and `const alias = std.zest.OwnedSlice;`
     /// - Same-file `Container.member` chains (`B.x` vs `A.x`), locals, parameters,
     ///   container/interface members, and top-level decls
     pub fn definitionAt(self: *Server, uri: []const u8, pos: Position) Allocator.Error!?Location {
@@ -12978,10 +13736,20 @@ pub const Server = struct {
 
         const offset = positionToByteOffset(doc.source, pos);
 
-        // 1. Cursor on `@import("foo.zest")` string literal -> jump to target file (0, 0).
+        // 1. Cursor on `@import("...")` string literal -> jump to target file (0, 0).
         if (findImportStringAt(&tree, offset)) |imp| {
             switch (imp) {
-                .external => return null,
+                .external => |mod_name| {
+                    const ext = (try self.loadExternalImport(uri, mod_name)) orelse return null;
+                    defer ext.deinit(self.gpa);
+                    return .{
+                        .uri = try self.gpa.dupe(u8, ext.doc.uri),
+                        .range = .{
+                            .start = .{ .line = 0, .character = 0 },
+                            .end = .{ .line = 0, .character = 0 },
+                        },
+                    };
+                },
                 .relative => |rel_path| {
                     const loaded = (try self.loadRelativeImport(uri, rel_path)) orelse return null;
                     defer loaded.deinit(self.gpa);
@@ -13000,12 +13768,18 @@ pub const Server = struct {
         const ident = tree.tokenSlice(tok);
         const member_access = tok > 0 and tree.tokenTag(tok - 1) == .period;
 
-        // 2. Cross-file and named same-file member access (`mod.symbol`, `B.x`, `b.x`).
+        // 2. Cross-file and named same-file member access (`mod.symbol`, `std.zest.SlotMap`, `B.x`, `b.x`).
         if (member_access) {
-            switch (try self.resolveCrossFileMemberChain(uri, &tree, tok)) {
-                .found => |hit| return .{ .uri = hit.uri, .range = hit.range },
-                .external, .unresolved_import => return null,
-                .not_cross_file => {},
+            switch (classifyMemberChainImport(&tree, tok)) {
+                .relative => |rel| {
+                    if (rel.len == 0) return null;
+                    return try self.resolveImportChainWithHops(uri, .{ .relative = rel.rel_path }, rel.members[0..rel.len]);
+                },
+                .external => |ext| {
+                    if (ext.len == 0) return null;
+                    return try self.resolveImportChainWithHops(uri, .{ .external = ext.module_name }, ext.members[0..ext.len]);
+                },
+                .none => {},
             }
             switch (resolveSameFileMemberChain(&tree, tok)) {
                 .found => |cm| return .{
@@ -13016,24 +13790,13 @@ pub const Server = struct {
                 .unresolved_base => {},
             }
         } else {
-            // 3. Follow `const alias = mod.symbol;` or `const alias = @import("...").symbol;`
-            //    into the imported file when `alias` is bound to an imported symbol.
+            // 3. Follow `const alias = mod.symbol;` or `const alias = std.zest.OwnedSlice;`
+            //    into the target file (including transitive re-exports).
             if (findBindingInitNode(&tree, ident, offset)) |init_node| {
                 if (resolveImportChainFromExpr(&tree, init_node, offset)) |imp_chain| {
-                    if (imp_chain.len > 0 and imp_chain.import == .relative) {
-                        if (try self.loadRelativeImport(uri, imp_chain.import.relative)) |loaded| {
-                            defer loaded.deinit(self.gpa);
-                            var target_tree = try Ast.parse(self.gpa, loaded.source, .{
-                                .mode = .zig,
-                                .is_zest = isZestPath(loaded.uri),
-                            });
-                            defer target_tree.deinit(self.gpa);
-                            if (resolveMemberChainInTree(&target_tree, imp_chain.members[0..imp_chain.len])) |match| {
-                                return .{
-                                    .uri = try self.gpa.dupe(u8, loaded.uri),
-                                    .range = tokenRange(&target_tree, match.decl.name_token),
-                                };
-                            }
+                    if (imp_chain.len > 0) {
+                        if (try self.resolveImportChainWithHops(uri, imp_chain.import, imp_chain.members[0..imp_chain.len])) |loc| {
+                            return loc;
                         }
                     }
                 }
@@ -14946,27 +15709,48 @@ pub const Server = struct {
             try f.writeStreamingAll(self.io, source);
         }
 
-        var argv_buf: [7][]const u8 = undefined;
-        var argc: usize = 0;
-        argv_buf[argc] = exe;
-        argc += 1;
-        argv_buf[argc] = "check";
-        argc += 1;
-        argv_buf[argc] = "--error-format=json";
-        argc += 1;
-        if (pass_fzest) {
-            argv_buf[argc] = "-fzest";
-            argc += 1;
+        var deps: std.ArrayList(CheckModuleDep) = .empty;
+        defer {
+            for (deps.items) |dep| self.gpa.free(dep.abs_path);
+            deps.deinit(self.gpa);
         }
-        argv_buf[argc] = "--cache-dir";
-        argc += 1;
-        argv_buf[argc] = zig_cache_dir;
-        argc += 1;
-        argv_buf[argc] = target_path;
-        argc += 1;
+        var ext_mod_names: [][]const u8 = &.{};
+        defer if (ext_mod_names.len > 0) self.gpa.free(ext_mod_names);
+
+        if (build_dir != null and file_path != null) {
+            ext_mod_names = try collectExternalImportNames(self.gpa, source);
+            for (ext_mod_names) |mod_name| {
+                const mod = (try self.resolveBuildZigModule(uri, mod_name)) orelse continue;
+                self.gpa.free(mod.build_dir);
+                deps.append(self.gpa, .{
+                    .name = mod_name,
+                    .abs_path = mod.module_path,
+                }) catch |err| {
+                    self.gpa.free(mod.module_path);
+                    return err;
+                };
+            }
+        }
+
+        var owned_args: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_args.items) |a| self.gpa.free(a);
+            owned_args.deinit(self.gpa);
+        }
+
+        const argv = try buildCheckArgv(
+            self.gpa,
+            exe,
+            pass_fzest,
+            zig_cache_dir,
+            target_path,
+            deps.items,
+            &owned_args,
+        );
+        defer self.gpa.free(argv);
 
         const result = process.run(self.gpa, self.io, .{
-            .argv = argv_buf[0..argc],
+            .argv = argv,
             .cwd = if (check_cwd) |c| .{ .path = c } else .inherit,
             .environ_map = self.options.environ_map,
         }) catch return &.{};
@@ -21492,4 +22276,666 @@ test "Server.isPathWithinOrEqual edge cases and workspaceSymbols dotdot escape" 
     defer freeWorkspaceSymbols(gpa, syms);
     try std.testing.expectEqual(@as(usize, 1), syms.len);
     try std.testing.expectEqualStrings("outsideDiskSym", syms[0].name);
+}
+
+test "parseCliArgs handles empty args, --stdio, help flags, and unknown args" {
+    try std.testing.expectEqual(CliAction.serve, parseCliArgs(&.{}));
+    try std.testing.expectEqual(CliAction.serve, parseCliArgs(&.{"--stdio"}));
+    try std.testing.expectEqual(CliAction.help, parseCliArgs(&.{"-h"}));
+    try std.testing.expectEqual(CliAction.help, parseCliArgs(&.{"--help"}));
+    try std.testing.expectEqual(CliAction.help, parseCliArgs(&.{ "--stdio", "--help" }));
+    try std.testing.expectEqual(CliAction.help, parseCliArgs(&.{ "--stdio", "-h" }));
+
+    const unknown = parseCliArgs(&.{"--unknown"});
+    switch (unknown) {
+        .unknown_arg => |arg| try std.testing.expectEqualStrings("--unknown", arg),
+        else => return error.TestExpectedEqual,
+    }
+    const unknown_after_stdio = parseCliArgs(&.{ "--stdio", "--bogus" });
+    switch (unknown_after_stdio) {
+        .unknown_arg => |arg| try std.testing.expectEqualStrings("--bogus", arg),
+        else => return error.TestExpectedEqual,
+    }
+}
+
+test "definition jumps into std, follows transitive std.zest re-exports, and rename rejects std symbols" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    // Ensure ZIG_LIB_DIR points at a real stdlib (falls back to repo-local `lib` when unset).
+    if (env_map.get("ZIG_LIB_DIR") == null) {
+        try env_map.put("ZIG_LIB_DIR", "lib");
+    }
+
+    var server = Server.init(gpa, io, .{
+        .environ_map = &env_map,
+    });
+    defer server.deinit();
+
+    const main_uri = "file:///virtual/std_def/main.zest";
+    const main_src =
+        \\const std = @import("std");
+        \\const z = std.zest;
+        \\const OwnedSlice = std.zest.OwnedSlice;
+        \\pub fn use() void {
+        \\    var m: std.zest.SlotMap(u32) = undefined;
+        \\    var h: z.SlotMap(u32) = undefined;
+        \\    var s: OwnedSlice(u8) = undefined;
+        \\    _ = m;
+        \\    _ = h;
+        \\    _ = s;
+        \\}
+        \\
+    ;
+    try server.putDocument(main_uri, main_src, 1);
+
+    // 1. Cursor on `@import("std")` string literal -> `.../std/std.zig` at (0, 0).
+    const def_std = (try server.definitionAt(main_uri, .{ .line = 0, .character = 22 })).?;
+    defer def_std.deinit(gpa);
+    try std.testing.expect(mem.endsWith(u8, def_std.uri, "/std/std.zig"));
+    try std.testing.expectEqual(Position{ .line = 0, .character = 0 }, def_std.range.start);
+
+    // 2. Cursor on `SlotMap` in `std.zest.SlotMap` -> `.../std/zest/slot_map_arena.zig`.
+    const def_slotmap = (try server.definitionAt(main_uri, .{ .line = 4, .character = 23 })).?;
+    defer def_slotmap.deinit(gpa);
+    try std.testing.expect(mem.endsWith(u8, def_slotmap.uri, "/std/zest/slot_map_arena.zig"));
+    const sm_doc = (try server.loadDocumentByUri(def_slotmap.uri)).?;
+    defer sm_doc.deinit(gpa);
+    const sm_start = positionToByteOffset(sm_doc.source, def_slotmap.range.start);
+    const sm_end = positionToByteOffset(sm_doc.source, def_slotmap.range.end);
+    try std.testing.expectEqualStrings("SlotMap", sm_doc.source[sm_start..sm_end]);
+
+    // 3. Cursor on `SlotMap` in `const z = std.zest; ... z.SlotMap` -> same target.
+    const def_z_slotmap = (try server.definitionAt(main_uri, .{ .line = 5, .character = 15 })).?;
+    defer def_z_slotmap.deinit(gpa);
+    try std.testing.expectEqualStrings(def_slotmap.uri, def_z_slotmap.uri);
+    try std.testing.expectEqual(def_slotmap.range.start, def_z_slotmap.range.start);
+
+    // 4. Cursor on `OwnedSlice` use from `const OwnedSlice = std.zest.OwnedSlice;` -> `.../std/zest.zig`.
+    const def_owned = (try server.definitionAt(main_uri, .{ .line = 6, .character = 15 })).?;
+    defer def_owned.deinit(gpa);
+    try std.testing.expect(mem.endsWith(u8, def_owned.uri, "/std/zest.zig"));
+    const zest_doc = (try server.loadDocumentByUri(def_owned.uri)).?;
+    defer zest_doc.deinit(gpa);
+    const os_start = positionToByteOffset(zest_doc.source, def_owned.range.start);
+    const os_end = positionToByteOffset(zest_doc.source, def_owned.range.end);
+    try std.testing.expectEqualStrings("OwnedSlice", zest_doc.source[os_start..os_end]);
+
+    // 5. `prepareRename` and `rename` on `std.zest.SlotMap` MUST still return null.
+    try std.testing.expect((try server.prepareRenameAt(main_uri, .{ .line = 4, .character = 23 })) == null);
+    try std.testing.expect((try server.renameAt(main_uri, .{ .line = 4, .character = 23 }, "MySlotMap")) == null);
+}
+
+test "definition resolves named build.zig modules via addModule, createModule+addImport, and imports list" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-buildzig-mods";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base ++ "/src");
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/build.zig", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    const target = b.standardTargetOptions(.{});
+            \\    _ = b.addModule("my_lib", .{
+            \\        .root_source_file = b.path("src/root.zest"),
+            \\        .target = target,
+            \\    });
+            \\    const helper_mod = b.createModule(.{
+            \\        .root_source_file = b.path("src/helper.zest"),
+            \\        .target = target,
+            \\    });
+            \\    const extra_mod = b.createModule(.{
+            \\        .root_source_file = b.path("src/extra.zest"),
+            \\        .target = target,
+            \\    });
+            \\    const exe = b.addExecutable(.{
+            \\        .name = "app",
+            \\        .root_module = b.createModule(.{
+            \\            .root_source_file = b.path("src/main.zest"),
+            \\            .target = target,
+            \\            .imports = &.{
+            \\                .{ .name = "helper_pkg", .module = helper_mod },
+            \\            },
+            \\        }),
+            \\    });
+            \\    exe.root_module.addImport("extra_pkg", extra_mod);
+            \\}
+            \\
+        );
+    }
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/src/root.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\pub fn sumRange(n: u32) u32 {
+            \\    return n;
+            \\}
+            \\
+        );
+    }
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/src/helper.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\pub fn doubleIt(v: u32) u32 {
+            \\    return v * 2;
+            \\}
+            \\
+        );
+    }
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/src/extra.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\pub const factor: u32 = 3;
+            \\
+        );
+    }
+
+    const abs_base = try Io.Dir.cwd().realPathFileAlloc(io, base, gpa);
+    defer gpa.free(abs_base);
+    const main_path = try fs.path.join(gpa, &.{ abs_base, "src", "main.zest" });
+    defer gpa.free(main_path);
+    const root_path = try fs.path.join(gpa, &.{ abs_base, "src", "root.zest" });
+    defer gpa.free(root_path);
+    const helper_path = try fs.path.join(gpa, &.{ abs_base, "src", "helper.zest" });
+    defer gpa.free(helper_path);
+    const extra_path = try fs.path.join(gpa, &.{ abs_base, "src", "extra.zest" });
+    defer gpa.free(extra_path);
+
+    const main_uri = try pathToUri(gpa, main_path);
+    defer gpa.free(main_uri);
+    const root_uri = try pathToUri(gpa, root_path);
+    defer gpa.free(root_uri);
+    const helper_uri = try pathToUri(gpa, helper_path);
+    defer gpa.free(helper_uri);
+    const extra_uri = try pathToUri(gpa, extra_path);
+    defer gpa.free(extra_uri);
+
+    var server = Server.init(gpa, io, .{});
+    defer server.deinit();
+
+    const main_src =
+        \\const my_lib = @import("my_lib");
+        \\const helper_pkg = @import("helper_pkg");
+        \\const extra_pkg = @import("extra_pkg");
+        \\pub fn run() u32 {
+        \\    return my_lib.sumRange(4) + helper_pkg.doubleIt(2) + extra_pkg.factor;
+        \\}
+        \\
+    ;
+    try server.putDocument(main_uri, main_src, 1);
+
+    // 1. `@import("my_lib")` string literal -> `src/root.zest` (0, 0).
+    const def_mod_str = (try server.definitionAt(main_uri, .{ .line = 0, .character = 25 })).?;
+    defer def_mod_str.deinit(gpa);
+    try std.testing.expectEqualStrings(root_uri, def_mod_str.uri);
+    try std.testing.expectEqual(Position{ .line = 0, .character = 0 }, def_mod_str.range.start);
+
+    // 2. `my_lib.sumRange` -> `pub fn sumRange` in `src/root.zest`.
+    const def_sum = (try server.definitionAt(main_uri, .{ .line = 4, .character = 20 })).?;
+    defer def_sum.deinit(gpa);
+    try std.testing.expectEqualStrings(root_uri, def_sum.uri);
+    try std.testing.expectEqual(@as(u32, 0), def_sum.range.start.line);
+    try std.testing.expectEqual(@as(u32, 7), def_sum.range.start.character);
+
+    // 3. `helper_pkg.doubleIt` (from `.imports = &.{ .{ .name = ..., .module = ... } }`) -> `src/helper.zest`.
+    const def_helper = (try server.definitionAt(main_uri, .{ .line = 4, .character = 45 })).?;
+    defer def_helper.deinit(gpa);
+    try std.testing.expectEqualStrings(helper_uri, def_helper.uri);
+    try std.testing.expectEqual(@as(u32, 0), def_helper.range.start.line);
+    try std.testing.expectEqual(@as(u32, 7), def_helper.range.start.character);
+
+    // 4. `extra_pkg.factor` (from `addImport`) -> `src/extra.zest`.
+    const def_extra = (try server.definitionAt(main_uri, .{ .line = 4, .character = 69 })).?;
+    defer def_extra.deinit(gpa);
+    try std.testing.expectEqualStrings(extra_uri, def_extra.uri);
+    try std.testing.expectEqual(@as(u32, 0), def_extra.range.start.line);
+    try std.testing.expectEqual(@as(u32, 10), def_extra.range.start.character);
+}
+
+test "definition transitive re-export cycle guard terminates cleanly without leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server = Server.init(gpa, io, .{});
+    defer server.deinit();
+
+    const a_uri = "file:///virtual/cycle/a.zest";
+    const b_uri = "file:///virtual/cycle/b.zest";
+    const main_uri = "file:///virtual/cycle/main.zest";
+
+    try server.putDocument(a_uri,
+        \\pub const Ping = @import("b.zest").Pong;
+        \\
+    , 1);
+    try server.putDocument(b_uri,
+        \\pub const Pong = @import("a.zest").Ping;
+        \\
+    , 1);
+    try server.putDocument(main_uri,
+        \\const a = @import("a.zest");
+        \\pub fn use() void {
+        \\    _ = a.Ping;
+        \\}
+        \\
+    , 1);
+
+    // Must terminate cleanly (null) without infinite recursion or leaks.
+    try std.testing.expect((try server.definitionAt(main_uri, .{ .line = 2, .character = 11 })) == null);
+}
+
+test "resolveStdRootPath follows ZIG_LIB_DIR, exe-relative layouts, and workspace root fallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base = ".zig-cache/test-lsp-std-lookup";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base ++ "/tarball/bin");
+    try Io.Dir.cwd().createDirPath(io, base ++ "/tarball/lib/zig/std");
+    try Io.Dir.cwd().createDirPath(io, base ++ "/srctree/bin");
+    try Io.Dir.cwd().createDirPath(io, base ++ "/srctree/lib/std");
+    try Io.Dir.cwd().createDirPath(io, base ++ "/envlib/std");
+
+    for ([_][]const u8{
+        base ++ "/tarball/lib/zig/std/std.zig",
+        base ++ "/srctree/lib/std/std.zig",
+        base ++ "/envlib/std/std.zig",
+    }) |p| {
+        const f = try Io.Dir.cwd().createFile(io, p, .{});
+        f.close(io);
+    }
+
+    const abs_base = try Io.Dir.cwd().realPathFileAlloc(io, base, gpa);
+    defer gpa.free(abs_base);
+
+    // 1. `ZIG_LIB_DIR` wins over exe-relative layouts.
+    var env_map: process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    const env_dir = try fs.path.join(gpa, &.{ abs_base, "envlib" });
+    defer gpa.free(env_dir);
+    try env_map.put("ZIG_LIB_DIR", env_dir);
+
+    const tarball_exe = try fs.path.join(gpa, &.{ abs_base, "tarball", "bin", "zest" });
+    defer gpa.free(tarball_exe);
+    const srctree_exe = try fs.path.join(gpa, &.{ abs_base, "srctree", "bin", "zest" });
+    defer gpa.free(srctree_exe);
+
+    {
+        var s = Server.init(gpa, io, .{ .environ_map = &env_map, .self_exe_path = tarball_exe });
+        defer s.deinit();
+        const resolved = (try s.resolveStdRootPath()).?;
+        defer gpa.free(resolved);
+        try std.testing.expect(mem.endsWith(u8, resolved, "/envlib/std/std.zig"));
+    }
+
+    // 2. Release tarball layout (`<exe_dir>/../lib/zig/std/std.zig`).
+    {
+        var s = Server.init(gpa, io, .{ .self_exe_path = tarball_exe });
+        defer s.deinit();
+        const resolved = (try s.resolveStdRootPath()).?;
+        defer gpa.free(resolved);
+        try std.testing.expect(mem.endsWith(u8, resolved, "/tarball/lib/zig/std/std.zig"));
+    }
+
+    // 3. Source-tree layout (`<exe_dir>/../lib/std/std.zig`).
+    {
+        var s = Server.init(gpa, io, .{ .self_exe_path = srctree_exe });
+        defer s.deinit();
+        const resolved = (try s.resolveStdRootPath()).?;
+        defer gpa.free(resolved);
+        try std.testing.expect(mem.endsWith(u8, resolved, "/srctree/lib/std/std.zig"));
+    }
+
+    // 4. Workspace root fallback (`<workspace_root>/lib/std/std.zig`).
+    {
+        var s = Server.init(gpa, io, .{});
+        defer s.deinit();
+        s.workspace_root_path = try fs.path.join(gpa, &.{ abs_base, "srctree" });
+        const resolved = (try s.resolveStdRootPath()).?;
+        defer gpa.free(resolved);
+        try std.testing.expect(mem.endsWith(u8, resolved, "/srctree/lib/std/std.zig"));
+    }
+}
+
+test "definition jumps into std.mem.Allocator leaf module re-export and std.testing.expectEqual" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    if (env_map.get("ZIG_LIB_DIR") == null) {
+        try env_map.put("ZIG_LIB_DIR", "lib");
+    }
+
+    var server = Server.init(gpa, io, .{ .environ_map = &env_map });
+    defer server.deinit();
+
+    const main_uri = "file:///virtual/std_more/main.zest";
+    try server.putDocument(main_uri,
+        \\const std = @import("std");
+        \\pub fn f(a: std.mem.Allocator) !void {
+        \\    try std.testing.expectEqual(@as(u32, 1), 1);
+        \\    _ = a;
+        \\}
+        \\
+    , 1);
+
+    // `std.mem.Allocator` -> `.../std/mem/Allocator.zig` at (0, 0).
+    const def_alloc = (try server.definitionAt(main_uri, .{ .line = 1, .character = 23 })).?;
+    defer def_alloc.deinit(gpa);
+    try std.testing.expect(mem.endsWith(u8, def_alloc.uri, "/std/mem/Allocator.zig"));
+    try std.testing.expectEqual(Position{ .line = 0, .character = 0 }, def_alloc.range.start);
+
+    // `std.testing.expectEqual` -> `expectEqual` in `.../std/testing.zig`.
+    const def_eq = (try server.definitionAt(main_uri, .{ .line = 2, .character = 24 })).?;
+    defer def_eq.deinit(gpa);
+    try std.testing.expect(mem.endsWith(u8, def_eq.uri, "/std/testing.zig"));
+    const testing_doc = (try server.loadDocumentByUri(def_eq.uri)).?;
+    defer testing_doc.deinit(gpa);
+    const eq_start = positionToByteOffset(testing_doc.source, def_eq.range.start);
+    const eq_end = positionToByteOffset(testing_doc.source, def_eq.range.end);
+    try std.testing.expectEqualStrings("expectEqual", testing_doc.source[eq_start..eq_end]);
+}
+
+test "regression R1.2: findBuildZigModuleRelPath scopes reused const mod bindings lexically" {
+    const gpa = std.testing.allocator;
+    const src: [:0]const u8 =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const exe = b.addExecutable(.{
+        \\        .name = "app",
+        \\        .root_module = b.createModule(.{
+        \\            .root_source_file = b.path("src/main.zest"),
+        \\        }),
+        \\    });
+        \\    if (true) {
+        \\        const mod = b.createModule(.{
+        \\            .root_source_file = b.path("src/alpha.zest"),
+        \\        });
+        \\        exe.root_module.addImport("alpha", mod);
+        \\    }
+        \\    if (false) {
+        \\        const mod = b.createModule(.{
+        \\            .root_source_file = b.path("src/beta.zest"),
+        \\        });
+        \\        exe.root_module.addImport("beta", mod);
+        \\    }
+        \\    if (true) {
+        \\        const dep = b.dependency("third_party", .{});
+        \\        const mod = dep.module("third_party");
+        \\        exe.root_module.addImport("third_party", mod);
+        \\    }
+        \\}
+        \\
+    ;
+    var tree = try Ast.parse(gpa, src, .{ .mode = .zig, .is_zest = false });
+    defer tree.deinit(gpa);
+
+    try std.testing.expectEqualStrings("src/alpha.zest", findBuildZigModuleRelPath(&tree, "alpha").?);
+    try std.testing.expectEqualStrings("src/beta.zest", findBuildZigModuleRelPath(&tree, "beta").?);
+    try std.testing.expect(findBuildZigModuleRelPath(&tree, "third_party") == null);
+}
+
+test "regression R1.3: top-level alias to imported symbol ignores shadowed local binding at use site" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server = Server.init(gpa, io, .{});
+    defer server.deinit();
+
+    const real_uri = "file:///virtual/shadow_alias/real.zest";
+    const wrong_uri = "file:///virtual/shadow_alias/wrong.zest";
+    const main_uri = "file:///virtual/shadow_alias/main.zest";
+
+    try server.putDocument(real_uri, "pub const Target: u32 = 1;\n", 1);
+    try server.putDocument(wrong_uri, "pub const Target: u32 = 2;\n", 1);
+    try server.putDocument(main_uri,
+        \\const a = @import("real.zest");
+        \\const alias = a.Target;
+        \\pub fn foo() u32 {
+        \\    const a = @import("wrong.zest");
+        \\    _ = a;
+        \\    return alias;
+        \\}
+        \\
+    , 1);
+
+    // Cursor on `alias` inside `foo()` (line 5, col 13) must jump to `real.zest`, NOT `wrong.zest`.
+    const def = (try server.definitionAt(main_uri, .{ .line = 5, .character = 13 })).?;
+    defer def.deinit(gpa);
+    try std.testing.expectEqualStrings(real_uri, def.uri);
+    try std.testing.expectEqual(@as(u32, 0), def.range.start.line);
+}
+
+test "regression R1.4: isPathStrictlyInsideRoot handles empty root, equality, trailing slashes, and Windows separators" {
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("", "/foo"));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("/foo", ""));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("", ""));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("/foo", "/foo"));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("/foo/", "/foo"));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("/foobar", "/foo"));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("/", "/"));
+    try std.testing.expect(Server.isPathStrictlyInsideRoot("/foo/bar", "/foo"));
+    try std.testing.expect(Server.isPathStrictlyInsideRoot("/foo/bar", "/foo/"));
+    try std.testing.expect(Server.isPathStrictlyInsideRoot("/bar", "/"));
+    try std.testing.expect(Server.isPathStrictlyInsideRoot("C:\\repo\\ws\\src\\main.zest", "C:/repo/ws"));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("C:\\repo\\ws\\", "C:/repo/ws"));
+    try std.testing.expect(!Server.isPathStrictlyInsideRoot("C:\\repo\\ws2\\a.zest", "C:/repo/ws"));
+}
+
+test "regression R1.5: resolveImportChainWithHops succeeds at exact max_import_hops and rejects max_import_hops + 1" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var server = Server.init(gpa, io, .{});
+    defer server.deinit();
+
+    // 7 files chained h0 -> h1 -> h2 -> h3 -> h4 -> h5 -> h6 (6 re-export hops).
+    const h0 = "file:///virtual/hops/h0.zest";
+    const h1 = "file:///virtual/hops/h1.zest";
+    const h2 = "file:///virtual/hops/h2.zest";
+    const h3 = "file:///virtual/hops/h3.zest";
+    const h4 = "file:///virtual/hops/h4.zest";
+    const h5 = "file:///virtual/hops/h5.zest";
+    const h6 = "file:///virtual/hops/h6.zest";
+    const h7 = "file:///virtual/hops/h7.zest";
+    const main_uri = "file:///virtual/hops/main.zest";
+
+    try server.putDocument(h0, "pub const Leaf = @import(\"h1.zest\").Leaf;\n", 1);
+    try server.putDocument(h1, "pub const Leaf = @import(\"h2.zest\").Leaf;\n", 1);
+    try server.putDocument(h2, "pub const Leaf = @import(\"h3.zest\").Leaf;\n", 1);
+    try server.putDocument(h3, "pub const Leaf = @import(\"h4.zest\").Leaf;\n", 1);
+    try server.putDocument(h4, "pub const Leaf = @import(\"h5.zest\").Leaf;\n", 1);
+    try server.putDocument(h5, "pub const Leaf = @import(\"h6.zest\").Leaf;\n", 1);
+    try server.putDocument(h6, "pub const Leaf: u32 = 42;\n", 1);
+    try server.putDocument(main_uri,
+        \\const h0 = @import("h0.zest");
+        \\pub fn f() u32 {
+        \\    return h0.Leaf;
+        \\}
+        \\
+    , 1);
+
+    // Exact `max_import_hops` (6) hops: h0 -> h1 -> h2 -> h3 -> h4 -> h5 -> h6 succeeds.
+    const def_ok = (try server.definitionAt(main_uri, .{ .line = 2, .character = 15 })).?;
+    defer def_ok.deinit(gpa);
+    try std.testing.expectEqualStrings(h6, def_ok.uri);
+    try std.testing.expectEqual(@as(u32, 0), def_ok.range.start.line);
+
+    // Adding a 7th re-export hop (h6 -> h7) exceeds `max_import_hops` and returns null.
+    try server.putDocument(h6, "pub const Leaf = @import(\"h7.zest\").Leaf;\n", 2);
+    try server.putDocument(h7, "pub const Leaf: u32 = 42;\n", 1);
+    try std.testing.expect((try server.definitionAt(main_uri, .{ .line = 2, .character = 15 })) == null);
+}
+
+test "buildCheckArgv and runCompilerCheck wire named build.zig modules via --dep and -M" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Unit test `collectExternalImportNames`: ignores comments, strings, relative, std/builtin/root, and unsafe names.
+    const sample_src: [:0]const u8 =
+        \\// @import("comment_mod")
+        \\const s = "@import(\"string_mod\")";
+        \\const std = @import("std");
+        \\const builtin = @import("builtin");
+        \\const root = @import("root");
+        \\const rel = @import("local.zest");
+        \\const my_pkg = @import("my_pkg");
+        \\const my_pkg_dup = @import("my_pkg");
+        \\const bad_eq = @import("bad=name");
+        \\const bad_ws = @import("bad name");
+        \\const other_pkg = @import("other_pkg");
+        \\
+    ;
+    const ext_names = try collectExternalImportNames(gpa, sample_src);
+    defer gpa.free(ext_names);
+    try std.testing.expectEqual(@as(usize, 2), ext_names.len);
+    try std.testing.expectEqualStrings("my_pkg", ext_names[0]);
+    try std.testing.expectEqualStrings("other_pkg", ext_names[1]);
+
+    // 2. Unit test `buildCheckArgv` with zero deps and with deps.
+    {
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |a| gpa.free(a);
+            owned.deinit(gpa);
+        }
+        const argv_plain = try buildCheckArgv(gpa, "zest", true, ".cache", "src/main.zest", &.{}, &owned);
+        defer gpa.free(argv_plain);
+        try std.testing.expectEqual(@as(usize, 7), argv_plain.len);
+        try std.testing.expectEqualStrings("src/main.zest", argv_plain[6]);
+        try std.testing.expectEqual(@as(usize, 0), owned.items.len);
+    }
+    {
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |a| gpa.free(a);
+            owned.deinit(gpa);
+        }
+        const abs_pkg = try gpa.dupe(u8, "/proj/src/root.zest");
+        defer gpa.free(abs_pkg);
+        const deps = [_]CheckModuleDep{.{ .name = "my_pkg", .abs_path = abs_pkg }};
+        const argv_deps = try buildCheckArgv(gpa, "zest", true, ".cache", "src/main.zest", &deps, &owned);
+        defer gpa.free(argv_deps);
+        try std.testing.expectEqual(@as(usize, 10), argv_deps.len);
+        try std.testing.expectEqualStrings("--dep", argv_deps[6]);
+        try std.testing.expectEqualStrings("my_pkg", argv_deps[7]);
+        try std.testing.expectEqualStrings("-Mroot=src/main.zest", argv_deps[8]);
+        try std.testing.expectEqualStrings("-Mmy_pkg=/proj/src/root.zest", argv_deps[9]);
+    }
+
+    // 3. End-to-end `runCompilerCheck` with temp `build.zig`, `src/root.zest`, and `src/main.zest`.
+    const base = ".zig-cache/test-lsp-check-mods";
+    Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer Io.Dir.cwd().deleteTree(io, base) catch {};
+    try Io.Dir.cwd().createDirPath(io, base ++ "/src");
+
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/build.zig", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    _ = b.addModule("my_pkg", .{
+            \\        .root_source_file = b.path("src/root.zest"),
+            \\    });
+            \\}
+            \\
+        );
+    }
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/src/root.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\pub fn sumRange(n: u32) u32 {
+            \\    return n + 1;
+            \\}
+            \\
+        );
+    }
+    const main_clean: [:0]const u8 =
+        \\const my_pkg = @import("my_pkg");
+        \\pub fn main() void {
+        \\    _ = my_pkg.sumRange(41);
+        \\}
+        \\
+    ;
+    {
+        const f = try Io.Dir.cwd().createFile(io, base ++ "/src/main.zest", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, main_clean);
+    }
+
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    const env_zest_bin = env_map.get("ZEST_BIN");
+
+    const abs_main = try Io.Dir.cwd().realPathFileAlloc(io, base ++ "/src/main.zest", gpa);
+    defer gpa.free(abs_main);
+    const main_uri = try pathToUri(gpa, abs_main);
+    defer gpa.free(main_uri);
+
+    var server = Server.init(gpa, io, .{
+        .self_exe_path = env_zest_bin,
+        .environ_map = &env_map,
+        .cache_dir_override = ".zig-cache/test-lsp-check-mods-cache",
+    });
+    defer server.deinit();
+    defer Io.Dir.cwd().deleteTree(io, ".zig-cache/test-lsp-check-mods-cache") catch {};
+
+    const clean_diags = try server.runCompilerCheck(main_uri, main_clean);
+    defer freeDiagnostics(gpa, clean_diags);
+    try std.testing.expectEqual(@as(usize, 0), clean_diags.len);
+
+    // Dirty buffer using `my_pkg` with an uninitialized read must report the real diagnostic
+    // (NOT a missing-module error) and remap temp filename cleanly.
+    const main_dirty: [:0]const u8 =
+        \\const my_pkg = @import("my_pkg");
+        \\pub fn main() void {
+        \\    var x: u32 = undefined;
+        \\    _ = my_pkg.sumRange(x);
+        \\}
+        \\
+    ;
+    const dirty_diags = try server.runCompilerCheck(main_uri, main_dirty);
+    defer freeDiagnostics(gpa, dirty_diags);
+    if (env_zest_bin != null) {
+        try std.testing.expect(dirty_diags.len > 0);
+        var saw_uninit = false;
+        for (dirty_diags) |d| {
+            try std.testing.expect(mem.indexOf(u8, d.message, "no module named") == null);
+            if (mem.indexOf(u8, d.message, "zest.uninit.read") != null) saw_uninit = true;
+        }
+        try std.testing.expect(saw_uninit);
+    }
+}
+
+test "regression R2: buildCheckArgv has zero double-frees or leaks under OOM" {
+    const Case = struct {
+        fn run(gpa: Allocator) !void {
+            var owned: std.ArrayList([]u8) = .empty;
+            defer {
+                for (owned.items) |a| gpa.free(a);
+                owned.deinit(gpa);
+            }
+            const deps = [_]CheckModuleDep{
+                .{ .name = "alpha", .abs_path = @constCast("/proj/src/alpha.zest") },
+                .{ .name = "beta", .abs_path = @constCast("/proj/src/beta.zest") },
+            };
+            const argv = try buildCheckArgv(gpa, "zest", true, ".cache", "src/main.zest", &deps, &owned);
+            defer gpa.free(argv);
+            try std.testing.expectEqual(@as(usize, 13), argv.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

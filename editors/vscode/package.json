@@ -1,7 +1,7 @@
 {
   "name": "zest-lang",
   "displayName": "Zest",
-  "description": "Zest 0.4 language support: syntax highlighting, Core .zest & GPU snippets, semantic tokens, commands (check/test/doc/explain), and built-in Language Server (zest lsp).",
+  "description": "Zest 0.4 language support for .zest, .zig, and .zon files: syntax highlighting, Core .zest snippets, semantic tokens, commands (check/test/doc/explain), and built-in Language Server (zest lsp).",
   "version": "0.4.0",
   "publisher": "zest-lang",
   "license": "MIT",
@@ -17,23 +17,26 @@
   "keywords": [
     "zest",
     "zest-lang",
+    "zig",
+    "zon",
     "lsp",
     "systems",
     "memory-safety",
-    "ownership",
-    "gpu"
+    "ownership"
   ],
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "Programming Languages",
+    "Debuggers",
     "Snippets",
     "Linters",
     "Formatters"
   ],
   "activationEvents": [
     "onLanguage:zest",
+    "onLanguage:zig",
     "onCommand:zest.restartLsp",
     "onCommand:zest.explainCode",
     "onCommand:zest.check",
@@ -58,6 +61,18 @@
           ".zest"
         ],
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "zig",
+        "aliases": [
+          "Zig",
+          "zig"
+        ],
+        "extensions": [
+          ".zig",
+          ".zon"
+        ],
+        "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
@@ -65,11 +80,20 @@
         "language": "zest",
         "scopeName": "source.zest",
         "path": "./syntaxes/zest.tmLanguage.json"
+      },
+      {
+        "language": "zig",
+        "scopeName": "source.zig",
+        "path": "./syntaxes/zig.tmLanguage.json"
       }
     ],
     "snippets": [
       {
         "language": "zest",
+        "path": "./snippets/zest.json"
+      },
+      {
+        "language": "zig",
         "path": "./snippets/zest.json"
       }
     ],
@@ -83,11 +107,6 @@
         "id": "view",
         "superType": "variable",
         "description": "Core .zest borrowed view binding or parameter."
-      },
-      {
-        "id": "gpu",
-        "superType": "function",
-        "description": "Core .zest GPU kernel symbol, push-constant root, or intrinsic."
       }
     ],
     "semanticTokenModifiers": [
@@ -98,10 +117,6 @@
       {
         "id": "view",
         "description": "Symbol is a non-owning borrowed view."
-      },
-      {
-        "id": "gpu",
-        "description": "Symbol belongs to a GPU kernel or std.zest.gpu execution context."
       }
     ],
     "semanticTokenScopes": [
@@ -120,18 +135,34 @@
             "variable.other.readwrite.view.zest",
             "storage.modifier.zest"
           ],
-          "gpu": [
-            "support.function.gpu.zest",
-            "entity.name.function.zest"
+          "*.owner": [
+            "storage.type.owner.zest"
+          ],
+          "*.view": [
+            "variable.other.readwrite.view.zest"
+          ]
+        }
+      },
+      {
+        "language": "zig",
+        "scopes": {
+          "interface": [
+            "entity.name.type.interface.zest",
+            "entity.name.type.interface"
+          ],
+          "owner": [
+            "storage.type.owner.zest",
+            "support.class.zest"
+          ],
+          "view": [
+            "variable.other.readwrite.view.zest",
+            "storage.modifier.zest"
           ],
           "*.owner": [
             "storage.type.owner.zest"
           ],
           "*.view": [
             "variable.other.readwrite.view.zest"
-          ],
-          "*.gpu": [
-            "support.function.gpu.zest"
           ]
         }
       }
@@ -162,6 +193,45 @@
         "title": "Zest: Explain Diagnostic Code"
       }
     ],
+    "debuggers": [
+      {
+        "type": "zest",
+        "label": "Zest Debugger (zest dap)",
+        "languages": [
+          "zest",
+          "zig"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the compiled Zest/Zig executable or test binary to debug."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the debuggee process."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Command-line arguments passed to the debuggee."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "Automatically pause at program entry after launch instead of running immediately."
+              }
+            }
+          }
+        }
+      }
+    ],
     "configuration": {
       "title": "Zest",
       "properties": {
@@ -178,7 +248,18 @@
         "zest.formatOnSave": {
           "type": "boolean",
           "default": false,
-          "description": "Format `.zest` documents automatically before saving."
+          "description": "Format `.zest`, `.zig`, and `.zon` documents automatically before saving."
+        },
+        "zest.debug.type": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "zest",
+            "lldb",
+            "cppdbg"
+          ],
+          "default": "auto",
+          "description": "Native debugger used when debugging Zest tests ('auto' uses the built-in 'zest' DAP debugger on Linux x64, and otherwise detects CodeLLDB vadimcn.vscode-lldb or C/C++ ms-vscode.cpptools)."
         }
       }
     }

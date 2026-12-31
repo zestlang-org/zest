@@ -1,0 +1,2064 @@
+//! Pure Core `.zest` Debug Adapter Protocol (DAP) framing, types, and session controller.
+//!
+//! Architecture:
+//! - 100% `-fzest`-verified safe Core Zest: zero raw pointers, zero `@ptrCast`, zero
+//!   `?*anyopaque` callbacks, and zero manual `gpa.alloc`/`gpa.free` calls (uses
+//!   `std.zest.OwnedSlice` and flat fixed-capacity `Value`-universe buffers).
+//! - Backend polymorphism uses Zest's structural `interface` (`DebuggerBackend`) so the
+//!   entire DAP protocol state machine is unit-tested in-process against deterministic
+//!   mocks while plugging directly into the thin Linux `x86_64` `ptrace` + DWARF
+//!   substrate (`src/zest_dap.zig`).
+//! - Incoming DAP JSON requests are decoded directly via a zero-allocation `JsonCursor`
+//!   into a flat `ParsedRequest` struct without building a heap-allocated DOM tree.
+
+const std = @import("std");
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+
+/// Upper bound on a single incoming DAP JSON message body (16 MiB) to guard
+/// against malformed or hostile `Content-Length` headers exhausting memory.
+pub const max_message_bytes: usize = 16 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length stored inline for source file paths in DAP records.
+pub const max_path_bytes: usize = 512;
+
+/// Maximum UTF-8 byte length stored inline for a single launch argument string.
+pub const max_arg_bytes: usize = 256;
+
+/// Maximum UTF-8 byte length stored inline for symbol/variable/register names.
+pub const max_name_bytes: usize = 128;
+
+/// Maximum UTF-8 byte length stored inline for formatted variable values.
+pub const max_value_bytes: usize = 160;
+
+/// Maximum UTF-8 byte length stored inline for formatted type names.
+pub const max_type_bytes: usize = 64;
+
+/// Maximum UTF-8 byte length of a single captured target stdout/stderr chunk.
+pub const max_output_chunk_bytes: usize = 1024;
+
+/// Maximum number of breakpoints accepted per `setBreakpoints` request.
+pub const max_breakpoints_per_file: usize = 64;
+
+/// Maximum number of source files whose breakpoints can be staged before `launch`.
+pub const max_pending_breakpoint_files: usize = 16;
+
+/// Maximum number of launch arguments forwarded to `DebuggerBackend.launch`.
+pub const max_launch_args: usize = 64;
+
+/// Maximum number of stack frames returned per `stackTrace` request.
+pub const max_stack_frames: usize = 64;
+
+/// Maximum number of variables/registers returned per `variables` request.
+pub const max_variables_per_scope: usize = 128;
+
+/// Maximum number of captured output chunks drained per resume cycle.
+pub const max_output_chunks_per_drain: usize = 16;
+
+/// Fixed-capacity `Value`-universe UTF-8 text buffer with deterministic zero-initialized
+/// backing storage.
+///
+/// Why: keeps `ResolvedBreakpoint`, `StackFrame`, `VariableEntry`, `StopEvent`, and
+/// `OutputChunk` flat, contiguous, and allocation-free across the `DebuggerBackend`
+/// interface boundary so hot-path stepping and stack unwinding perform zero heap churn.
+pub fn TextBuf(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        buf: [capacity]u8 = @splat(0),
+        len: usize = 0,
+
+        /// Constructs an empty text buffer.
+        pub fn empty() Self {
+            return .{};
+        }
+
+        /// Copies `src` into a `TextBuf`, silently truncating to `capacity` bytes if longer.
+        pub fn fromSliceTrunc(src: []const u8) Self {
+            var out: Self = .{};
+            out.appendTrunc(src);
+            return out;
+        }
+
+        /// Formats using a fixed `std.Io.Writer` into this buffer, cleanly truncating to
+        /// `capacity` bytes without leaving trailing NUL padding in the stored slice.
+        pub fn fromFmt(comptime fmt: []const u8, args: anytype) Self {
+            var out: Self = .{};
+            var fw: Io.Writer = .fixed(&out.buf);
+            fw.print(fmt, args) catch {};
+            out.len = fw.end;
+            return out;
+        }
+
+        /// Appends `src` up to the remaining capacity, truncating excess bytes safely.
+        pub fn appendTrunc(self: *Self, src: []const u8) void {
+            if (self.len >= capacity or src.len == 0) return;
+            const avail = capacity - self.len;
+            const n = @min(src.len, avail);
+            @memcpy(self.buf[self.len .. self.len + n], src[0..n]);
+            self.len += n;
+        }
+
+        /// Clears the buffer length back to zero.
+        pub fn clear(self: *Self) void {
+            self.len = 0;
+        }
+
+        /// Returns a read-only view of the stored UTF-8 bytes.
+        pub fn slice(self: *const Self) []const u8 {
+            return self.buf[0..self.len];
+        }
+
+        /// Returns `true` when zero bytes are stored.
+        pub fn isEmpty(self: *const Self) bool {
+            return self.len == 0;
+        }
+    };
+}
+
+/// Flat `Value`-universe launch argument passed across the Core `.zest` `DebuggerBackend`
+/// boundary without nested slice pointer-to-pointer (`[]const []const u8`) types.
+pub const LaunchArg = TextBuf(max_arg_bytes);
+
+/// Execution step granularity requested by DAP `continue`, `next`, `stepIn`, or `stepOut`.
+pub const StepMode = enum {
+    run,
+    step_over,
+    step_in,
+    step_out,
+};
+
+/// Reason why the debuggee halted, mapped directly to DAP `stopped` event `reason` strings.
+pub const StopReason = enum {
+    entry,
+    breakpoint,
+    step,
+    signal,
+    pause,
+
+    /// Returns the canonical DAP `StoppedEvent.body.reason` wire string.
+    pub fn dapName(self: StopReason) []const u8 {
+        return switch (self) {
+            .entry => "entry",
+            .breakpoint => "breakpoint",
+            .step => "step",
+            .signal => "signal",
+            .pause => "pause",
+        };
+    }
+};
+
+/// Verification state of a requested source breakpoint after DWARF address resolution.
+pub const BreakpointStatus = enum {
+    verified,
+    unverified,
+};
+
+/// Variable scope category exposed by DAP `scopes` and queried by `variables`.
+pub const VariableScope = enum {
+    locals,
+    registers,
+};
+
+/// DAP `output` event stream category for forwarded child stdio or adapter diagnostics.
+pub const OutputCategory = enum {
+    stdout,
+    stderr,
+    console,
+
+    /// Returns the canonical DAP `OutputEvent.body.category` wire string.
+    pub fn dapName(self: OutputCategory) []const u8 {
+        return switch (self) {
+            .stdout => "stdout",
+            .stderr => "stderr",
+            .console => "console",
+        };
+    }
+};
+
+/// Policy controlling whether `configurationDone` halts immediately at entry or runs.
+pub const EntryStopPolicy = enum {
+    run_immediately,
+    stop_on_entry,
+};
+
+/// High-level lifecycle state of a `DapSession`.
+pub const SessionState = enum {
+    idle,
+    initialized,
+    launched,
+    stopped,
+    exited,
+    terminated,
+};
+
+/// Resolved breakpoint record populated by `DebuggerBackend.setBreakpoints`.
+pub const ResolvedBreakpoint = struct {
+    id: u32 = 0,
+    requested_line: u32 = 0,
+    resolved_line: u32 = 0,
+    address: u64 = 0,
+    status: BreakpointStatus = .unverified,
+    message: TextBuf(max_name_bytes) = .empty(),
+};
+
+/// Unwound stack frame record populated by `DebuggerBackend.stackTrace`.
+pub const StackFrame = struct {
+    id: u32 = 0,
+    name: TextBuf(max_name_bytes) = .empty(),
+    source_path: TextBuf(max_path_bytes) = .empty(),
+    line: u32 = 0,
+    column: u32 = 0,
+    pc: u64 = 0,
+};
+
+/// Single variable or CPU register entry populated by `DebuggerBackend.readVariables`.
+pub const VariableEntry = struct {
+    name: TextBuf(max_name_bytes) = .empty(),
+    value: TextBuf(max_value_bytes) = .empty(),
+    type_name: TextBuf(max_type_bytes) = .empty(),
+    variables_reference: u32 = 0,
+};
+
+/// Single captured chunk of debuggee stdout/stderr emitted as a DAP `output` event.
+pub const OutputChunk = struct {
+    category: OutputCategory = .stdout,
+    text: TextBuf(max_output_chunk_bytes) = .empty(),
+};
+
+/// Outcome returned by `DebuggerBackend.resumeTarget`.
+pub const StopEvent = union(enum) {
+    stopped: struct {
+        reason: StopReason,
+        thread_id: u32 = 1,
+        pc: u64 = 0,
+        signal: u32 = 0,
+        breakpoint_id: ?u32 = null,
+        description: TextBuf(max_name_bytes) = .empty(),
+    },
+    exited: struct {
+        exit_code: i32,
+    },
+    terminated: struct {
+        signal: u32 = 0,
+    },
+};
+
+/// Error set shared across all `DebuggerBackend` implementations.
+pub const BackendError = error{
+    UnsupportedPlatform,
+    LaunchFailed,
+    BinaryNotFound,
+    InvalidElf,
+    NoDebugInfo,
+    NotRunning,
+    ProcessExited,
+    PtraceFailed,
+    MemoryReadFailed,
+    MemoryWriteFailed,
+    BreakpointLimitReached,
+    InvalidFrame,
+    OutOfMemory,
+};
+
+/// Structural interface satisfied by concrete native debugger backends and in-process mocks.
+///
+/// Why: decouples pure Core `.zest` DAP framing/session logic from OS-specific `ptrace`
+/// and ELF/DWARF internals with zero `?*anyopaque` type erasure.
+pub const DebuggerBackend = interface {
+    fn launch(self: *Self, program: []const u8, cwd: ?[]const u8, args: []const LaunchArg) BackendError!void;
+    fn setBreakpoints(self: *Self, source_path: []const u8, lines: []const u32, out_resolved: []ResolvedBreakpoint) BackendError!usize;
+    fn resumeTarget(self: *Self, mode: StepMode) BackendError!StopEvent;
+    fn stackTrace(self: *Self, out_frames: []StackFrame) BackendError!usize;
+    fn readVariables(self: *Self, scope: VariableScope, frame_id: u32, out_vars: []VariableEntry) BackendError!usize;
+    fn terminate(self: *Self) void;
+    fn drainOutput(self: *Self, out_chunks: []OutputChunk) usize {
+        _ = self;
+        _ = out_chunks;
+        return 0;
+    }
+};
+
+// ============================================================================
+// Content-Length Framing
+// ============================================================================
+
+/// Error set for reading `Content-Length`-framed DAP messages.
+pub const ReadMessageError = error{
+    InvalidHeader,
+    MessageTooLarge,
+    UnexpectedEof,
+    ReadFailed,
+    OutOfMemory,
+};
+
+/// Reads a single `Content-Length`-framed DAP message body from `reader`.
+///
+/// Returns `null` cleanly on EOF before any header byte is read. Rejects missing,
+/// duplicate, non-digit, or oversized `Content-Length` headers. Returns an affine
+/// `std.zest.OwnedSlice(u8)` so `-fzest` statically verifies leak-free cleanup.
+pub fn readMessage(gpa: Allocator, reader: *Io.Reader) ReadMessageError!?std.zest.OwnedSlice(u8) {
+    var content_length: ?usize = null;
+    var header_line: [512]u8 = @splat(0);
+    var any_header_bytes = false;
+
+    while (true) {
+        var line_len: usize = 0;
+        while (true) {
+            const byte = reader.takeByte() catch |err| switch (err) {
+                error.EndOfStream => {
+                    if (!any_header_bytes and line_len == 0) return null;
+                    return error.UnexpectedEof;
+                },
+                error.ReadFailed => return error.ReadFailed,
+            };
+            any_header_bytes = true;
+            if (byte == '\n') break;
+            if (line_len >= header_line.len) return error.InvalidHeader;
+            header_line[line_len] = byte;
+            line_len += 1;
+        }
+
+        const trimmed_len = if (line_len > 0 and header_line[line_len - 1] == '\r')
+            line_len - 1
+        else
+            line_len;
+        const trimmed = header_line[0..trimmed_len];
+
+        // Empty line marks end of HTTP-style DAP header block.
+        if (trimmed.len == 0) break;
+
+        const colon = mem.indexOfScalar(u8, trimmed, ':') orelse return error.InvalidHeader;
+        const name = mem.trim(u8, trimmed[0..colon], " \t");
+        const value = mem.trim(u8, trimmed[colon + 1 ..], " \t");
+
+        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+            if (content_length != null) return error.InvalidHeader;
+            if (value.len == 0 or !std.ascii.isDigit(value[0])) return error.InvalidHeader;
+            const parsed = std.fmt.parseInt(usize, value, 10) catch return error.InvalidHeader;
+            if (parsed > max_message_bytes) return error.MessageTooLarge;
+            content_length = parsed;
+        }
+    }
+
+    const len = content_length orelse return error.InvalidHeader;
+    var payload = try std.zest.OwnedSlice(u8).init(gpa, len);
+    errdefer payload.deinit(gpa);
+
+    if (len > 0) {
+        reader.readSliceAll(payload.slice()) catch |err| switch (err) {
+            error.EndOfStream => return error.UnexpectedEof,
+            error.ReadFailed => return error.ReadFailed,
+        };
+    }
+
+    return payload;
+}
+
+/// Writes a properly escaped RFC 8259 JSON string literal (including quotes) to `writer`.
+pub fn writeJsonString(writer: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    try writer.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0c => try writer.writeAll("\\f"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{ch}),
+            else => try writer.writeByte(ch),
+        }
+    }
+    try writer.writeByte('"');
+}
+
+/// Writes a single DAP JSON payload framed with `Content-Length: <len>\r\n\r\n` and flushes.
+pub fn writeMessage(writer: *Io.Writer, payload: []const u8) Io.Writer.Error!void {
+    try writer.print("Content-Length: {d}\r\n\r\n", .{payload.len});
+    try writer.writeAll(payload);
+    try writer.flush();
+}
+
+// ============================================================================
+// Variable Scope Reference Encoding
+// ============================================================================
+
+/// Deterministic encoding of `(frame_id, scope)` into a positive DAP `variablesReference`.
+///
+/// Why: DAP reserves `variablesReference == 0` for leaf values with no children.
+/// Encoding locals as `frame_id * 2 + 1` (odd) and registers as `frame_id * 2 + 2` (even)
+/// eliminates heap-allocated scope handle tables while guaranteeing unique non-zero IDs.
+pub fn encodeScopeRef(frame_id: u32, scope: VariableScope) u32 {
+    const base = frame_id *| 2;
+    return switch (scope) {
+        .locals => base +| 1,
+        .registers => base +| 2,
+    };
+}
+
+/// Decoded `(frame_id, scope)` pair from a DAP `variablesReference`.
+pub const DecodedScopeRef = struct {
+    frame_id: u32,
+    scope: VariableScope,
+};
+
+/// Decodes a DAP `variablesReference` back into `(frame_id, scope)`, returning `null` for `0`.
+pub fn decodeScopeRef(variables_ref: u32) ?DecodedScopeRef {
+    if (variables_ref == 0) return null;
+    if ((variables_ref & 1) == 1) {
+        return .{
+            .frame_id = (variables_ref - 1) / 2,
+            .scope = .locals,
+        };
+    }
+    return .{
+        .frame_id = (variables_ref - 2) / 2,
+        .scope = .registers,
+    };
+}
+
+// ============================================================================
+// Zero-Allocation Pure Core .zest JSON Cursor
+// ============================================================================
+
+const max_json_depth: u32 = 64;
+
+/// Pure `View`-universe recursive-descent RFC 8259 JSON cursor with zero heap allocation.
+///
+/// Why: avoids both `std.json.Value` DOM heap churn and `std.json.Scanner`'s internal
+/// `BitStack` allocator, decoding incoming DAP JSON requests straight into a flat
+/// `ParsedRequest` struct in a single pass.
+const JsonCursor = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn skipWs(self: *JsonCursor) void {
+        while (self.pos < self.src.len) : (self.pos += 1) {
+            switch (self.src[self.pos]) {
+                ' ', '\t', '\r', '\n' => {},
+                else => break,
+            }
+        }
+    }
+
+    fn peek(self: *JsonCursor) ?u8 {
+        self.skipWs();
+        if (self.pos >= self.src.len) return null;
+        return self.src[self.pos];
+    }
+
+    fn consumeChar(self: *JsonCursor, expected: u8) bool {
+        self.skipWs();
+        if (self.pos >= self.src.len or self.src[self.pos] != expected) return false;
+        self.pos += 1;
+        return true;
+    }
+
+    fn readString(self: *JsonCursor, comptime cap: usize) ?TextBuf(cap) {
+        if (!self.consumeChar('"')) return null;
+        var out: TextBuf(cap) = .empty();
+        while (self.pos < self.src.len) {
+            const ch = self.src[self.pos];
+            self.pos += 1;
+            if (ch == '"') return out;
+            if (ch == '\\') {
+                if (self.pos >= self.src.len) return null;
+                const esc = self.src[self.pos];
+                self.pos += 1;
+                switch (esc) {
+                    '"', '\\', '/' => out.appendTrunc(&.{esc}),
+                    'b' => out.appendTrunc(&.{0x08}),
+                    'f' => out.appendTrunc(&.{0x0c}),
+                    'n' => out.appendTrunc(&.{'\n'}),
+                    'r' => out.appendTrunc(&.{'\r'}),
+                    't' => out.appendTrunc(&.{'\t'}),
+                    'u' => {
+                        if (self.pos + 4 > self.src.len) return null;
+                        const unit1 = std.fmt.parseInt(u16, self.src[self.pos .. self.pos + 4], 16) catch return null;
+                        self.pos += 4;
+                        var cp: u21 = unit1;
+                        if (unit1 >= 0xD800 and unit1 <= 0xDBFF) {
+                            // High surrogate must be followed by a low surrogate `\uDC00..\uDFFF`.
+                            if (self.pos + 6 > self.src.len or
+                                self.src[self.pos] != '\\' or
+                                self.src[self.pos + 1] != 'u') return null;
+                            const unit2 = std.fmt.parseInt(u16, self.src[self.pos + 2 .. self.pos + 6], 16) catch return null;
+                            if (unit2 < 0xDC00 or unit2 > 0xDFFF) return null;
+                            self.pos += 6;
+                            cp = 0x10000 + ((@as(u21, unit1 - 0xD800) << 10) | @as(u21, unit2 - 0xDC00));
+                        } else if (unit1 >= 0xDC00 and unit1 <= 0xDFFF) {
+                            // Unpaired low surrogate is invalid JSON.
+                            return null;
+                        }
+                        var utf8_buf: [4]u8 = @splat(0);
+                        const len = std.unicode.utf8Encode(cp, &utf8_buf) catch return null;
+                        out.appendTrunc(utf8_buf[0..len]);
+                    },
+                    else => return null,
+                }
+            } else {
+                out.appendTrunc(&.{ch});
+            }
+        }
+        return null;
+    }
+
+    fn readU32(self: *JsonCursor) ?u32 {
+        self.skipWs();
+        if (self.pos >= self.src.len) return null;
+        if (self.src[self.pos] == '-') {
+            _ = self.skipValue(0);
+            return null;
+        }
+        const int_start = self.pos;
+        while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {}
+        if (self.pos == int_start) {
+            _ = self.skipValue(0);
+            return null;
+        }
+        const int_end = self.pos;
+
+        // Consume any fractional or exponent tail so the cursor always stays aligned
+        // on valid JSON numbers such as `12.0`, `12.5`, or `1e2`.
+        var non_zero_frac = false;
+        if (self.pos < self.src.len and self.src[self.pos] == '.') {
+            self.pos += 1;
+            const frac_start = self.pos;
+            while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {
+                if (self.src[self.pos] != '0') non_zero_frac = true;
+            }
+            if (self.pos == frac_start) return null;
+        }
+        var has_exp = false;
+        if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
+            has_exp = true;
+            self.pos += 1;
+            if (self.pos < self.src.len and (self.src[self.pos] == '+' or self.src[self.pos] == '-')) {
+                self.pos += 1;
+            }
+            const exp_start = self.pos;
+            while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {}
+            if (self.pos == exp_start) return null;
+        }
+        if (non_zero_frac or has_exp) return null;
+        return std.fmt.parseInt(u32, self.src[int_start..int_end], 10) catch null;
+    }
+
+    fn readBool(self: *JsonCursor) ?bool {
+        self.skipWs();
+        if (mem.startsWith(u8, self.src[self.pos..], "true")) {
+            self.pos += 4;
+            return true;
+        }
+        if (mem.startsWith(u8, self.src[self.pos..], "false")) {
+            self.pos += 5;
+            return false;
+        }
+        _ = self.skipValue(0);
+        return null;
+    }
+
+    fn skipValue(self: *JsonCursor, depth: u32) bool {
+        if (depth >= max_json_depth) return false;
+        const ch = self.peek() orelse return false;
+        switch (ch) {
+            '"' => {
+                _ = self.readString(1) orelse return false;
+                return true;
+            },
+            '{' => {
+                self.pos += 1;
+                if (self.consumeChar('}')) return true;
+                while (true) {
+                    _ = self.readString(1) orelse return false;
+                    if (!self.consumeChar(':')) return false;
+                    if (!self.skipValue(depth + 1)) return false;
+                    if (self.consumeChar(',')) continue;
+                    return self.consumeChar('}');
+                }
+            },
+            '[' => {
+                self.pos += 1;
+                if (self.consumeChar(']')) return true;
+                while (true) {
+                    if (!self.skipValue(depth + 1)) return false;
+                    if (self.consumeChar(',')) continue;
+                    return self.consumeChar(']');
+                }
+            },
+            't' => {
+                if (!mem.startsWith(u8, self.src[self.pos..], "true")) return false;
+                self.pos += 4;
+                return true;
+            },
+            'f' => {
+                if (!mem.startsWith(u8, self.src[self.pos..], "false")) return false;
+                self.pos += 5;
+                return true;
+            },
+            'n' => {
+                if (!mem.startsWith(u8, self.src[self.pos..], "null")) return false;
+                self.pos += 4;
+                return true;
+            },
+            '-', '0'...'9' => {
+                if (self.src[self.pos] == '-') self.pos += 1;
+                const num_start = self.pos;
+                while (self.pos < self.src.len) : (self.pos += 1) {
+                    switch (self.src[self.pos]) {
+                        '0'...'9', '.', 'e', 'E', '+', '-' => {},
+                        else => break,
+                    }
+                }
+                return self.pos > num_start;
+            },
+            else => return false,
+        }
+    }
+};
+
+const ParsedRequest = struct {
+    seq: u32 = 0,
+    is_request: bool = false,
+    command: TextBuf(64) = .empty(),
+    has_arguments: bool = false,
+
+    // launch arguments
+    program: TextBuf(max_path_bytes) = .empty(),
+    has_program: bool = false,
+    cwd: TextBuf(max_path_bytes) = .empty(),
+    has_cwd: bool = false,
+    entry_stop_policy: EntryStopPolicy = .run_immediately,
+    launch_args: [max_launch_args]LaunchArg = @splat(.{}),
+    launch_arg_count: usize = 0,
+
+    // setBreakpoints arguments
+    source_path: TextBuf(max_path_bytes) = .empty(),
+    has_source_path: bool = false,
+    source_name: TextBuf(max_path_bytes) = .empty(),
+    has_source_name: bool = false,
+    bp_lines: [max_breakpoints_per_file]u32 = @splat(0),
+    bp_line_count: usize = 0,
+    has_breakpoints_array: bool = false,
+
+    // scopes / variables / evaluate arguments
+    frame_id: u32 = 0,
+    variables_ref: u32 = 0,
+    expression: TextBuf(max_name_bytes) = .empty(),
+    has_expression: bool = false,
+};
+
+fn parseSourceObject(cur: *JsonCursor, req: *ParsedRequest) bool {
+    if (!cur.consumeChar('{')) return cur.skipValue(0);
+    if (cur.consumeChar('}')) return true;
+    while (true) {
+        const key = cur.readString(64) orelse return false;
+        if (!cur.consumeChar(':')) return false;
+        if (mem.eql(u8, key.slice(), "path")) {
+            if (cur.peek() == '"') {
+                if (cur.readString(max_path_bytes)) |p| {
+                    req.source_path = p;
+                    req.has_source_path = true;
+                } else return false;
+            } else if (!cur.skipValue(0)) return false;
+        } else if (mem.eql(u8, key.slice(), "name")) {
+            if (cur.peek() == '"') {
+                if (cur.readString(max_path_bytes)) |n| {
+                    req.source_name = n;
+                    req.has_source_name = true;
+                } else return false;
+            } else if (!cur.skipValue(0)) return false;
+        } else {
+            if (!cur.skipValue(0)) return false;
+        }
+        if (cur.consumeChar(',')) continue;
+        return cur.consumeChar('}');
+    }
+}
+
+fn parseBreakpointsArray(cur: *JsonCursor, req: *ParsedRequest) bool {
+    if (!cur.consumeChar('[')) return cur.skipValue(0);
+    req.has_breakpoints_array = true;
+    req.bp_line_count = 0;
+    if (cur.consumeChar(']')) return true;
+    while (true) {
+        if (cur.consumeChar('{')) {
+            var found_line: ?u32 = null;
+            if (!cur.consumeChar('}')) {
+                while (true) {
+                    const key = cur.readString(64) orelse return false;
+                    if (!cur.consumeChar(':')) return false;
+                    if (mem.eql(u8, key.slice(), "line")) {
+                        found_line = cur.readU32();
+                    } else if (!cur.skipValue(0)) return false;
+                    if (cur.consumeChar(',')) continue;
+                    if (!cur.consumeChar('}')) return false;
+                    break;
+                }
+            }
+            if (found_line) |line| {
+                if (req.bp_line_count < max_breakpoints_per_file) {
+                    req.bp_lines[req.bp_line_count] = line;
+                    req.bp_line_count += 1;
+                }
+            }
+        } else if (!cur.skipValue(0)) return false;
+        if (cur.consumeChar(',')) continue;
+        return cur.consumeChar(']');
+    }
+}
+
+fn parseLegacyLinesArray(cur: *JsonCursor, req: *ParsedRequest) bool {
+    if (!cur.consumeChar('[')) return cur.skipValue(0);
+    if (cur.consumeChar(']')) return true;
+    while (true) {
+        const maybe_line = cur.readU32();
+        if (!req.has_breakpoints_array) {
+            if (maybe_line) |line| {
+                if (req.bp_line_count < max_breakpoints_per_file) {
+                    req.bp_lines[req.bp_line_count] = line;
+                    req.bp_line_count += 1;
+                }
+            }
+        }
+        if (cur.consumeChar(',')) continue;
+        return cur.consumeChar(']');
+    }
+}
+
+fn parseLaunchArgsArray(cur: *JsonCursor, req: *ParsedRequest) bool {
+    if (!cur.consumeChar('[')) return cur.skipValue(0);
+    if (cur.consumeChar(']')) return true;
+    while (true) {
+        if (cur.peek() == '"') {
+            const arg_text = cur.readString(max_arg_bytes) orelse return false;
+            if (req.launch_arg_count < max_launch_args) {
+                req.launch_args[req.launch_arg_count] = arg_text;
+                req.launch_arg_count += 1;
+            }
+        } else if (!cur.skipValue(0)) return false;
+        if (cur.consumeChar(',')) continue;
+        return cur.consumeChar(']');
+    }
+}
+
+fn parseArgumentsObject(cur: *JsonCursor, req: *ParsedRequest) bool {
+    if (!cur.consumeChar('{')) return cur.skipValue(0);
+    req.has_arguments = true;
+    if (cur.consumeChar('}')) return true;
+    while (true) {
+        const key = cur.readString(64) orelse return false;
+        if (!cur.consumeChar(':')) return false;
+        const k = key.slice();
+        if (mem.eql(u8, k, "program")) {
+            if (cur.peek() == '"') {
+                if (cur.readString(max_path_bytes)) |p| {
+                    req.program = p;
+                    req.has_program = true;
+                } else return false;
+            } else if (!cur.skipValue(0)) return false;
+        } else if (mem.eql(u8, k, "cwd")) {
+            if (cur.peek() == '"') {
+                if (cur.readString(max_path_bytes)) |c| {
+                    req.cwd = c;
+                    req.has_cwd = true;
+                } else return false;
+            } else if (!cur.skipValue(0)) return false;
+        } else if (mem.eql(u8, k, "stopOnEntry")) {
+            if (cur.readBool()) |stop| {
+                req.entry_stop_policy = if (stop) .stop_on_entry else .run_immediately;
+            }
+        } else if (mem.eql(u8, k, "args")) {
+            if (!parseLaunchArgsArray(cur, req)) return false;
+        } else if (mem.eql(u8, k, "source")) {
+            if (!parseSourceObject(cur, req)) return false;
+        } else if (mem.eql(u8, k, "breakpoints")) {
+            if (!parseBreakpointsArray(cur, req)) return false;
+        } else if (mem.eql(u8, k, "lines")) {
+            if (!parseLegacyLinesArray(cur, req)) return false;
+        } else if (mem.eql(u8, k, "frameId")) {
+            if (cur.readU32()) |fid| req.frame_id = fid;
+        } else if (mem.eql(u8, k, "variablesReference")) {
+            if (cur.readU32()) |vref| req.variables_ref = vref;
+        } else if (mem.eql(u8, k, "expression")) {
+            if (cur.peek() == '"') {
+                if (cur.readString(max_name_bytes)) |expr| {
+                    req.expression = expr;
+                    req.has_expression = true;
+                } else return false;
+            } else if (!cur.skipValue(0)) return false;
+        } else {
+            if (!cur.skipValue(0)) return false;
+        }
+        if (cur.consumeChar(',')) continue;
+        return cur.consumeChar('}');
+    }
+}
+
+fn parseDapRequest(payload: []const u8) ?ParsedRequest {
+    var cur: JsonCursor = .{ .src = payload };
+    if (!cur.consumeChar('{')) return null;
+
+    var req: ParsedRequest = .{};
+    if (cur.consumeChar('}')) return req;
+
+    while (true) {
+        const key = cur.readString(64) orelse return null;
+        if (!cur.consumeChar(':')) return null;
+        const k = key.slice();
+        if (mem.eql(u8, k, "seq")) {
+            if (cur.readU32()) |s| req.seq = s;
+        } else if (mem.eql(u8, k, "type")) {
+            if (cur.peek() == '"') {
+                const t = cur.readString(32) orelse return null;
+                req.is_request = mem.eql(u8, t.slice(), "request");
+            } else if (!cur.skipValue(0)) return null;
+        } else if (mem.eql(u8, k, "command")) {
+            if (cur.peek() == '"') {
+                req.command = cur.readString(64) orelse return null;
+            } else if (!cur.skipValue(0)) return null;
+        } else if (mem.eql(u8, k, "arguments")) {
+            if (!parseArgumentsObject(&cur, &req)) return null;
+        } else {
+            if (!cur.skipValue(0)) return null;
+        }
+        if (cur.consumeChar(',')) continue;
+        if (!cur.consumeChar('}')) return null;
+        return req;
+    }
+}
+
+// ============================================================================
+// DAP Session Controller
+// ============================================================================
+
+const max_bp_id_map_entries: usize = max_breakpoints_per_file * 4;
+
+const PendingBreakpointFile = struct {
+    source_path: TextBuf(max_path_bytes) = .empty(),
+    lines: [max_breakpoints_per_file]u32 = @splat(0),
+    ids: [max_breakpoints_per_file]u32 = @splat(0),
+    line_count: usize = 0,
+};
+
+const BreakpointIdMapEntry = struct {
+    backend_id: u32 = 0,
+    dap_id: u32 = 0,
+};
+
+/// Core DAP protocol session driving a `DebuggerBackend` over framed JSON streams.
+///
+/// Handles the full DAP lifecycle: `initialize`, `launch`, `setBreakpoints`,
+/// `setExceptionBreakpoints`, `configurationDone`, `threads`, `stackTrace`, `scopes`,
+/// `variables`, `evaluate`, `continue`, `next`, `stepIn`, `stepOut`, `pause`,
+/// `terminate`, and `disconnect`, emitting `initialized`, `breakpoint`, `stopped`,
+/// `output`, `exited`, and `terminated` events.
+pub const DapSession = struct {
+    next_seq: u32 = 1,
+    next_bp_id: u32 = 1,
+    state: SessionState = .idle,
+    entry_stop_policy: EntryStopPolicy = .run_immediately,
+    configuration_done: bool = false,
+    should_exit: bool = false,
+    terminated_emitted: bool = false,
+    pending_breakpoints: [max_pending_breakpoint_files]PendingBreakpointFile = @splat(.{}),
+    pending_breakpoint_count: usize = 0,
+    bp_id_map: [max_bp_id_map_entries]BreakpointIdMapEntry = @splat(.{}),
+    bp_id_map_count: usize = 0,
+
+    /// Initializes a fresh DAP session state machine.
+    pub fn init() DapSession {
+        return .{};
+    }
+
+    /// Serves framed DAP requests from `reader` and writes responses/events to `writer`
+    /// until `disconnect` is processed or EOF is reached, always terminating `backend`.
+    pub fn serve(
+        self: *DapSession,
+        gpa: Allocator,
+        backend: DebuggerBackend,
+        reader: *Io.Reader,
+        writer: *Io.Writer,
+    ) !void {
+        defer {
+            backend.terminate();
+            self.state = .terminated;
+        }
+        while (!self.should_exit) {
+            var maybe_payload = readMessage(gpa, reader) catch |err| switch (err) {
+                error.UnexpectedEof => break,
+                else => return err,
+            };
+            if (maybe_payload) |*payload| {
+                defer payload.deinit(gpa);
+                try self.handlePayload(gpa, backend, payload.constSlice(), writer);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Parses and dispatches a single raw JSON DAP message body.
+    pub fn handlePayload(
+        self: *DapSession,
+        gpa: Allocator,
+        backend: DebuggerBackend,
+        payload: []const u8,
+        writer: *Io.Writer,
+    ) !void {
+        const req = parseDapRequest(payload) orelse return;
+        if (!req.is_request or req.command.isEmpty()) return;
+
+        const command = req.command.slice();
+        if (mem.eql(u8, command, "initialize")) {
+            try self.handleInitialize(gpa, req.seq, writer);
+        } else if (mem.eql(u8, command, "launch")) {
+            try self.handleLaunch(gpa, backend, &req, writer);
+        } else if (mem.eql(u8, command, "setBreakpoints")) {
+            try self.handleSetBreakpoints(gpa, backend, &req, writer);
+        } else if (mem.eql(u8, command, "setExceptionBreakpoints")) {
+            try self.handleSetExceptionBreakpoints(gpa, req.seq, writer);
+        } else if (mem.eql(u8, command, "configurationDone")) {
+            try self.handleConfigurationDone(gpa, backend, req.seq, writer);
+        } else if (mem.eql(u8, command, "threads")) {
+            try self.handleThreads(gpa, req.seq, writer);
+        } else if (mem.eql(u8, command, "stackTrace")) {
+            try self.handleStackTrace(gpa, backend, req.seq, writer);
+        } else if (mem.eql(u8, command, "scopes")) {
+            try self.handleScopes(gpa, req.seq, req.frame_id, writer);
+        } else if (mem.eql(u8, command, "variables")) {
+            try self.handleVariables(gpa, backend, req.seq, req.variables_ref, writer);
+        } else if (mem.eql(u8, command, "evaluate")) {
+            try self.handleEvaluate(gpa, backend, &req, writer);
+        } else if (mem.eql(u8, command, "continue")) {
+            try self.handleContinue(gpa, backend, req.seq, writer);
+        } else if (mem.eql(u8, command, "next")) {
+            try self.handleStep(gpa, backend, req.seq, "next", .step_over, writer);
+        } else if (mem.eql(u8, command, "stepIn")) {
+            try self.handleStep(gpa, backend, req.seq, "stepIn", .step_in, writer);
+        } else if (mem.eql(u8, command, "stepOut")) {
+            try self.handleStep(gpa, backend, req.seq, "stepOut", .step_out, writer);
+        } else if (mem.eql(u8, command, "pause")) {
+            try self.sendSuccessEmpty(gpa, req.seq, "pause", writer);
+        } else if (mem.eql(u8, command, "terminate")) {
+            try self.handleTerminate(gpa, backend, req.seq, writer);
+        } else if (mem.eql(u8, command, "disconnect")) {
+            try self.handleDisconnect(gpa, backend, req.seq, writer);
+        } else {
+            const msg = TextBuf(max_name_bytes).fromFmt("unsupported DAP request: {s}", .{command});
+            try self.sendErrorResponse(gpa, req.seq, command, msg.slice(), writer);
+        }
+    }
+
+    fn allocSeq(self: *DapSession) u32 {
+        const seq = self.next_seq;
+        self.next_seq +%= 1;
+        return seq;
+    }
+
+    /// Allocates a globally unique non-zero DAP breakpoint ID across all files and
+    /// both pre-launch staged and post-launch `setBreakpoints` calls.
+    fn allocBpId(self: *DapSession) u32 {
+        const id = self.next_bp_id;
+        self.next_bp_id +%= 1;
+        if (self.next_bp_id == 0) self.next_bp_id = 1;
+        return id;
+    }
+
+    fn recordBpIdMapping(self: *DapSession, backend_id: u32, dap_id: u32) void {
+        if (backend_id == 0 or dap_id == 0) return;
+        for (self.bp_id_map[0..self.bp_id_map_count]) |*entry| {
+            if (entry.backend_id == backend_id) {
+                entry.dap_id = dap_id;
+                return;
+            }
+        }
+        if (self.bp_id_map_count < max_bp_id_map_entries) {
+            self.bp_id_map[self.bp_id_map_count] = .{
+                .backend_id = backend_id,
+                .dap_id = dap_id,
+            };
+            self.bp_id_map_count += 1;
+        }
+    }
+
+    fn mapBackendBpId(self: *const DapSession, backend_id: u32) u32 {
+        for (self.bp_id_map[0..self.bp_id_map_count]) |*entry| {
+            if (entry.backend_id == backend_id) return entry.dap_id;
+        }
+        return backend_id;
+    }
+
+    fn handleInitialize(self: *DapSession, gpa: Allocator, req_seq: u32, writer: *Io.Writer) !void {
+        self.state = .initialized;
+        self.configuration_done = false;
+        self.next_bp_id = 1;
+        self.pending_breakpoint_count = 0;
+        self.bp_id_map_count = 0;
+
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"initialize\",\"body\":{{\"supportsConfigurationDoneRequest\":true,\"supportsTerminateRequest\":true,\"supportsEvaluateForHovers\":true,\"supportsSteppingGranularity\":false,\"supportsFunctionBreakpoints\":false}}}}",
+            .{ self.allocSeq(), req_seq },
+        );
+
+        try writeMessage(writer, buf.written());
+        try self.emitInitializedEvent(gpa, writer);
+    }
+
+    fn handleLaunch(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req: *const ParsedRequest, writer: *Io.Writer) !void {
+        if (!req.has_arguments) {
+            try self.sendErrorResponse(gpa, req.seq, "launch", "missing launch arguments", writer);
+            return;
+        }
+        if (!req.has_program or req.program.isEmpty()) {
+            try self.sendErrorResponse(gpa, req.seq, "launch", "missing required 'program' path in launch request", writer);
+            return;
+        }
+
+        const program = req.program.slice();
+        const cwd: ?[]const u8 = if (req.has_cwd and !req.cwd.isEmpty()) req.cwd.slice() else null;
+        self.entry_stop_policy = req.entry_stop_policy;
+
+        backend.launch(program, cwd, req.launch_args[0..req.launch_arg_count]) catch |err| {
+            const msg = TextBuf(max_value_bytes).fromFmt("failed to launch '{s}': {s}", .{ program, @errorName(err) });
+            try self.sendErrorResponse(gpa, req.seq, "launch", msg.slice(), writer);
+            return;
+        };
+
+        self.state = .launched;
+        self.terminated_emitted = false;
+        self.bp_id_map_count = 0;
+
+        try self.sendSuccessEmpty(gpa, req.seq, "launch", writer);
+
+        // Apply any breakpoints staged before `launch` arrived, preserving each breakpoint's
+        // provisional DAP ID while recording `backend_id -> dap_id` for `hitBreakpointIds`,
+        // and emit DAP `breakpoint` (`changed`) events so VS Code flips hollow dots to verified.
+        if (self.pending_breakpoint_count > 0) {
+            const pending_count = self.pending_breakpoint_count;
+            var resolved_buf: [max_breakpoints_per_file]ResolvedBreakpoint = @splat(.{});
+            for (0..pending_count) |file_idx| {
+                const line_count = self.pending_breakpoints[file_idx].line_count;
+                const n = backend.setBreakpoints(
+                    self.pending_breakpoints[file_idx].source_path.slice(),
+                    self.pending_breakpoints[file_idx].lines[0..line_count],
+                    &resolved_buf,
+                ) catch 0;
+                const mapped_n = @min(n, line_count);
+                for (0..mapped_n) |idx| {
+                    const dap_id = self.pending_breakpoints[file_idx].ids[idx];
+                    self.recordBpIdMapping(resolved_buf[idx].id, dap_id);
+                    resolved_buf[idx].id = dap_id;
+                    try self.emitBreakpointChangedEvent(gpa, &resolved_buf[idx], writer);
+                }
+            }
+            self.pending_breakpoint_count = 0;
+        }
+
+        // If the client already sent `configurationDone` before `launch`, begin execution
+        // (or halt on entry) now instead of deadlocking.
+        if (self.configuration_done) {
+            try self.startAfterConfiguration(gpa, backend, writer);
+        }
+    }
+
+    fn handleSetBreakpoints(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req: *const ParsedRequest, writer: *Io.Writer) !void {
+        if (!req.has_arguments) {
+            try self.sendErrorResponse(gpa, req.seq, "setBreakpoints", "missing setBreakpoints arguments", writer);
+            return;
+        }
+        const source_path = if (req.has_source_path and !req.source_path.isEmpty())
+            req.source_path.slice()
+        else if (req.has_source_name and !req.source_name.isEmpty())
+            req.source_name.slice()
+        else {
+            try self.sendErrorResponse(gpa, req.seq, "setBreakpoints", "missing source.path in setBreakpoints", writer);
+            return;
+        };
+
+        const lines = req.bp_lines[0..req.bp_line_count];
+        var resolved_buf: [max_breakpoints_per_file]ResolvedBreakpoint = @splat(.{});
+        var resolved_count: usize = 0;
+
+        if (self.state == .idle or self.state == .initialized) {
+            // Stage breakpoints until `launch` opens the ELF/DWARF image, assigning unique
+            // monotonic DAP IDs across all files so `breakpoint` (`changed`) events correlate 1:1.
+            var staged_ids: [max_breakpoints_per_file]u32 = @splat(0);
+            for (lines, 0..) |line, idx| {
+                const dap_id = self.allocBpId();
+                staged_ids[idx] = dap_id;
+                resolved_buf[idx] = .{
+                    .id = dap_id,
+                    .requested_line = line,
+                    .resolved_line = line,
+                    .status = .unverified,
+                    .message = TextBuf(max_name_bytes).fromSliceTrunc("pending target launch"),
+                };
+            }
+            self.stagePendingBreakpoints(source_path, lines, staged_ids[0..lines.len]);
+            resolved_count = lines.len;
+        } else {
+            resolved_count = backend.setBreakpoints(
+                source_path,
+                lines,
+                &resolved_buf,
+            ) catch |err| {
+                const msg = TextBuf(max_name_bytes).fromFmt("setBreakpoints failed: {s}", .{@errorName(err)});
+                try self.sendErrorResponse(gpa, req.seq, "setBreakpoints", msg.slice(), writer);
+                return;
+            };
+            for (resolved_buf[0..resolved_count]) |*bp| {
+                const dap_id = self.allocBpId();
+                self.recordBpIdMapping(bp.id, dap_id);
+                bp.id = dap_id;
+            }
+        }
+
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"setBreakpoints\",\"body\":{{\"breakpoints\":[",
+            .{ self.allocSeq(), req.seq },
+        );
+        for (resolved_buf[0..resolved_count], 0..) |*bp, idx| {
+            if (idx > 0) try buf.writer.writeByte(',');
+            try buf.writer.writeByte('{');
+            if (bp.id != 0) {
+                try buf.writer.print("\"id\":{d},", .{bp.id});
+            }
+            const verified_str = if (bp.status == .verified) "true" else "false";
+            const line_num = if (bp.resolved_line != 0) bp.resolved_line else bp.requested_line;
+            try buf.writer.print("\"verified\":{s},\"line\":{d}", .{ verified_str, line_num });
+            if (!bp.message.isEmpty()) {
+                try buf.writer.writeAll(",\"message\":");
+                try writeJsonString(&buf.writer, bp.message.slice());
+            }
+            try buf.writer.writeByte('}');
+        }
+        try buf.writer.writeAll("]}}");
+
+        try writeMessage(writer, buf.written());
+    }
+
+    fn stagePendingBreakpoints(self: *DapSession, source_path: []const u8, lines: []const u32, ids: []const u32) void {
+        const copy_len = @min(@min(lines.len, ids.len), max_breakpoints_per_file);
+        for (self.pending_breakpoints[0..self.pending_breakpoint_count]) |*existing| {
+            if (mem.eql(u8, existing.source_path.slice(), source_path)) {
+                @memcpy(existing.lines[0..copy_len], lines[0..copy_len]);
+                @memcpy(existing.ids[0..copy_len], ids[0..copy_len]);
+                existing.line_count = copy_len;
+                return;
+            }
+        }
+        if (self.pending_breakpoint_count >= max_pending_breakpoint_files) return;
+        var slot = &self.pending_breakpoints[self.pending_breakpoint_count];
+        slot.source_path = TextBuf(max_path_bytes).fromSliceTrunc(source_path);
+        @memcpy(slot.lines[0..copy_len], lines[0..copy_len]);
+        @memcpy(slot.ids[0..copy_len], ids[0..copy_len]);
+        slot.line_count = copy_len;
+        self.pending_breakpoint_count += 1;
+    }
+
+    fn handleSetExceptionBreakpoints(self: *DapSession, gpa: Allocator, req_seq: u32, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"setExceptionBreakpoints\",\"body\":{{\"breakpoints\":[]}}}}",
+            .{ self.allocSeq(), req_seq },
+        );
+        try writeMessage(writer, buf.written());
+    }
+
+    fn handleConfigurationDone(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+        self.configuration_done = true;
+        try self.sendSuccessEmpty(gpa, req_seq, "configurationDone", writer);
+        if (self.state != .launched) return;
+        try self.startAfterConfiguration(gpa, backend, writer);
+    }
+
+    fn startAfterConfiguration(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, writer: *Io.Writer) !void {
+        switch (self.entry_stop_policy) {
+            .stop_on_entry => {
+                self.state = .stopped;
+                try self.emitStopEvent(gpa, .{
+                    .stopped = .{
+                        .reason = .entry,
+                        .thread_id = 1,
+                    },
+                }, writer);
+            },
+            .run_immediately => {
+                try self.runAndEmitStop(gpa, backend, .run, writer);
+            },
+        }
+    }
+
+    fn handleThreads(self: *DapSession, gpa: Allocator, req_seq: u32, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"threads\",\"body\":{{\"threads\":[{{\"id\":1,\"name\":\"main\"}}]}}}}",
+            .{ self.allocSeq(), req_seq },
+        );
+        try writeMessage(writer, buf.written());
+    }
+
+    fn handleStackTrace(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+        var frames: [max_stack_frames]StackFrame = @splat(.{});
+        const count = backend.stackTrace(&frames) catch |err| {
+            const msg = TextBuf(max_name_bytes).fromFmt("stackTrace failed: {s}", .{@errorName(err)});
+            try self.sendErrorResponse(gpa, req_seq, "stackTrace", msg.slice(), writer);
+            return;
+        };
+
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"stackTrace\",\"body\":{{\"stackFrames\":[",
+            .{ self.allocSeq(), req_seq },
+        );
+        for (frames[0..count], 0..) |*frame, idx| {
+            if (idx > 0) try buf.writer.writeByte(',');
+            try buf.writer.print("{{\"id\":{d},\"name\":", .{frame.id});
+            try writeJsonString(&buf.writer, if (!frame.name.isEmpty()) frame.name.slice() else "<unknown>");
+            if (!frame.source_path.isEmpty()) {
+                try buf.writer.writeAll(",\"source\":{\"name\":");
+                try writeJsonString(&buf.writer, pathBasename(frame.source_path.slice()));
+                try buf.writer.writeAll(",\"path\":");
+                try writeJsonString(&buf.writer, frame.source_path.slice());
+                try buf.writer.writeByte('}');
+            }
+            try buf.writer.print(",\"line\":{d},\"column\":{d}", .{ frame.line, frame.column });
+            if (frame.pc != 0) {
+                try buf.writer.print(",\"instructionPointerReference\":\"0x{x}\"", .{frame.pc});
+            }
+            try buf.writer.writeByte('}');
+        }
+        try buf.writer.print("],\"totalFrames\":{d}}}}}", .{count});
+
+        try writeMessage(writer, buf.written());
+    }
+
+    fn handleScopes(self: *DapSession, gpa: Allocator, req_seq: u32, frame_id: u32, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"scopes\",\"body\":{{\"scopes\":[{{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":{d},\"expensive\":false}},{{\"name\":\"Registers\",\"presentationHint\":\"registers\",\"variablesReference\":{d},\"expensive\":false}}]}}}}",
+            .{
+                self.allocSeq(),
+                req_seq,
+                encodeScopeRef(frame_id, .locals),
+                encodeScopeRef(frame_id, .registers),
+            },
+        );
+        try writeMessage(writer, buf.written());
+    }
+
+    fn handleVariables(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, var_ref: u32, writer: *Io.Writer) !void {
+        const decoded = decodeScopeRef(var_ref) orelse {
+            try self.sendVariablesResponse(gpa, req_seq, &.{}, writer);
+            return;
+        };
+
+        var vars: [max_variables_per_scope]VariableEntry = @splat(.{});
+        const count = backend.readVariables(decoded.scope, decoded.frame_id, &vars) catch |err| {
+            const msg = TextBuf(max_name_bytes).fromFmt("readVariables failed: {s}", .{@errorName(err)});
+            try self.sendErrorResponse(gpa, req_seq, "variables", msg.slice(), writer);
+            return;
+        };
+
+        try self.sendVariablesResponse(gpa, req_seq, vars[0..count], writer);
+    }
+
+    fn sendVariablesResponse(self: *DapSession, gpa: Allocator, req_seq: u32, vars: []const VariableEntry, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"variables\",\"body\":{{\"variables\":[",
+            .{ self.allocSeq(), req_seq },
+        );
+        for (vars, 0..) |*v, idx| {
+            if (idx > 0) try buf.writer.writeByte(',');
+            try buf.writer.writeAll("{\"name\":");
+            try writeJsonString(&buf.writer, v.name.slice());
+            try buf.writer.writeAll(",\"value\":");
+            try writeJsonString(&buf.writer, v.value.slice());
+            if (!v.type_name.isEmpty()) {
+                try buf.writer.writeAll(",\"type\":");
+                try writeJsonString(&buf.writer, v.type_name.slice());
+            }
+            try buf.writer.print(",\"variablesReference\":{d}}}", .{v.variables_reference});
+        }
+        try buf.writer.writeAll("]}}");
+
+        try writeMessage(writer, buf.written());
+    }
+
+    fn handleEvaluate(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req: *const ParsedRequest, writer: *Io.Writer) !void {
+        if (!req.has_expression) {
+            try self.sendErrorResponse(gpa, req.seq, "evaluate", "missing expression", writer);
+            return;
+        }
+        const trimmed = mem.trim(u8, req.expression.slice(), " \t\r\n");
+        const expr = if (trimmed.len > 1 and trimmed[0] == '$') trimmed[1..] else trimmed;
+
+        var vars: [max_variables_per_scope]VariableEntry = @splat(.{});
+        const scopes = [_]VariableScope{ .locals, .registers };
+        for (scopes) |scope| {
+            const count = backend.readVariables(scope, req.frame_id, &vars) catch 0;
+            for (vars[0..count]) |*entry| {
+                if (mem.eql(u8, entry.name.slice(), expr)) {
+                    var buf: Io.Writer.Allocating = .init(gpa);
+                    defer buf.deinit();
+                    try buf.writer.print(
+                        "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"evaluate\",\"body\":{{\"result\":",
+                        .{ self.allocSeq(), req.seq },
+                    );
+                    try writeJsonString(&buf.writer, entry.value.slice());
+                    if (!entry.type_name.isEmpty()) {
+                        try buf.writer.writeAll(",\"type\":");
+                        try writeJsonString(&buf.writer, entry.type_name.slice());
+                    }
+                    try buf.writer.print(",\"variablesReference\":{d}}}}}", .{entry.variables_reference});
+
+                    try writeMessage(writer, buf.written());
+                    return;
+                }
+            }
+        }
+
+        const msg = TextBuf(max_name_bytes).fromFmt("symbol not found: {s}", .{expr});
+        try self.sendErrorResponse(gpa, req.seq, "evaluate", msg.slice(), writer);
+    }
+
+    fn handleContinue(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":\"continue\",\"body\":{{\"allThreadsContinued\":true}}}}",
+            .{ self.allocSeq(), req_seq },
+        );
+        try writeMessage(writer, buf.written());
+        try self.runAndEmitStop(gpa, backend, .run, writer);
+    }
+
+    fn handleStep(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, command: []const u8, mode: StepMode, writer: *Io.Writer) !void {
+        try self.sendSuccessEmpty(gpa, req_seq, command, writer);
+        try self.runAndEmitStop(gpa, backend, mode, writer);
+    }
+
+    fn handleTerminate(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+        backend.terminate();
+        self.state = .terminated;
+        try self.sendSuccessEmpty(gpa, req_seq, "terminate", writer);
+        try self.drainAndEmitOutput(gpa, backend, writer);
+        if (!self.terminated_emitted) {
+            self.terminated_emitted = true;
+            try self.emitTerminatedEvent(gpa, writer);
+        }
+    }
+
+    fn handleDisconnect(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, req_seq: u32, writer: *Io.Writer) !void {
+        backend.terminate();
+        self.state = .terminated;
+        self.should_exit = true;
+        try self.sendSuccessEmpty(gpa, req_seq, "disconnect", writer);
+    }
+
+    fn runAndEmitStop(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, mode: StepMode, writer: *Io.Writer) !void {
+        const stop_event = backend.resumeTarget(mode) catch |err| {
+            try self.drainAndEmitOutput(gpa, backend, writer);
+            const msg = TextBuf(max_value_bytes).fromFmt("target execution error: {s}\n", .{@errorName(err)});
+            try self.emitOutputEvent(gpa, .console, msg.slice(), writer);
+            if (!self.terminated_emitted) {
+                self.terminated_emitted = true;
+                self.state = .terminated;
+                try self.emitTerminatedEvent(gpa, writer);
+            }
+            return;
+        };
+
+        try self.drainAndEmitOutput(gpa, backend, writer);
+        try self.emitStopEvent(gpa, stop_event, writer);
+    }
+
+    fn drainAndEmitOutput(self: *DapSession, gpa: Allocator, backend: DebuggerBackend, writer: *Io.Writer) !void {
+        var chunks: [max_output_chunks_per_drain]OutputChunk = @splat(.{});
+        var rounds: usize = 0;
+        while (rounds < 64) : (rounds += 1) {
+            const n = backend.drainOutput(&chunks);
+            if (n == 0) break;
+            for (chunks[0..n]) |*chunk| {
+                if (!chunk.text.isEmpty()) {
+                    try self.emitOutputEvent(gpa, chunk.category, chunk.text.slice(), writer);
+                }
+            }
+            if (n < chunks.len) break;
+        }
+    }
+
+    fn emitStopEvent(self: *DapSession, gpa: Allocator, ev: StopEvent, writer: *Io.Writer) !void {
+        switch (ev) {
+            .stopped => |s| {
+                self.state = .stopped;
+                var buf: Io.Writer.Allocating = .init(gpa);
+                defer buf.deinit();
+                try buf.writer.print(
+                    "{{\"seq\":{d},\"type\":\"event\",\"event\":\"stopped\",\"body\":{{\"reason\":",
+                    .{self.allocSeq()},
+                );
+                try writeJsonString(&buf.writer, s.reason.dapName());
+                try buf.writer.print(",\"threadId\":{d},\"allThreadsStopped\":true", .{s.thread_id});
+                if (!s.description.isEmpty()) {
+                    try buf.writer.writeAll(",\"description\":");
+                    try writeJsonString(&buf.writer, s.description.slice());
+                }
+                if (s.breakpoint_id) |backend_bp_id| {
+                    const dap_bp_id = self.mapBackendBpId(backend_bp_id);
+                    try buf.writer.print(",\"hitBreakpointIds\":[{d}]", .{dap_bp_id});
+                }
+                try buf.writer.writeAll("}}");
+                try writeMessage(writer, buf.written());
+            },
+            .exited => |e| {
+                self.state = .exited;
+                try self.emitExitedEvent(gpa, e.exit_code, writer);
+                if (!self.terminated_emitted) {
+                    self.terminated_emitted = true;
+                    self.state = .terminated;
+                    try self.emitTerminatedEvent(gpa, writer);
+                }
+            },
+            .terminated => |t| {
+                self.state = .terminated;
+                const exit_code: i32 = if (t.signal != 0) 128 + @as(i32, @intCast(t.signal)) else 0;
+                try self.emitExitedEvent(gpa, exit_code, writer);
+                if (!self.terminated_emitted) {
+                    self.terminated_emitted = true;
+                    try self.emitTerminatedEvent(gpa, writer);
+                }
+            },
+        }
+    }
+
+    fn emitInitializedEvent(self: *DapSession, gpa: Allocator, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"event\",\"event\":\"initialized\"}}",
+            .{self.allocSeq()},
+        );
+        try writeMessage(writer, buf.written());
+    }
+
+    fn emitBreakpointChangedEvent(self: *DapSession, gpa: Allocator, bp: *const ResolvedBreakpoint, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"event\",\"event\":\"breakpoint\",\"body\":{{\"reason\":\"changed\",\"breakpoint\":{{",
+            .{self.allocSeq()},
+        );
+        if (bp.id != 0) {
+            try buf.writer.print("\"id\":{d},", .{bp.id});
+        }
+        const verified_str = if (bp.status == .verified) "true" else "false";
+        const line_num = if (bp.resolved_line != 0) bp.resolved_line else bp.requested_line;
+        try buf.writer.print("\"verified\":{s},\"line\":{d}", .{ verified_str, line_num });
+        if (!bp.message.isEmpty()) {
+            try buf.writer.writeAll(",\"message\":");
+            try writeJsonString(&buf.writer, bp.message.slice());
+        }
+        try buf.writer.writeAll("}}}");
+        try writeMessage(writer, buf.written());
+    }
+
+    fn emitOutputEvent(self: *DapSession, gpa: Allocator, category: OutputCategory, text: []const u8, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"event\",\"event\":\"output\",\"body\":{{\"category\":",
+            .{self.allocSeq()},
+        );
+        try writeJsonString(&buf.writer, category.dapName());
+        try buf.writer.writeAll(",\"output\":");
+        try writeJsonString(&buf.writer, text);
+        try buf.writer.writeAll("}}");
+        try writeMessage(writer, buf.written());
+    }
+
+    fn emitExitedEvent(self: *DapSession, gpa: Allocator, exit_code: i32, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"event\",\"event\":\"exited\",\"body\":{{\"exitCode\":{d}}}}}",
+            .{ self.allocSeq(), exit_code },
+        );
+        try writeMessage(writer, buf.written());
+    }
+
+    fn emitTerminatedEvent(self: *DapSession, gpa: Allocator, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"event\",\"event\":\"terminated\"}}",
+            .{self.allocSeq()},
+        );
+        try writeMessage(writer, buf.written());
+    }
+
+    fn sendSuccessEmpty(self: *DapSession, gpa: Allocator, req_seq: u32, command: []const u8, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":true,\"command\":",
+            .{ self.allocSeq(), req_seq },
+        );
+        try writeJsonString(&buf.writer, command);
+        try buf.writer.writeByte('}');
+        try writeMessage(writer, buf.written());
+    }
+
+    fn sendErrorResponse(self: *DapSession, gpa: Allocator, req_seq: u32, command: []const u8, message: []const u8, writer: *Io.Writer) !void {
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        try buf.writer.print(
+            "{{\"seq\":{d},\"type\":\"response\",\"request_seq\":{d},\"success\":false,\"command\":",
+            .{ self.allocSeq(), req_seq },
+        );
+        try writeJsonString(&buf.writer, command);
+        try buf.writer.writeAll(",\"message\":");
+        try writeJsonString(&buf.writer, message);
+        try buf.writer.writeByte('}');
+        try writeMessage(writer, buf.written());
+    }
+};
+
+/// Returns the filename portion after the last `/` or `\` separator.
+pub fn pathBasename(path: []const u8) []const u8 {
+    var i: usize = path.len;
+    while (i > 0) {
+        i -= 1;
+        if (path[i] == '/' or path[i] == '\\') return path[i + 1 ..];
+    }
+    return path;
+}
+
+// ============================================================================
+// Pure Core .zest Unit Tests (Mock DebuggerBackend)
+// ============================================================================
+
+const MockBackend = struct {
+    launched_program: TextBuf(max_path_bytes) = .empty(),
+    launched_cwd: TextBuf(max_path_bytes) = .empty(),
+    launched_arg_count: usize = 0,
+    first_arg: LaunchArg = .empty(),
+    breakpoint_calls: usize = 0,
+    last_bp_line: u32 = 0,
+    resume_calls: usize = 0,
+    last_step_mode: StepMode = .run,
+    terminated: bool = false,
+    pending_output_emitted: bool = false,
+    current_line: u32 = 12,
+
+    pub fn launch(self: *MockBackend, program: []const u8, cwd: ?[]const u8, args: []const LaunchArg) BackendError!void {
+        self.launched_program = TextBuf(max_path_bytes).fromSliceTrunc(program);
+        self.launched_cwd = if (cwd) |c| TextBuf(max_path_bytes).fromSliceTrunc(c) else .empty();
+        self.launched_arg_count = args.len;
+        if (args.len > 0) self.first_arg = args[0];
+    }
+
+    pub fn setBreakpoints(self: *MockBackend, source_path: []const u8, lines: []const u32, out_resolved: []ResolvedBreakpoint) BackendError!usize {
+        _ = source_path;
+        self.breakpoint_calls += 1;
+        const n = @min(lines.len, out_resolved.len);
+        for (0..n) |i| {
+            self.last_bp_line = lines[i];
+            out_resolved[i] = .{
+                .id = @intCast(i + 1),
+                .requested_line = lines[i],
+                .resolved_line = lines[i],
+                .address = 0x401000 + @as(u64, lines[i]) * 4,
+                .status = .verified,
+            };
+        }
+        return n;
+    }
+
+    pub fn resumeTarget(self: *MockBackend, mode: StepMode) BackendError!StopEvent {
+        self.resume_calls += 1;
+        self.last_step_mode = mode;
+        return switch (self.resume_calls) {
+            1 => .{
+                .stopped = .{
+                    .reason = .breakpoint,
+                    .thread_id = 1,
+                    .pc = 0x401030,
+                    .breakpoint_id = 1,
+                },
+            },
+            2 => blk: {
+                self.current_line = 13;
+                break :blk .{
+                    .stopped = .{
+                        .reason = .step,
+                        .thread_id = 1,
+                        .pc = 0x401038,
+                    },
+                };
+            },
+            else => .{
+                .exited = .{ .exit_code = 0 },
+            },
+        };
+    }
+
+    pub fn stackTrace(self: *MockBackend, out_frames: []StackFrame) BackendError!usize {
+        if (out_frames.len == 0) return 0;
+        out_frames[0] = .{
+            .id = 0,
+            .name = TextBuf(max_name_bytes).fromSliceTrunc("addNumbers"),
+            .source_path = TextBuf(max_path_bytes).fromSliceTrunc("/workspace/math.zest"),
+            .line = self.current_line,
+            .column = 5,
+            .pc = 0x401030,
+        };
+        return 1;
+    }
+
+    pub fn readVariables(self: *MockBackend, scope: VariableScope, frame_id: u32, out_vars: []VariableEntry) BackendError!usize {
+        _ = self;
+        if (frame_id != 0 or out_vars.len == 0) return 0;
+        switch (scope) {
+            .locals => {
+                out_vars[0] = .{
+                    .name = TextBuf(max_name_bytes).fromSliceTrunc("sum"),
+                    .value = TextBuf(max_value_bytes).fromSliceTrunc("42"),
+                    .type_name = TextBuf(max_type_bytes).fromSliceTrunc("i64"),
+                };
+                return 1;
+            },
+            .registers => {
+                out_vars[0] = .{
+                    .name = TextBuf(max_name_bytes).fromSliceTrunc("rip"),
+                    .value = TextBuf(max_value_bytes).fromSliceTrunc("0x0000000000401030"),
+                    .type_name = TextBuf(max_type_bytes).fromSliceTrunc("u64"),
+                };
+                return 1;
+            },
+        }
+    }
+
+    pub fn terminate(self: *MockBackend) void {
+        self.terminated = true;
+    }
+
+    pub fn drainOutput(self: *MockBackend, out_chunks: []OutputChunk) usize {
+        if (self.pending_output_emitted or out_chunks.len == 0) return 0;
+        self.pending_output_emitted = true;
+        out_chunks[0] = .{
+            .category = .stdout,
+            .text = TextBuf(max_output_chunk_bytes).fromSliceTrunc("hello from debuggee\n"),
+        };
+        return 1;
+    }
+};
+
+comptime {
+    DebuggerBackend.assertImpl(MockBackend);
+}
+
+fn appendFramedRequest(buf: *Io.Writer.Allocating, json_body: []const u8) !void {
+    try writeMessage(&buf.writer, json_body);
+}
+
+test "DAP Content-Length framing round-trip and header validation" {
+    const gpa = std.testing.allocator;
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    try writeMessage(&out.writer, "{\"seq\":1,\"type\":\"request\"}");
+    try writeMessage(&out.writer, "{\"seq\":2,\"type\":\"event\"}");
+
+    var reader: Io.Reader = .fixed(out.written());
+
+    var m1 = (try readMessage(gpa, &reader)).?;
+    defer m1.deinit(gpa);
+    try std.testing.expectEqualStrings("{\"seq\":1,\"type\":\"request\"}", m1.constSlice());
+
+    var m2 = (try readMessage(gpa, &reader)).?;
+    defer m2.deinit(gpa);
+    try std.testing.expectEqualStrings("{\"seq\":2,\"type\":\"event\"}", m2.constSlice());
+
+    if (try readMessage(gpa, &reader)) |extra| {
+        var owned_extra = extra;
+        owned_extra.deinit(gpa);
+        return error.TestUnexpectedResult;
+    }
+
+    var bad_dup: Io.Reader = .fixed("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}");
+    if (readMessage(gpa, &bad_dup)) |maybe_msg| {
+        if (maybe_msg) |m| {
+            var owned = m;
+            owned.deinit(gpa);
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidHeader, err);
+    }
+
+    var bad_sign: Io.Reader = .fixed("Content-Length: +2\r\n\r\n{}");
+    if (readMessage(gpa, &bad_sign)) |maybe_msg| {
+        if (maybe_msg) |m| {
+            var owned = m;
+            owned.deinit(gpa);
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidHeader, err);
+    }
+
+    var missing_len: Io.Reader = .fixed("Content-Type: application/json\r\n\r\n{}");
+    if (readMessage(gpa, &missing_len)) |maybe_msg| {
+        if (maybe_msg) |m| {
+            var owned = m;
+            owned.deinit(gpa);
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidHeader, err);
+    }
+}
+
+test "encodeScopeRef and decodeScopeRef round-trip cleanly" {
+    try std.testing.expect(decodeScopeRef(0) == null);
+
+    const loc0 = encodeScopeRef(0, .locals);
+    const reg0 = encodeScopeRef(0, .registers);
+    const loc3 = encodeScopeRef(3, .locals);
+    const reg3 = encodeScopeRef(3, .registers);
+
+    try std.testing.expect(loc0 != 0 and reg0 != 0 and loc0 != reg0);
+    try std.testing.expectEqual(@as(u32, 0), decodeScopeRef(loc0).?.frame_id);
+    try std.testing.expectEqual(VariableScope.locals, decodeScopeRef(loc0).?.scope);
+    try std.testing.expectEqual(@as(u32, 0), decodeScopeRef(reg0).?.frame_id);
+    try std.testing.expectEqual(VariableScope.registers, decodeScopeRef(reg0).?.scope);
+    try std.testing.expectEqual(@as(u32, 3), decodeScopeRef(loc3).?.frame_id);
+    try std.testing.expectEqual(VariableScope.locals, decodeScopeRef(loc3).?.scope);
+    try std.testing.expectEqual(@as(u32, 3), decodeScopeRef(reg3).?.frame_id);
+    try std.testing.expectEqual(VariableScope.registers, decodeScopeRef(reg3).?.scope);
+}
+
+test "DapSession drives full lifecycle with MockBackend" {
+    const gpa = std.testing.allocator;
+
+    var input: Io.Writer.Allocating = .init(gpa);
+    defer input.deinit();
+
+    try appendFramedRequest(&input, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"zest\"}}");
+    try appendFramedRequest(&input, "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/workspace/app\",\"cwd\":\"/workspace\",\"args\":[\"--fast\"]}}");
+    try appendFramedRequest(&input, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/workspace/math.zest\"},\"breakpoints\":[{\"line\":12}]}}");
+    try appendFramedRequest(&input, "{\"seq\":4,\"type\":\"request\",\"command\":\"setExceptionBreakpoints\",\"arguments\":{\"filters\":[]}}");
+    try appendFramedRequest(&input, "{\"seq\":5,\"type\":\"request\",\"command\":\"configurationDone\"}");
+    try appendFramedRequest(&input, "{\"seq\":6,\"type\":\"request\",\"command\":\"threads\"}");
+    try appendFramedRequest(&input, "{\"seq\":7,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
+    try appendFramedRequest(&input, "{\"seq\":8,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":0}}");
+    try appendFramedRequest(&input, "{\"seq\":9,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1}}");
+    try appendFramedRequest(&input, "{\"seq\":10,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":2}}");
+    try appendFramedRequest(&input, "{\"seq\":11,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"sum\",\"frameId\":0}}");
+    try appendFramedRequest(&input, "{\"seq\":12,\"type\":\"request\",\"command\":\"next\",\"arguments\":{\"threadId\":1}}");
+    try appendFramedRequest(&input, "{\"seq\":13,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}");
+    try appendFramedRequest(&input, "{\"seq\":14,\"type\":\"request\",\"command\":\"disconnect\"}");
+
+    var mock: MockBackend = .{};
+    var session = DapSession.init();
+
+    var reader: Io.Reader = .fixed(input.written());
+    var output: Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+
+    try session.serve(gpa, &mock, &reader, &output.writer);
+
+    try std.testing.expectEqualStrings("/workspace/app", mock.launched_program.slice());
+    try std.testing.expectEqualStrings("/workspace", mock.launched_cwd.slice());
+    try std.testing.expectEqual(@as(usize, 1), mock.launched_arg_count);
+    try std.testing.expectEqualStrings("--fast", mock.first_arg.slice());
+    try std.testing.expectEqual(@as(usize, 1), mock.breakpoint_calls);
+    try std.testing.expectEqual(@as(u32, 12), mock.last_bp_line);
+    try std.testing.expectEqual(@as(usize, 3), mock.resume_calls);
+    try std.testing.expectEqual(StepMode.run, mock.last_step_mode);
+    try std.testing.expect(mock.terminated);
+
+    // Inspect every emitted framed DAP message and assert key responses & events arrived.
+    var out_reader: Io.Reader = .fixed(output.written());
+    var saw_initialized = false;
+    var saw_bp_stop = false;
+    var saw_step_stop = false;
+    var saw_output = false;
+    var saw_exited_zero = false;
+    var saw_terminated = false;
+    var saw_local_sum = false;
+    var saw_reg_rip = false;
+    var saw_eval_sum = false;
+    var saw_stack_frame = false;
+
+    while (try readMessage(gpa, &out_reader)) |msg_val| {
+        var msg = msg_val;
+        defer msg.deinit(gpa);
+        const raw = msg.constSlice();
+
+        if (mem.indexOf(u8, raw, "\"event\":\"initialized\"") != null) saw_initialized = true;
+        if (mem.indexOf(u8, raw, "\"event\":\"terminated\"") != null) saw_terminated = true;
+        if (mem.indexOf(u8, raw, "\"event\":\"output\"") != null and mem.indexOf(u8, raw, "hello from debuggee\\n") != null) saw_output = true;
+        if (mem.indexOf(u8, raw, "\"event\":\"stopped\"") != null and mem.indexOf(u8, raw, "\"reason\":\"breakpoint\"") != null) saw_bp_stop = true;
+        if (mem.indexOf(u8, raw, "\"event\":\"stopped\"") != null and mem.indexOf(u8, raw, "\"reason\":\"step\"") != null) saw_step_stop = true;
+        if (mem.indexOf(u8, raw, "\"event\":\"exited\"") != null and mem.indexOf(u8, raw, "\"exitCode\":0") != null) saw_exited_zero = true;
+        if (mem.indexOf(u8, raw, "\"command\":\"stackTrace\"") != null and mem.indexOf(u8, raw, "\"name\":\"addNumbers\"") != null) saw_stack_frame = true;
+        if (mem.indexOf(u8, raw, "\"command\":\"variables\"") != null and mem.indexOf(u8, raw, "\"name\":\"sum\",\"value\":\"42\"") != null) saw_local_sum = true;
+        if (mem.indexOf(u8, raw, "\"command\":\"variables\"") != null and mem.indexOf(u8, raw, "\"name\":\"rip\",\"value\":\"0x0000000000401030\"") != null) saw_reg_rip = true;
+        if (mem.indexOf(u8, raw, "\"command\":\"evaluate\"") != null and mem.indexOf(u8, raw, "\"result\":\"42\"") != null) saw_eval_sum = true;
+
+        if (mem.indexOf(u8, raw, "\"type\":\"response\"") != null) {
+            try std.testing.expect(mem.indexOf(u8, raw, "\"success\":true") != null);
+        }
+    }
+
+    try std.testing.expect(saw_initialized);
+    try std.testing.expect(saw_bp_stop);
+    try std.testing.expect(saw_step_stop);
+    try std.testing.expect(saw_output);
+    try std.testing.expect(saw_exited_zero);
+    try std.testing.expect(saw_terminated);
+    try std.testing.expect(saw_local_sum);
+    try std.testing.expect(saw_reg_rip);
+    try std.testing.expect(saw_eval_sum);
+    try std.testing.expect(saw_stack_frame);
+}
+
+test "DapSession stages breakpoints before launch and supports stopOnEntry" {
+    const gpa = std.testing.allocator;
+
+    var input: Io.Writer.Allocating = .init(gpa);
+    defer input.deinit();
+
+    try appendFramedRequest(&input, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}");
+    try appendFramedRequest(&input, "{\"seq\":2,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/workspace/app.zest\"},\"lines\":[7,9]}}");
+    try appendFramedRequest(&input, "{\"seq\":3,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/workspace/app\",\"stopOnEntry\":true}}");
+    try appendFramedRequest(&input, "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}");
+    try appendFramedRequest(&input, "{\"seq\":5,\"type\":\"request\",\"command\":\"terminate\"}");
+    try appendFramedRequest(&input, "{\"seq\":6,\"type\":\"request\",\"command\":\"disconnect\"}");
+
+    var mock: MockBackend = .{};
+    var session = DapSession.init();
+
+    var reader: Io.Reader = .fixed(input.written());
+    var output: Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+
+    try session.serve(gpa, &mock, &reader, &output.writer);
+
+    try std.testing.expectEqual(@as(usize, 1), mock.breakpoint_calls);
+    try std.testing.expectEqual(@as(u32, 9), mock.last_bp_line);
+    try std.testing.expectEqual(@as(usize, 0), mock.resume_calls);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"reason\":\"entry\"") != null);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"event\":\"terminated\"") != null);
+    // Applying staged breakpoints after launch emits `breakpoint` (`changed`) events with verified=true.
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"event\":\"breakpoint\"") != null);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"reason\":\"changed\"") != null);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"verified\":true,\"line\":7") != null);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"verified\":true,\"line\":9") != null);
+}
+
+test "DapSession honors configurationDone received before launch without deadlocking" {
+    const gpa = std.testing.allocator;
+
+    var input: Io.Writer.Allocating = .init(gpa);
+    defer input.deinit();
+
+    try appendFramedRequest(&input, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}");
+    try appendFramedRequest(&input, "{\"seq\":2,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/workspace/app.zest\"},\"breakpoints\":[{\"line\":12}]}}");
+    try appendFramedRequest(&input, "{\"seq\":3,\"type\":\"request\",\"command\":\"configurationDone\"}");
+    try appendFramedRequest(&input, "{\"seq\":4,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/workspace/app\"}}");
+    try appendFramedRequest(&input, "{\"seq\":5,\"type\":\"request\",\"command\":\"disconnect\"}");
+
+    var mock: MockBackend = .{};
+    var session = DapSession.init();
+
+    var reader: Io.Reader = .fixed(input.written());
+    var output: Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+
+    try session.serve(gpa, &mock, &reader, &output.writer);
+
+    try std.testing.expectEqual(@as(usize, 1), mock.breakpoint_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock.resume_calls);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"event\":\"breakpoint\"") != null);
+    try std.testing.expect(mem.indexOf(u8, output.written(), "\"reason\":\"breakpoint\"") != null);
+}
+
+test "TextBuf.fromFmt truncates cleanly without trailing NULs and JsonCursor handles floats, exponents, and surrogate pairs" {
+    // 1. TextBuf.fromFmt truncation never leaves trailing NUL bytes.
+    const truncated = TextBuf(6).fromFmt("hello-{d}-world", .{12345});
+    try std.testing.expectEqual(@as(usize, 6), truncated.len);
+    try std.testing.expectEqualStrings("hello-", truncated.slice());
+    for (truncated.slice()) |b| try std.testing.expect(b != 0);
+
+    // Also verify short non-truncating format has exact length.
+    const exact = TextBuf(16).fromFmt("x={d}", .{42});
+    try std.testing.expectEqualStrings("x=42", exact.slice());
+
+    // 2. JsonCursor decodes UTF-16 surrogate pairs (\uD83D\uDE80 == U+1F680 rocket emoji) cleanly.
+    const emoji_json = "{\"seq\":1,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/tmp/\\uD83D\\uDE80/app\"}}";
+    const parsed_emoji = parseDapRequest(emoji_json).?;
+    try std.testing.expectEqualStrings("/tmp/\u{1F680}/app", parsed_emoji.program.slice());
+
+    // Unpaired high surrogate is rejected cleanly.
+    const bad_surrogate = "{\"seq\":1,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"\\uD83D\"}}";
+    try std.testing.expect(parseDapRequest(bad_surrogate) == null);
+
+    // 3. JsonCursor.readU32 keeps cursor aligned across fractional & scientific notation numbers.
+    const float_json = "{\"seq\":1,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"a.zest\"},\"breakpoints\":[{\"line\":12.0},{\"line\":12.5},{\"line\":1e2},{\"line\":20}]}}";
+    const parsed_nums = parseDapRequest(float_json).?;
+    try std.testing.expectEqualStrings("a.zest", parsed_nums.source_path.slice());
+    try std.testing.expectEqual(@as(usize, 2), parsed_nums.bp_line_count);
+    try std.testing.expectEqual(@as(u32, 12), parsed_nums.bp_lines[0]);
+    try std.testing.expectEqual(@as(u32, 20), parsed_nums.bp_lines[1]);
+}
+
+const PartialVerifyMockBackend = struct {
+    next_backend_id: u32 = 1,
+    hit_backend_id: u32 = 0,
+
+    pub fn launch(self: *PartialVerifyMockBackend, program: []const u8, cwd: ?[]const u8, args: []const LaunchArg) BackendError!void {
+        _ = self;
+        _ = program;
+        _ = cwd;
+        _ = args;
+    }
+
+    pub fn setBreakpoints(
+        self: *PartialVerifyMockBackend,
+        source_path: []const u8,
+        lines: []const u32,
+        out_resolved: []ResolvedBreakpoint,
+    ) BackendError!usize {
+        const n = @min(lines.len, out_resolved.len);
+        for (0..n) |i| {
+            // Simulate a non-executable blank/comment line (line 5 in b.zest -> unverified, backend id 0).
+            if (mem.eql(u8, source_path, "/workspace/b.zest") and lines[i] == 5) {
+                out_resolved[i] = .{
+                    .id = 0,
+                    .requested_line = lines[i],
+                    .resolved_line = lines[i],
+                    .status = .unverified,
+                    .message = TextBuf(max_name_bytes).fromSliceTrunc("no executable line"),
+                };
+            } else {
+                const bid = self.next_backend_id;
+                self.next_backend_id += 1;
+                if (mem.eql(u8, source_path, "/workspace/b.zest") and lines[i] == 20) {
+                    self.hit_backend_id = bid;
+                }
+                out_resolved[i] = .{
+                    .id = bid,
+                    .requested_line = lines[i],
+                    .resolved_line = lines[i],
+                    .address = 0x402000 + @as(u64, lines[i]) * 4,
+                    .status = .verified,
+                };
+            }
+        }
+        return n;
+    }
+
+    pub fn resumeTarget(self: *PartialVerifyMockBackend, mode: StepMode) BackendError!StopEvent {
+        _ = mode;
+        return .{
+            .stopped = .{
+                .reason = .breakpoint,
+                .thread_id = 1,
+                .pc = 0x402050,
+                .breakpoint_id = self.hit_backend_id,
+            },
+        };
+    }
+
+    pub fn stackTrace(self: *PartialVerifyMockBackend, out_frames: []StackFrame) BackendError!usize {
+        _ = self;
+        _ = out_frames;
+        return 0;
+    }
+
+    pub fn readVariables(self: *PartialVerifyMockBackend, scope: VariableScope, frame_id: u32, out_vars: []VariableEntry) BackendError!usize {
+        _ = self;
+        _ = scope;
+        _ = frame_id;
+        _ = out_vars;
+        return 0;
+    }
+
+    pub fn terminate(self: *PartialVerifyMockBackend) void {
+        _ = self;
+    }
+};
+
+comptime {
+    DebuggerBackend.assertImpl(PartialVerifyMockBackend);
+}
+
+test "DapSession preserves unique breakpoint IDs across multi-file staged and partially-unverified files and remaps hitBreakpointIds" {
+    const gpa = std.testing.allocator;
+
+    var input: Io.Writer.Allocating = .init(gpa);
+    defer input.deinit();
+
+    // Pre-launch: stage a.zest:10 (gets DAP id 1), then b.zest:[5 unverified, 20 verified] (get DAP ids 2, 3).
+    // Backend will assign backend_id=1 to a.zest:10, backend_id=0 to b.zest:5, and backend_id=2 to b.zest:20.
+    // On launch + stop at b.zest:20 (backend_id=2), DapSession must emit:
+    //   - breakpoint changed id=1 verified=true line=10
+    //   - breakpoint changed id=2 verified=false line=5
+    //   - breakpoint changed id=3 verified=true line=20
+    //   - stopped event with hitBreakpointIds:[3] (remapped from backend_id=2 -> dap_id=3!)
+    //   - post-launch setBreakpoints on c.zest:30 -> gets DAP id 4 (no collision!)
+    try appendFramedRequest(&input, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}");
+    try appendFramedRequest(&input, "{\"seq\":2,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/workspace/a.zest\"},\"breakpoints\":[{\"line\":10}]}}");
+    try appendFramedRequest(&input, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/workspace/b.zest\"},\"breakpoints\":[{\"line\":5},{\"line\":20}]}}");
+    try appendFramedRequest(&input, "{\"seq\":4,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"/workspace/app\"}}");
+    try appendFramedRequest(&input, "{\"seq\":5,\"type\":\"request\",\"command\":\"configurationDone\"}");
+    try appendFramedRequest(&input, "{\"seq\":6,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"/workspace/c.zest\"},\"breakpoints\":[{\"line\":30}]}}");
+    try appendFramedRequest(&input, "{\"seq\":7,\"type\":\"request\",\"command\":\"disconnect\"}");
+
+    var mock: PartialVerifyMockBackend = .{};
+    var session = DapSession.init();
+
+    var reader: Io.Reader = .fixed(input.written());
+    var output: Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+
+    try session.serve(gpa, &mock, &reader, &output.writer);
+
+    // Backend assigned id=2 to b.zest:20, while DAP assigned unique id=3.
+    try std.testing.expectEqual(@as(u32, 2), mock.hit_backend_id);
+
+    const out = output.written();
+    // Initial provisional setBreakpoints responses have globally unique IDs 1, 2, 3.
+    try std.testing.expect(mem.indexOf(u8, out, "\"request_seq\":2,\"success\":true,\"command\":\"setBreakpoints\",\"body\":{\"breakpoints\":[{\"id\":1,\"verified\":false,\"line\":10") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "\"request_seq\":3,\"success\":true,\"command\":\"setBreakpoints\",\"body\":{\"breakpoints\":[{\"id\":2,\"verified\":false,\"line\":5") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "{\"id\":3,\"verified\":false,\"line\":20") != null);
+
+    // Post-launch `breakpoint` (`changed`) events preserve exact provisional IDs 1, 2, 3!
+    try std.testing.expect(mem.indexOf(u8, out, "\"event\":\"breakpoint\",\"body\":{\"reason\":\"changed\",\"breakpoint\":{\"id\":1,\"verified\":true,\"line\":10}}") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "\"event\":\"breakpoint\",\"body\":{\"reason\":\"changed\",\"breakpoint\":{\"id\":2,\"verified\":false,\"line\":5,\"message\":\"no executable line\"}}") != null);
+    try std.testing.expect(mem.indexOf(u8, out, "\"event\":\"breakpoint\",\"body\":{\"reason\":\"changed\",\"breakpoint\":{\"id\":3,\"verified\":true,\"line\":20}}") != null);
+
+    // Stopped event remaps backend_id=2 -> dap_id=3 in `hitBreakpointIds`!
+    try std.testing.expect(mem.indexOf(u8, out, "\"hitBreakpointIds\":[3]") != null);
+
+    // Post-launch setBreakpoints on c.zest:30 allocates unique non-colliding DAP id 4.
+    try std.testing.expect(mem.indexOf(u8, out, "\"request_seq\":6,\"success\":true,\"command\":\"setBreakpoints\",\"body\":{\"breakpoints\":[{\"id\":4,\"verified\":true,\"line\":30}]}") != null);
+}

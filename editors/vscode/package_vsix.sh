@@ -68,9 +68,31 @@ for (const file of [
   "package.json",
   "language-configuration.json",
   "syntaxes/zest.tmLanguage.json",
+  "syntaxes/zig.tmLanguage.json",
   "snippets/zest.json",
 ]) {
   JSON.parse(fs.readFileSync(file, "utf8"));
+}
+const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+const seenScopes = new Set();
+for (const g of pkg.contributes.grammars) {
+  if (!fs.existsSync(g.path)) {
+    throw new Error(`Missing grammar file: ${g.path}`);
+  }
+  if (seenScopes.has(g.scopeName)) {
+    throw new Error(`Duplicate grammar scopeName: ${g.scopeName}`);
+  }
+  seenScopes.add(g.scopeName);
+}
+for (const s of pkg.contributes.snippets) {
+  if (!fs.existsSync(s.path)) {
+    throw new Error(`Missing snippets file: ${s.path}`);
+  }
+}
+for (const lang of pkg.contributes.languages) {
+  if (lang.configuration && !fs.existsSync(lang.configuration)) {
+    throw new Error(`Missing language configuration: ${lang.configuration}`);
+  }
 }
 '
 

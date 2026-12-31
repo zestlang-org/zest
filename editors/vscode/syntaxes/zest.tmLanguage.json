@@ -14,7 +14,6 @@
     { "include": "#zest-modules" },
     { "include": "#zest-types" },
     { "include": "#zest-helpers" },
-    { "include": "#zest-gpu-intrinsics" },
     { "include": "#primitive-types" },
     { "include": "#constants" },
     { "include": "#functions" },
@@ -136,7 +135,7 @@
       "patterns": [
         {
           "name": "support.module.zest",
-          "match": "\\bstd\\.zest(?:\\.gpu(?:\\.(?:kernel|layout|intrinsics|sim_gpu|vulkan|kfd|cuda|trace|schedule|graph|autotune|cpu_exec))?|\\.(?:uring|iocp|kqueue|pprof|pod))?\\b"
+          "match": "\\bstd\\.zest(?:\\.(?:gpu|uring|iocp|kqueue|pprof|pod))?\\b"
         }
       ]
     },
@@ -144,7 +143,7 @@
       "patterns": [
         {
           "name": "support.class.zest",
-          "match": "\\b(Box|Rc|Weak|Cell|RefCell|Identity|AllocBudget|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|ArenaStats|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|CpuProfile|AllocProfiler|Profile|Allocator|SafeAllocator|Io|GlobalSlice|ConstGlobalSlice|SharedBuf|PushRoot|Dispatch|Buffer|GpuBuffer|GpuArena|ArenaSlice|DevicePtr|Device|CmdBuf|Pipeline|PipelineDesc|DispatchDims|BarrierScope|TimelineTicket|Workgroup|SimGpu|LdMatrix2|LdMatrix4|MmaFragA|MmaFragB|MmaAcc4|Layout|Swizzle|Tile|DeviceCaps)\\b"
+          "match": "\\b(Box|Rc|Weak|Cell|RefCell|Identity|AllocBudget|OwnedSlice|SlotMap|Handle|OutSlice|BoundedArray|Pool|PoolHandle|Arena|ArenaStats|Mutex|AsyncMutex|Scope|TaskGroup|Channel|Future|SimIo|Uring|Iocp|Kqueue|CpuProfile|AllocProfiler|Profile|Allocator|SafeAllocator|Io|TargetKind)\\b"
         }
       ]
     },
@@ -153,14 +152,6 @@
         {
           "name": "support.function.zest",
           "match": "\\b(identityOf|interfaceEql|interfaceHash)\\b"
-        }
-      ]
-    },
-    "zest-gpu-intrinsics": {
-      "patterns": [
-        {
-          "name": "support.function.gpu.zest",
-          "match": "\\b(pkFmaF16|workgroupAtomicAdd|barrierWorkgroup|barrierSubgroup|subgroupAdd|subgroupMax|quadAdd|quadMax|mmaM16N8K16F16|mmaM16N8K16F16InPlace|cpAsync16FromGlobal|cpAsyncCommit|cpAsyncWaitGroup|globalIdX|groupIdX|groupIdY|groupIdZ|localIdX|localIdY|workgroupSizeX|workgroupSizeY|laneId|subgroupId|numSubgroups|subgroupSize|f16ToF32|f16ToF32U16|packF16x2)\\b"
         }
       ]
     },
