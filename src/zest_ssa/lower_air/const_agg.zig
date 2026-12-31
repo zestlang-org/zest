@@ -77,6 +77,11 @@ pub fn flattenCopyLeaves(
             const elem_ty = ty.childType(zcu);
             const elem_sz = elem_ty.abiSize(zcu);
             if (elem_sz == 0) return true;
+            // Never explode 8..16-byte flat byte arrays (`[8]u8`, `[16]u8`) into individual
+            // 1-byte loads/stores on host targets: doing so exhausts GP registers, forces
+            // callee-saved spills, and defeats `mem2reg` width matching against `.v128`/`.i64`
+            // vector/word bitcasts. Fall through to `emitCopyBytes` instead.
+            if (!self.is_spirv_kernel and elem_sz == 1 and total_len >= 8) return false;
             for (0..@intCast(total_len)) |idx| {
                 const eoff = std.math.add(u64, base_off, idx * elem_sz) catch return false;
                 if (!self.flattenCopyLeaves(elem_ty, eoff, depth + 1, out, count, saw_extern_struct)) return false;
@@ -171,6 +176,42 @@ pub fn emitCopyTyped(
                         });
                         _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
                             .store = .{ .ptr = dst_ptr, .val = err_v, .off = @intCast(err_off), .flags = subFlags(dst_flags, err_off) },
+                        });
+                        return;
+                    }
+                }
+            }
+        },
+        .optional => {
+            // Copy non-payload optionals (`?T` laid out as `{ payload: T, has_value: u8 }`)
+            // using typed payload + tag loads/stores (matching `.error_union` above) so:
+            // 1) `mem2reg` promotes temporary `?u5`/`?usize` slots into pure SSA registers, and
+            // 2) returning `?usize` via `sret` avoids `vmovdqu` store-forwarding stalls over
+            //    mixed `.i64`/`.i8` partial stores.
+            if (!ty.optionalReprIsPayload(zcu) and !src_flags.is_volatile and !dst_flags.is_volatile and !src_flags.is_atomic and !dst_flags.is_atomic) {
+                const child_ty = ty.optionalChild(zcu);
+                const child_size = child_ty.abiSize(zcu);
+                if (child_size <= std.math.maxInt(i32)) {
+                    if (!child_ty.hasRuntimeBits(zcu)) {
+                        const tag_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+                            .load = .{ .ptr = src_ptr, .off = 0, .flags = src_flags },
+                        });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = dst_ptr, .val = tag_v, .off = 0, .flags = dst_flags },
+                        });
+                        return;
+                    } else if (self.mapScalarType(child_ty)) |pay_sty| {
+                        const pay_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, pay_sty, .{
+                            .load = .{ .ptr = src_ptr, .off = 0, .flags = src_flags },
+                        });
+                        const tag_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+                            .load = .{ .ptr = src_ptr, .off = @intCast(child_size), .flags = subFlags(src_flags, child_size) },
+                        });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = dst_ptr, .val = pay_v, .off = 0, .flags = dst_flags },
+                        });
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = dst_ptr, .val = tag_v, .off = @intCast(child_size), .flags = subFlags(dst_flags, child_size) },
                         });
                         return;
                     }
@@ -633,6 +674,24 @@ pub fn tryLowerConstPtrNoFail(self: *LowerCtx, val_ip: InternPool.Index, extra_o
 
 /// Loads a value of type `ty` from `ptr_id + base_off`.
 pub fn emitLoadVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, flags: MemFlags) LowerError!LoweredVal {
+    return emitLoadValOpts(self, ptr_id, base_off, ty, flags, false);
+}
+
+/// Loads a value of type `ty` from `ptr_id + base_off`.
+///
+/// When `prefer_wide_copy` is true (because the AIR `.load` feeds `.array_to_vector` or
+/// `.bit_cast`), non-volatile `.array`/aggregate slot copies bypass per-element leaf
+/// flattening and use `emitCopyBytes` (`.v256`/`.v128`/`.i64`/`.i32` chunks) so the store
+/// width matches the subsequent vector/scalar load and `mem2reg` eliminates the temporary
+/// stack slot completely.
+pub fn emitLoadValOpts(
+    self: *LowerCtx,
+    ptr_id: InstId,
+    base_off: i32,
+    ty: Type,
+    flags: MemFlags,
+    prefer_wide_copy: bool,
+) LowerError!LoweredVal {
     const zcu = self.zcu;
     if (!ty.hasRuntimeBits(zcu)) return .void;
     if (try self.tryFoldImmutableConstLoad(ptr_id, base_off, ty, flags)) |folded| {
@@ -728,7 +787,11 @@ pub fn emitLoadVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, fla
         else
             return self.fail("load_neg_off");
         const align_b = ty.abiAlignment(zcu).toByteUnits() orelse 1;
-        try self.emitCopyTyped(slot_ptr, src_ptr, ty, memFlagsForAlign(align_b, false), flags);
+        if (prefer_wide_copy and !flags.is_volatile and !flags.is_atomic and !self.is_spirv_kernel) {
+            try self.emitCopyBytes(slot_ptr, src_ptr, ty.abiSize(zcu), memFlagsForAlign(align_b, false), flags);
+        } else {
+            try self.emitCopyTyped(slot_ptr, src_ptr, ty, memFlagsForAlign(align_b, false), flags);
+        }
         return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
     }
     return self.fail("load_ty");

@@ -15763,3 +15763,115 @@ test "Wave X4 R1 Defect 7a: vinsert v256 declares xmm15 clobber and saves/restor
     try testing.expect(saw_xmm15_save);
     try testing.expect(saw_xmm15_restore);
 }
+
+test "zest-o72: sentinel-scan emits vpcmpeqb+vpmovmskb+tzcnt (AVX2) and pcmpeqb+pmovmskb+bsf (SSE2)" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const vec_loop = @import("../../vec_loop.zig");
+    const gvn = @import("../../gvn.zig");
+    const gpa = testing.allocator;
+
+    const Builder = struct {
+        fn build(alloc: std.mem.Allocator) !ir.Func {
+            var f = ir.Func.init("o72_mir_sentinel", .{ .ptr_bits = 64, .endian = .little });
+            try f.addRetType(alloc, .i64);
+            const bb0 = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const ret_v = try f.addBlockParam(alloc, bb_exit, .i64);
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const z = try f.addIconst(alloc, bb0, .i8, 0);
+            const b0 = try f.appendInst(alloc, bb0, .load, .i8, .{ .load = .{ .ptr = base, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const ne0 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b0, .b = z } });
+            _ = try f.addBrIf(alloc, bb0, ne0, bb_hdr, &.{c0}, bb_exit, &.{c0});
+            _ = try f.addRet(alloc, bb_exit, &.{ret_v});
+
+            const c1 = try f.addIconst(alloc, bb_hdr, .i64, 1);
+            const iv_next = try f.appendInst(alloc, bb_hdr, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            const ptr = try f.appendInst(alloc, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = iv_next } });
+            const b = try f.appendInst(alloc, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const ne = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z } });
+            _ = try f.addBrIf(alloc, bb_hdr, ne, bb_hdr, &.{iv_next}, bb_exit, &.{iv_next});
+            return f;
+        }
+    };
+
+    // 1. AVX2 + BMI1 -> vpcmpeqb + vpmovmskb + tzcnt
+    {
+        var f = try Builder.build(gpa);
+        defer f.deinit(gpa);
+        {
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &f, &cfg, .{ .vec_bytes = 32 });
+            try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+        }
+        {
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            _ = try gvn.run(gpa, &f, &cfg);
+        }
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi = true, .has_avx = true, .has_avx2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .has_avx = true, .has_avx2 = true, .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_vpcmpeqb = false;
+        var saw_vpmovmskb = false;
+        var saw_tzcnt = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (tag == .cmpeq and ops == .rrr and data.rrr.fixes == .vp_b) saw_vpcmpeqb = true;
+            if (tag == .movmsk and ops == .rr and data.rr.fixes == .vp_b) saw_vpmovmskb = true;
+            if (tag == .tzcnt) saw_tzcnt = true;
+        }
+        try testing.expect(saw_vpcmpeqb);
+        try testing.expect(saw_vpmovmskb);
+        try testing.expect(saw_tzcnt);
+    }
+
+    // 2. Baseline SSE2 -> pcmpeqb + pmovmskb + bsf
+    {
+        var f = try Builder.build(gpa);
+        defer f.deinit(gpa);
+        {
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &f, &cfg, .{ .vec_bytes = 16 });
+            try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+        }
+        {
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            _ = try gvn.run(gpa, &f, &cfg);
+        }
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_pcmpeqb = false;
+        var saw_pmovmskb = false;
+        var saw_bsf = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (tag == .cmpeq and ops == .rr and data.rr.fixes == .p_b) saw_pcmpeqb = true;
+            if (tag == .movmsk and ops == .rr and data.rr.fixes == .p_b) saw_pmovmskb = true;
+            if (tag == .bs and ops == .rr and data.rr.fixes == ._f) saw_bsf = true;
+        }
+        try testing.expect(saw_pcmpeqb);
+        try testing.expect(saw_pmovmskb);
+        try testing.expect(saw_bsf);
+    }
+}

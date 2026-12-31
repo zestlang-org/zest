@@ -9739,3 +9739,577 @@ test "Wave F5 R1: SLP live-out accumulator used directly as odd_val_id in subseq
         try testing.expectEqualSlices(u8, &mem_ref, &mem_opt);
     }
 }
+
+test "zest-o72: gvn folds vsplat(0) to vzero for integers and +0.0 while preserving non-zero and -0.0" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    var f = Func.init("o72_vsplat_zero_fold", t64);
+    defer f.deinit(gpa);
+    const bb0 = try f.addBlock(gpa);
+    const dst = try f.addBlockParam(gpa, bb0, .ptr);
+
+    const z8 = try f.addIconst(gpa, bb0, .i8, 0);
+    const nz8 = try f.addIconst(gpa, bb0, .i8, 0x2a);
+    const pz32 = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 0.0))));
+    const nz32 = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, -0.0))));
+
+    const sp_z8 = try f.appendInst(gpa, bb0, .vsplat, .v256, .{ .vsplat = .{ .elem = .i8, .a = z8 } });
+    const sp_nz8 = try f.appendInst(gpa, bb0, .vsplat, .v256, .{ .vsplat = .{ .elem = .i8, .a = nz8 } });
+    const sp_pz32 = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .elem = .f32, .a = pz32 } });
+    const sp_nz32 = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .elem = .f32, .a = nz32 } });
+
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = sp_z8, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = sp_nz8, .off = 32, .flags = ir.MemFlags.fromAlign(1) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = sp_pz32, .off = 64, .flags = ir.MemFlags.fromAlign(1) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = dst, .val = sp_nz32, .off = 80, .flags = ir.MemFlags.fromAlign(1) } });
+    _ = try f.addRet(gpa, bb0, &.{});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    _ = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    try testing.expectEqual(ir.Opcode.vzero, f.instConst(sp_z8).op);
+    try testing.expectEqual(ir.Opcode.vsplat, f.instConst(sp_nz8).op);
+    try testing.expectEqual(ir.Opcode.vzero, f.instConst(sp_pz32).op);
+    try testing.expectEqual(ir.Opcode.vsplat, f.instConst(sp_nz32).op);
+}
+
+test "zest-o72: vec_loop sentinel-scan vectorizes rotated, unrotated, and ptr-IV byte loops with full alignment parity" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. Rotated 1-block `mem.findSentinel` / `strlen` shape with loop-invariant sentinel.
+    const RotatedBuilder = struct {
+        fn build(alloc: std.mem.Allocator) !Func {
+            var f = Func.init("o72_sentinel_rotated", t64);
+            try f.addRetType(alloc, .i64);
+            const bb0 = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const sent = try f.addBlockParam(alloc, bb0, .i8);
+            const ret_v = try f.addBlockParam(alloc, bb_exit, .i64);
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const b0 = try f.appendInst(alloc, bb0, .load, .i8, .{ .load = .{ .ptr = base, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const ne0 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b0, .b = sent } });
+            _ = try f.addBrIf(alloc, bb0, ne0, bb_hdr, &.{c0}, bb_exit, &.{c0});
+
+            _ = try f.addRet(alloc, bb_exit, &.{ret_v});
+
+            const c1 = try f.addIconst(alloc, bb_hdr, .i64, 1);
+            const iv_next = try f.appendInst(alloc, bb_hdr, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            const ptr = try f.appendInst(alloc, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = iv_next } });
+            const b = try f.appendInst(alloc, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const ne = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = sent } });
+            _ = try f.addBrIf(alloc, bb_hdr, ne, bb_hdr, &.{iv_next}, bb_exit, &.{iv_next});
+            return f;
+        }
+    };
+
+    // 2. Unrotated 2-block `while (p[i] != 0) i += 1;` shape.
+    const UnrotatedBuilder = struct {
+        fn build(alloc: std.mem.Allocator) !Func {
+            var f = Func.init("o72_sentinel_unrotated", t64);
+            try f.addRetType(alloc, .i64);
+            const bb0 = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const ret_v = try f.addBlockParam(alloc, bb_exit, .i64);
+
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            _ = try f.addJmp(alloc, bb0, bb_hdr, &.{c0});
+
+            const ptr = try f.appendInst(alloc, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = iv } });
+            const b = try f.appendInst(alloc, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const z = try f.addIconst(alloc, bb_hdr, .i8, 0);
+            const ne = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z } });
+            _ = try f.addBrIf(alloc, bb_hdr, ne, bb_body, &.{}, bb_exit, &.{iv});
+
+            const c1 = try f.addIconst(alloc, bb_body, .i64, 1);
+            const iv_next = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{iv_next});
+
+            _ = try f.addRet(alloc, bb_exit, &.{ret_v});
+            return f;
+        }
+    };
+
+    // 3. Pointer-IV `while (p.* != 0) p += 1; return p - start;` shape.
+    const PtrIvBuilder = struct {
+        fn build(alloc: std.mem.Allocator) !Func {
+            var f = Func.init("o72_sentinel_ptr_iv", t64);
+            try f.addRetType(alloc, .i64);
+            const bb0 = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+            const base = try f.addBlockParam(alloc, bb0, .ptr);
+            const p = try f.addBlockParam(alloc, bb_hdr, .ptr);
+            const end_p = try f.addBlockParam(alloc, bb_exit, .ptr);
+
+            _ = try f.addJmp(alloc, bb0, bb_hdr, &.{base});
+
+            const b = try f.appendInst(alloc, bb_hdr, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+            const z = try f.addIconst(alloc, bb_hdr, .i8, 0);
+            const ne = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z } });
+            const c1 = try f.addIconst(alloc, bb_hdr, .i64, 1);
+            const p_next = try f.appendInst(alloc, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = c1 } });
+            _ = try f.addBrIf(alloc, bb_hdr, ne, bb_hdr, &.{p_next}, bb_exit, &.{p});
+
+            const end_i = try f.appendInst(alloc, bb_exit, .ptr_to_int, .i64, .{ .un = .{ .a = end_p } });
+            const base_i = try f.appendInst(alloc, bb_exit, .ptr_to_int, .i64, .{ .un = .{ .a = base } });
+            const diff = try f.appendInst(alloc, bb_exit, .sub, .i64, .{ .bin = .{ .a = end_i, .b = base_i } });
+            _ = try f.addRet(alloc, bb_exit, &.{diff});
+            return f;
+        }
+    };
+
+    for ([_]u8{ 16, 32 }) |vb| {
+        const vc: vec_loop.VecConfig = .{ .vec_bytes = vb };
+        // Rotated shape: test across alignments 0..31, lengths 0..65, and sentinels 0x00 & 0xFF!
+        {
+            var orig = try RotatedBuilder.build(gpa);
+            defer orig.deinit(gpa);
+            var opt = try RotatedBuilder.build(gpa);
+            defer opt.deinit(gpa);
+            var cfg = try Cfg.compute(gpa, &opt);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &opt, &cfg, vc);
+            try verify_mod.verify(gpa, &opt);
+            try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+
+            var mem: [256]u8 = undefined;
+            for ([_]u8{ 0x00, 0xFF, 'Z' }) |sentinel| {
+                const fill: u8 = if (sentinel == 0xFF) 0xAA else 0xFF;
+                for ([_]usize{ 0, 1, 7, 15, 16, 17, 31 }) |align_off| {
+                    for ([_]usize{ 0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65 }) |len| {
+                        // Put sentinel BEFORE start_ptr too to verify misalign masking!
+                        @memset(&mem, sentinel);
+                        @memset(mem[align_off .. align_off + len], fill);
+                        mem[align_off + len] = sentinel;
+                        const r_ref = evalVecSsa(&orig, &mem, &.{ align_off, sentinel });
+                        const r_opt = evalVecSsa(&opt, &mem, &.{ align_off, sentinel });
+                        try testing.expectEqual(r_ref, r_opt);
+                        try testing.expectEqual(@as(u64, len), r_opt);
+                    }
+                }
+            }
+        }
+        // Unrotated shape.
+        {
+            var orig = try UnrotatedBuilder.build(gpa);
+            defer orig.deinit(gpa);
+            var opt = try UnrotatedBuilder.build(gpa);
+            defer opt.deinit(gpa);
+            var cfg = try Cfg.compute(gpa, &opt);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &opt, &cfg, vc);
+            try verify_mod.verify(gpa, &opt);
+            try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+
+            var mem: [256]u8 = undefined;
+            for ([_]usize{ 0, 3, 15, 16, 31 }) |align_off| {
+                for ([_]usize{ 0, 1, 15, 16, 31, 32, 64, 65 }) |len| {
+                    @memset(&mem, 0);
+                    @memset(mem[align_off .. align_off + len], 0xFF);
+                    mem[align_off + len] = 0;
+                    const r_ref = evalVecSsa(&orig, &mem, &.{align_off});
+                    const r_opt = evalVecSsa(&opt, &mem, &.{align_off});
+                    try testing.expectEqual(r_ref, r_opt);
+                    try testing.expectEqual(@as(u64, len), r_opt);
+                }
+            }
+        }
+        // Pointer-IV shape.
+        {
+            var orig = try PtrIvBuilder.build(gpa);
+            defer orig.deinit(gpa);
+            var opt = try PtrIvBuilder.build(gpa);
+            defer opt.deinit(gpa);
+            var cfg = try Cfg.compute(gpa, &opt);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &opt, &cfg, vc);
+            try verify_mod.verify(gpa, &opt);
+            try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+
+            var mem: [256]u8 = undefined;
+            for ([_]usize{ 0, 5, 15, 16, 31 }) |align_off| {
+                for ([_]usize{ 0, 1, 15, 16, 31, 32, 64, 65 }) |len| {
+                    @memset(&mem, 0);
+                    @memset(mem[align_off .. align_off + len], 'x');
+                    mem[align_off + len] = 0;
+                    const r_ref = evalVecSsa(&orig, &mem, &.{align_off});
+                    const r_opt = evalVecSsa(&opt, &mem, &.{align_off});
+                    try testing.expectEqual(r_ref, r_opt);
+                    try testing.expectEqual(@as(u64, len), r_opt);
+                }
+            }
+        }
+    }
+
+    // 4. Direct-use unrotated shape (pre-rotation `mem.findSentinel`: `exit_bb` directly uses `iv` without a block param).
+    {
+        const DirectExtBuilder = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("o72_sentinel_direct_ext", t64);
+                try f.addRetType(alloc, .i64);
+                const bb0 = try f.addBlock(alloc);
+                const bb_hdr = try f.addBlock(alloc);
+                const bb_body = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+                const base = try f.addBlockParam(alloc, bb0, .ptr);
+                const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                _ = try f.addJmp(alloc, bb0, bb_hdr, &.{c0});
+
+                const ptr = try f.appendInst(alloc, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = iv } });
+                const b = try f.appendInst(alloc, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+                const z = try f.addIconst(alloc, bb_hdr, .i8, 0);
+                const ne = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z } });
+                _ = try f.addBrIf(alloc, bb_hdr, ne, bb_body, &.{}, bb_exit, &.{});
+
+                const c1 = try f.addIconst(alloc, bb_body, .i64, 1);
+                const iv_next = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+                _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{iv_next});
+
+                _ = try f.addRet(alloc, bb_exit, &.{iv});
+                return f;
+            }
+        };
+        for ([_]u8{ 16, 32 }) |vb| {
+            var orig = try DirectExtBuilder.build(gpa);
+            defer orig.deinit(gpa);
+            var opt = try DirectExtBuilder.build(gpa);
+            defer opt.deinit(gpa);
+            var cfg = try Cfg.compute(gpa, &opt);
+            defer cfg.deinit(gpa);
+            const st = try vec_loop.run(gpa, &opt, &cfg, .{ .vec_bytes = vb });
+            try verify_mod.verify(gpa, &opt);
+            try testing.expectEqual(@as(u32, 1), st.sentinel_scans_vectorized);
+            var mem: [256]u8 = undefined;
+            for ([_]usize{ 0, 1, 15, 16, 31 }) |align_off| {
+                for ([_]usize{ 0, 1, 15, 16, 31, 32, 64, 65 }) |len| {
+                    @memset(&mem, 0);
+                    @memset(mem[align_off .. align_off + len], 'q');
+                    mem[align_off + len] = 0;
+                    const r_ref = evalVecSsa(&orig, &mem, &.{align_off});
+                    const r_opt = evalVecSsa(&opt, &mem, &.{align_off});
+                    try testing.expectEqual(r_ref, r_opt);
+                    try testing.expectEqual(@as(u64, len), r_opt);
+                }
+            }
+        }
+    }
+
+    // 5. Negative soundness guard: volatile load MUST NOT be vectorized.
+    {
+        var f = Func.init("o72_sentinel_volatile_neg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const ret_v = try f.addBlockParam(gpa, bb_exit, .i64);
+
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const ptr = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = iv } });
+        const b = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{
+            .ptr = ptr,
+            .off = 0,
+            .flags = .{ .align_log2 = 0, .is_volatile = true },
+        } });
+        const z = try f.addIconst(gpa, bb_hdr, .i8, 0);
+        const ne = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z } });
+        const c1 = try f.addIconst(gpa, bb_hdr, .i64, 1);
+        const iv_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_hdr, ne, bb_hdr, &.{iv_next}, bb_exit, &.{iv});
+        _ = try f.addRet(gpa, bb_exit, &.{ret_v});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, .{ .vec_bytes = 32 });
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
+    }
+}
+
+test "zest-o72 R1 regressions: sentinel->vectorized header live_exit_bb, SLP->sentinel InstId remap, and chained sentinel scans" {
+    const gpa = testing.allocator;
+    const t64: TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // R1 Defect 1: Sentinel scan L1 exits directly into an SLP loop header L2.header.
+    // `vectorizeSlpLoop` replaces L2.header's scalar params with packed vectors and redirects
+    // L1's exit edge to L2's `pack_bb`; L1 MUST read `live_exit_bb` from its live terminator.
+    {
+        const B = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("o72_r1_d1_sentinel_to_slp", t64);
+                try f.addRetType(alloc, .i64);
+                const bb0 = try f.addBlock(alloc);
+                const bb_s_hdr = try f.addBlock(alloc);
+                const bb_s_body = try f.addBlock(alloc);
+                const bb_l2_hdr = try f.addBlock(alloc);
+                const bb_l2_body = try f.addBlock(alloc);
+                const bb_ret = try f.addBlock(alloc);
+
+                const str_p = try f.addBlockParam(alloc, bb0, .ptr);
+                const arr_p = try f.addBlockParam(alloc, bb0, .ptr);
+                const arr_n = try f.addBlockParam(alloc, bb0, .i64);
+
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+                const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+                const c3 = try f.addIconst(alloc, bb0, .i64, 3);
+                const f0 = try f.addFconst(alloc, bb0, .f64, 0);
+                _ = try f.addJmp(alloc, bb0, bb_s_hdr, &.{c0});
+
+                // L1: sentinel scan `while (str_p[i] != 0) i += 1;` -> directly jumps to L2 header!
+                const iv1 = try f.addBlockParam(alloc, bb_s_hdr, .i64);
+                const sp = try f.appendInst(alloc, bb_s_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = str_p, .b = iv1 } });
+                const ch = try f.appendInst(alloc, bb_s_hdr, .load, .i8, .{ .load = .{ .ptr = sp, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+                const z8 = try f.addIconst(alloc, bb_s_hdr, .i8, 0);
+                const ne = try f.appendInst(alloc, bb_s_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = ch, .b = z8 } });
+                _ = try f.addBrIf(alloc, bb_s_hdr, ne, bb_s_body, &.{}, bb_l2_hdr, &.{ c0, f0, f0 });
+
+                const iv1_next = try f.appendInst(alloc, bb_s_body, .add, .i64, .{ .bin = .{ .a = iv1, .b = c1 } });
+                _ = try f.addJmp(alloc, bb_s_body, bb_s_hdr, &.{iv1_next});
+
+                // L2: 2-lane f64 SLP accumulator loop whose header is directly L1's exit_bb!
+                const iv2 = try f.addBlockParam(alloc, bb_l2_hdr, .i64);
+                const acc0 = try f.addBlockParam(alloc, bb_l2_hdr, .f64);
+                const acc1 = try f.addBlockParam(alloc, bb_l2_hdr, .f64);
+                const cond2 = try f.appendInst(alloc, bb_l2_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv2, .b = arr_n } });
+                _ = try f.addBrIf(alloc, bb_l2_hdr, cond2, bb_l2_body, &.{}, bb_ret, &.{});
+
+                const off0 = try f.appendInst(alloc, bb_l2_body, .shl, .i64, .{ .bin = .{ .a = iv2, .b = c3 } });
+                const p0 = try f.appendInst(alloc, bb_l2_body, .ptr_add, .ptr, .{ .bin = .{ .a = arr_p, .b = off0 } });
+                const ld0 = try f.appendInst(alloc, bb_l2_body, .load, .f64, .{ .load = .{ .ptr = p0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+                const a0_n = try f.appendInst(alloc, bb_l2_body, .fadd, .f64, .{ .bin = .{ .a = acc0, .b = ld0 } });
+                const iv2_p1 = try f.appendInst(alloc, bb_l2_body, .add, .i64, .{ .bin = .{ .a = iv2, .b = c1 } });
+                const off1 = try f.appendInst(alloc, bb_l2_body, .shl, .i64, .{ .bin = .{ .a = iv2_p1, .b = c3 } });
+                const p1 = try f.appendInst(alloc, bb_l2_body, .ptr_add, .ptr, .{ .bin = .{ .a = arr_p, .b = off1 } });
+                const ld1 = try f.appendInst(alloc, bb_l2_body, .load, .f64, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+                const a1_n = try f.appendInst(alloc, bb_l2_body, .fadd, .f64, .{ .bin = .{ .a = acc1, .b = ld1 } });
+                const iv2_p2 = try f.appendInst(alloc, bb_l2_body, .add, .i64, .{ .bin = .{ .a = iv2, .b = c2 } });
+                _ = try f.addJmp(alloc, bb_l2_body, bb_l2_hdr, &.{ iv2_p2, a0_n, a1_n });
+
+                const sum_f = try f.appendInst(alloc, bb_ret, .fadd, .f64, .{ .bin = .{ .a = acc0, .b = acc1 } });
+                _ = try f.appendInst(alloc, bb_ret, .store, .void, .{ .store = .{ .ptr = arr_p, .val = sum_f, .off = 64, .flags = ir.MemFlags.fromAlign(8) } });
+                const out_bits = try f.appendInst(alloc, bb_ret, .load, .i64, .{ .load = .{ .ptr = arr_p, .off = 64, .flags = ir.MemFlags.fromAlign(8) } });
+                _ = try f.addRet(alloc, bb_ret, &.{out_bits});
+                return f;
+            }
+        };
+        var orig = try B.build(gpa);
+        defer orig.deinit(gpa);
+        try verify_mod.verify(gpa, &orig);
+
+        var opt = try B.build(gpa);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &opt, &cfg, .{ .vec_bytes = 16, .has_float_vec = true });
+        try verify_mod.verify(gpa, &opt);
+        try testing.expectEqual(@as(u32, 1), st.slp_vectorized);
+        try testing.expectEqual(@as(u32, 1), st.sentinel_scans_vectorized);
+
+        var mem: [256]u8 = @splat(0);
+        @memset(mem[0..23], 'x');
+        mem[23] = 0;
+        for (0..4) |k| {
+            const v: f64 = @floatFromInt(k + 10);
+            std.mem.writeInt(u64, mem[64 + k * 8 ..][0..8], @bitCast(v), .little);
+        }
+        const r_ref = evalVecSsa(&orig, &mem, &.{ 0, 64, 4 });
+        const r_opt = evalVecSsa(&opt, &mem, &.{ 0, 64, 4 });
+        try testing.expectEqual(r_ref, r_opt);
+        try testing.expectEqual(@as(u64, @bitCast(@as(f64, 10 + 11 + 12 + 13))), r_opt);
+    }
+
+    // R1 Defect 2: SLP accumulator loop L1 live-out `acc0` is passed as an `.invariant` exit arg
+    // of a subsequent sentinel scan loop L2; `vectorizeSlpLoop` must remap L2's cached `InstId`.
+    {
+        const B = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("o72_r1_d2_slp_to_sentinel", t64);
+                try f.addRetType(alloc, .i64);
+                const bb0 = try f.addBlock(alloc);
+                const bb_l1_hdr = try f.addBlock(alloc);
+                const bb_l1_body = try f.addBlock(alloc);
+                const bb_mid = try f.addBlock(alloc);
+                const bb_s_hdr = try f.addBlock(alloc);
+                const bb_s_body = try f.addBlock(alloc);
+                const bb_ret = try f.addBlock(alloc);
+
+                const arr_p = try f.addBlockParam(alloc, bb0, .ptr);
+                const arr_n = try f.addBlockParam(alloc, bb0, .i64);
+                const str_p = try f.addBlockParam(alloc, bb0, .ptr);
+
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+                const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+                const c3 = try f.addIconst(alloc, bb0, .i64, 3);
+                const f0 = try f.addFconst(alloc, bb0, .f64, 0);
+                _ = try f.addJmp(alloc, bb0, bb_l1_hdr, &.{ c0, f0, f0 });
+
+                // L1: 2-lane f64 SLP loop exiting to unique-pred `bb_mid`, exporting live-out `acc0`.
+                const iv1 = try f.addBlockParam(alloc, bb_l1_hdr, .i64);
+                const acc0 = try f.addBlockParam(alloc, bb_l1_hdr, .f64);
+                const acc1 = try f.addBlockParam(alloc, bb_l1_hdr, .f64);
+                const cond1 = try f.appendInst(alloc, bb_l1_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv1, .b = arr_n } });
+                _ = try f.addBrIf(alloc, bb_l1_hdr, cond1, bb_l1_body, &.{}, bb_mid, &.{});
+
+                const off0 = try f.appendInst(alloc, bb_l1_body, .shl, .i64, .{ .bin = .{ .a = iv1, .b = c3 } });
+                const p0 = try f.appendInst(alloc, bb_l1_body, .ptr_add, .ptr, .{ .bin = .{ .a = arr_p, .b = off0 } });
+                const ld0 = try f.appendInst(alloc, bb_l1_body, .load, .f64, .{ .load = .{ .ptr = p0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+                const a0_n = try f.appendInst(alloc, bb_l1_body, .fadd, .f64, .{ .bin = .{ .a = acc0, .b = ld0 } });
+                const iv1_p1 = try f.appendInst(alloc, bb_l1_body, .add, .i64, .{ .bin = .{ .a = iv1, .b = c1 } });
+                const off1 = try f.appendInst(alloc, bb_l1_body, .shl, .i64, .{ .bin = .{ .a = iv1_p1, .b = c3 } });
+                const p1 = try f.appendInst(alloc, bb_l1_body, .ptr_add, .ptr, .{ .bin = .{ .a = arr_p, .b = off1 } });
+                const ld1 = try f.appendInst(alloc, bb_l1_body, .load, .f64, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+                const a1_n = try f.appendInst(alloc, bb_l1_body, .fadd, .f64, .{ .bin = .{ .a = acc1, .b = ld1 } });
+                const iv1_p2 = try f.appendInst(alloc, bb_l1_body, .add, .i64, .{ .bin = .{ .a = iv1, .b = c2 } });
+                _ = try f.addJmp(alloc, bb_l1_body, bb_l1_hdr, &.{ iv1_p2, a0_n, a1_n });
+
+                _ = try f.addJmp(alloc, bb_mid, bb_s_hdr, &.{c0});
+
+                // L2: sentinel scan passing live-out `acc0` as an `.invariant` exit arg to `bb_ret`.
+                const iv2 = try f.addBlockParam(alloc, bb_s_hdr, .i64);
+                const sp = try f.appendInst(alloc, bb_s_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = str_p, .b = iv2 } });
+                const ch = try f.appendInst(alloc, bb_s_hdr, .load, .i8, .{ .load = .{ .ptr = sp, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+                const z8 = try f.addIconst(alloc, bb_s_hdr, .i8, 0);
+                const ne = try f.appendInst(alloc, bb_s_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = ch, .b = z8 } });
+                _ = try f.addBrIf(alloc, bb_s_hdr, ne, bb_s_body, &.{}, bb_ret, &.{ iv2, acc0 });
+
+                const iv2_next = try f.appendInst(alloc, bb_s_body, .add, .i64, .{ .bin = .{ .a = iv2, .b = c1 } });
+                _ = try f.addJmp(alloc, bb_s_body, bb_s_hdr, &.{iv2_next});
+
+                const out_len = try f.addBlockParam(alloc, bb_ret, .i64);
+                const out_acc_f = try f.addBlockParam(alloc, bb_ret, .f64);
+                _ = try f.appendInst(alloc, bb_ret, .store, .void, .{ .store = .{ .ptr = arr_p, .val = out_acc_f, .off = 128, .flags = ir.MemFlags.fromAlign(8) } });
+                const out_acc_bits = try f.appendInst(alloc, bb_ret, .load, .i64, .{ .load = .{ .ptr = arr_p, .off = 128, .flags = ir.MemFlags.fromAlign(8) } });
+                const tot = try f.appendInst(alloc, bb_ret, .add, .i64, .{ .bin = .{ .a = out_len, .b = out_acc_bits } });
+                _ = try f.addRet(alloc, bb_ret, &.{tot});
+                return f;
+            }
+        };
+        var orig = try B.build(gpa);
+        defer orig.deinit(gpa);
+        try verify_mod.verify(gpa, &orig);
+
+        var opt = try B.build(gpa);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &opt, &cfg, .{ .vec_bytes = 16, .has_float_vec = true });
+        try verify_mod.verify(gpa, &opt);
+        try testing.expectEqual(@as(u32, 1), st.slp_vectorized);
+        try testing.expectEqual(@as(u32, 1), st.sentinel_scans_vectorized);
+
+        var mem: [256]u8 = @splat(0);
+        for (0..4) |k| {
+            const v: f64 = @floatFromInt(k + 1);
+            std.mem.writeInt(u64, mem[k * 8 ..][0..8], @bitCast(v), .little);
+        }
+        @memset(mem[64 .. 64 + 19], 'a');
+        mem[64 + 19] = 0;
+        const r_ref = evalVecSsa(&orig, &mem, &.{ 0, 4, 64 });
+        const r_opt = evalVecSsa(&opt, &mem, &.{ 0, 4, 64 });
+        try testing.expectEqual(r_ref, r_opt);
+        try testing.expectEqual(@as(u64, 19 +% @as(u64, @bitCast(@as(f64, 1 + 3)))), r_opt);
+    }
+
+    // R1 Defect 3: Two chained sentinel scans where loop 1 has `has_ext_use_loaded_iv`
+    // (both unrotated and rotated forms) and loop 2's `base_ptr` IS loop 1's `loaded_iv`!
+    for ([_]bool{ false, true }) |rotated_l1| {
+        const B = struct {
+            fn build(alloc: std.mem.Allocator, rotated: bool) !Func {
+                var f = Func.init("o72_r1_d3_chained_sentinel", t64);
+                try f.addRetType(alloc, .i64);
+                const bb0 = try f.addBlock(alloc);
+                const bb_l1_hdr = try f.addBlock(alloc);
+                const bb_l1_body = if (!rotated) try f.addBlock(alloc) else ir.BlockId.none;
+                const bb_mid = try f.addBlock(alloc);
+                const bb_l2_hdr = try f.addBlock(alloc);
+                const bb_l2_body = try f.addBlock(alloc);
+                const bb_ret = try f.addBlock(alloc);
+
+                const base = try f.addBlockParam(alloc, bb0, .ptr);
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                _ = try f.addJmp(alloc, bb0, bb_l1_hdr, &.{base});
+
+                // L1: pointer-IV scan to ':' (either unrotated `p` or rotated `p_next = p + 1`),
+                // exiting to `bb_mid` (unique pred `bb_l1_hdr`) so `has_ext_use_loaded_iv == true`.
+                const p1 = try f.addBlockParam(alloc, bb_l1_hdr, .ptr);
+                const colon = try f.addIconst(alloc, bb_l1_hdr, .i8, ':');
+                const loaded_p1: ir.InstId = if (rotated) blk: {
+                    const c1 = try f.addIconst(alloc, bb_l1_hdr, .i64, 1);
+                    const p1_next = try f.appendInst(alloc, bb_l1_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = p1, .b = c1 } });
+                    const b1 = try f.appendInst(alloc, bb_l1_hdr, .load, .i8, .{ .load = .{ .ptr = p1_next, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+                    const ne1 = try f.appendInst(alloc, bb_l1_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b1, .b = colon } });
+                    _ = try f.addBrIf(alloc, bb_l1_hdr, ne1, bb_l1_hdr, &.{p1_next}, bb_mid, &.{});
+                    break :blk p1_next;
+                } else blk: {
+                    const b1 = try f.appendInst(alloc, bb_l1_hdr, .load, .i8, .{ .load = .{ .ptr = p1, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+                    const ne1 = try f.appendInst(alloc, bb_l1_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b1, .b = colon } });
+                    _ = try f.addBrIf(alloc, bb_l1_hdr, ne1, bb_l1_body, &.{}, bb_mid, &.{});
+                    const c1 = try f.addIconst(alloc, bb_l1_body, .i64, 1);
+                    const p1_next = try f.appendInst(alloc, bb_l1_body, .ptr_add, .ptr, .{ .bin = .{ .a = p1, .b = c1 } });
+                    _ = try f.addJmp(alloc, bb_l1_body, bb_l1_hdr, &.{p1_next});
+                    break :blk p1;
+                };
+
+                _ = try f.addJmp(alloc, bb_mid, bb_l2_hdr, &.{c0});
+
+                // L2: index-IV scan from `loaded_p1` to '\0'!
+                const iv2 = try f.addBlockParam(alloc, bb_l2_hdr, .i64);
+                const p2 = try f.appendInst(alloc, bb_l2_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = loaded_p1, .b = iv2 } });
+                const b2 = try f.appendInst(alloc, bb_l2_hdr, .load, .i8, .{ .load = .{ .ptr = p2, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+                const z8 = try f.addIconst(alloc, bb_l2_hdr, .i8, 0);
+                const ne2 = try f.appendInst(alloc, bb_l2_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b2, .b = z8 } });
+                _ = try f.addBrIf(alloc, bb_l2_hdr, ne2, bb_l2_body, &.{}, bb_ret, &.{iv2});
+
+                const c1_2 = try f.addIconst(alloc, bb_l2_body, .i64, 1);
+                const iv2_next = try f.appendInst(alloc, bb_l2_body, .add, .i64, .{ .bin = .{ .a = iv2, .b = c1_2 } });
+                _ = try f.addJmp(alloc, bb_l2_body, bb_l2_hdr, &.{iv2_next});
+
+                const out_len = try f.addBlockParam(alloc, bb_ret, .i64);
+                _ = try f.addRet(alloc, bb_ret, &.{out_len});
+                return f;
+            }
+        };
+        var orig = try B.build(gpa, rotated_l1);
+        defer orig.deinit(gpa);
+        try verify_mod.verify(gpa, &orig);
+
+        var opt = try B.build(gpa, rotated_l1);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &opt, &cfg, .{ .vec_bytes = 32 });
+        try verify_mod.verify(gpa, &opt);
+        try testing.expectEqual(@as(u32, 2), st.sentinel_scans_vectorized);
+
+        // String: 20 'a's, ':', 15 'b's, '\0' -> length from ':' to '\0' is 16 (not 36!).
+        var mem: [128]u8 = @splat(0);
+        @memset(mem[0..20], 'a');
+        mem[20] = ':';
+        @memset(mem[21..36], 'b');
+        mem[36] = 0;
+        const r_ref = evalVecSsa(&orig, &mem, &.{0});
+        const r_opt = evalVecSsa(&opt, &mem, &.{0});
+        try testing.expectEqual(r_ref, r_opt);
+        try testing.expectEqual(@as(u64, 16), r_opt);
+    }
+}

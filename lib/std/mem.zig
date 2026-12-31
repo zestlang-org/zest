@@ -1378,7 +1378,7 @@ pub fn findScalarPos(comptime T: type, slice: []const T, start_index: usize, val
             // Unrolling here is ~10% improvement. We can then do one bounds check every 2 blocks
             // instead of one which adds up.
             const Block = @Vector(block_len, T);
-            if (i + 2 * block_len < slice.len) {
+            if (slice.len - i >= 2 * block_len) {
                 const mask: Block = @splat(value);
                 while (true) {
                     inline for (0..2) |_| {
@@ -1389,7 +1389,7 @@ pub fn findScalarPos(comptime T: type, slice: []const T, start_index: usize, val
                         }
                         i += block_len;
                     }
-                    if (i + 2 * block_len >= slice.len) break;
+                    if (slice.len - i < 2 * block_len) break;
                 }
             }
 
@@ -1399,7 +1399,7 @@ pub fn findScalarPos(comptime T: type, slice: []const T, start_index: usize, val
                 comptime if (block_x_len < 4) break;
 
                 const BlockX = @Vector(block_x_len, T);
-                if (i + block_x_len < slice.len) {
+                if (slice.len - i >= block_x_len) {
                     const mask: BlockX = @splat(value);
                     const block: BlockX = slice[i..][0..block_x_len].*;
                     const matches = block == mask;

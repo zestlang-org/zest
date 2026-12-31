@@ -2087,6 +2087,22 @@ const GvnCtx = struct {
                     return null;
                 }
             },
+            .vsplat => {
+                // Splatting exact bit-zero (`0` or `+0.0`, NOT `-0.0` whose sign bit is set)
+                // produces an all-zero vector `vzero` (single `vpxor`/`pxor`/`movi #0`,
+                // avoiding GP->XMM crossing + `vpbroadcastb`/`punpcklbw+pshuflw+pshufd`).
+                const val_i = self.func.instConst(inst.data.vsplat.a);
+                const is_bit_zero = switch (val_i.op) {
+                    .iconst, .fconst => val_i.data.imm64 == 0,
+                    else => false,
+                };
+                if (is_bit_zero) {
+                    inst.op = .vzero;
+                    inst.data = .{ .none = {} };
+                    self.stats.insts_simplified += 1;
+                    return null;
+                }
+            },
             .vinsert => {
                 // Inserting exact bit-zero (`0` or `+0.0`, NOT `-0.0` whose sign bit is set)
                 // into an all-zero vector `vzero` is an identity operation. Collapses multi-lane
