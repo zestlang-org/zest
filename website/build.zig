@@ -10,7 +10,9 @@ const std = @import("std");
 ///   zest build        # assemble the complete static site in `zest-out/site/`
 pub fn build(b: *std.Build) void {
     const host_target = b.standardTargetOptions(.{});
-    const site_version = "0.4.0";
+    // Matches `.github/workflows/website.yml`'s `ZEST_SITE_VERSION` (defaults to the
+    // currently released `0.3.0` site version until `0.4.0` tarballs are published).
+    const site_version = b.graph.environ_map.get("ZEST_SITE_VERSION") orelse "0.3.0";
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,

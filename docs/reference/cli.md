@@ -81,7 +81,7 @@ Every environment variable inspected by the compiler (`src/`), runtime (`lib/std
 | `ZEST_ACCEL_TARGET` | `ptx` \| `amdgcn` \| `msl` \| `spirv` \| `tpu` | Route `spirv64-vulkan-none` compute kernels through `ZestSSA` to the external `zest-accel` plugin. |
 | `ZEST_ACCEL_ARCH` | `<arch>` | Optional accelerator target architecture forwarded to `zest-accel` (e.g. `sm_89`, `gfx90c`). |
 | `ZEST_SSA_PTX`, `ZEST_SSA_AMDGCN`, `ZEST_SSA_MSL`, `ZEST_SSA_SPIRV`, `ZEST_SSA_TPU` | `1` | Single-target shorthand aliases for `ZEST_ACCEL_TARGET` (mutually exclusive; require `zest-accel`). |
-| `ZEST_CACHE_MAX_GB` | `<GiB>` | Default soft cap in GiB for `zest cache` auto-pruning (default `8`, `0` disables). |
+| `ZEST_CACHE_MAX_GB` | `<GiB>` | Default soft cap in GiB for `zest cache` and rate-limited automatic build cache pruning (default `8`; `0` disables auto-prune). |
 | `ZEST_SSA_STATS` | `1` | Log per-function compilation stats (blocks, insts, loops, spills, cache hits) and fallback reasons to `stderr`. |
 | `ZEST_INLINE_STATS` | `1` | Print `ZestSSA` / AIR pre-pass inliner statistics to `stderr`. |
 | `ZEST_SSA_VERIFY` | `1` | Force SSA IR verification passes even in `ReleaseFast` compiler builds (always on in `Debug`/`ReleaseSafe`). |
@@ -90,10 +90,9 @@ Every environment variable inspected by the compiler (`src/`), runtime (`lib/std
 | `ZEST_TRACE_FN` | `<substring>` | Dump Zig AIR pre-pass (`src/zest_opt/`) and AIR→MIR origin maps for functions matching `<substring>`. |
 | `ZEST_TRACE_PRE` | *(any value)* | Used with `ZEST_TRACE_FN` to dump AIR *before* `src/zest_opt/` pre-passes. |
 | `ZEST_STACK_BUDGET` | `summary` \| `1` | Compute exact transitive call-graph stack budgets via `ZestSSA`: `summary` prints sorted `ZEST_STACK_BUDGET_GRAPH:` lines at end of compile; `1` prints per-function lines plus the summary. Unset = zero overhead. |
-| `ZEST_CACHE_MAX_GB` | `<N>` | Default soft cap in GiB for `zest cache` / rate-limited automatic build cache pruning (default `8`; `0` disables auto-prune). |
 | `ZEST_GPU_CACHE_DIR` | `<dir>` | Override the disk cache directory used by `std.zest.gpu.autotune`. |
 | `ZEST_INSTALL_DIR` | `<dir>` | Override the target installation directory updated by `zest update`. |
-| `ZEST_RELEASE_BASE_URL` | `<https://...>` | Override the release download base URL for `zest update` (must use `https://` with a valid host). |
+| `ZEST_RELEASE_BASE_URL` | `HTTPS URL` | Override the release download base URL for `zest update` (must use the `https` scheme with a valid host). |
 | `ZEST_LSP_CACHE_DIR` | `<dir>` | Override the scratch/cache directory used by `zest lsp` for compiler diagnostics. |
 
 ### Static Stack Budget Example (`ZEST_STACK_BUDGET`)
