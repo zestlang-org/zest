@@ -39,6 +39,7 @@ test {
     _ = @import("codegen.zig");
     _ = link.MappedFile;
     _ = @import("link/Wasm/Archive.zig");
+    _ = @import("zest_init.zig");
     _ = @import("zest_version.zig");
 }
 
@@ -384,7 +385,7 @@ fn mainArgs(
             dev.check(.ar_command);
             return process.exit(try llvmArMain(arena, args));
         },
-        .build, .fetch, .init, .libc, .@"cache-cat" => {
+        .build, .fetch, .libc, .@"cache-cat" => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "maker",
                 .root_src_path = "Maker.zig",
@@ -395,6 +396,18 @@ fn mainArgs(
                 .prepend_seed = true,
                 .release_mode = .safe,
             });
+        },
+        .init => {
+            dev.check(.init_command);
+            return @import("zest_init.zig").run(
+                gpa,
+                arena,
+                io,
+                cmd_args,
+                environ_map,
+                preopens,
+                build_options.version,
+            );
         },
         .clang, .@"-cc1", .@"-cc1as" => {
             dev.check(.clang_command);
