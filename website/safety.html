@@ -32,7 +32,7 @@
     <div class="container hero-inner">
       <h1>Compile-Time Safety &amp; Formal Proofs</h1>
       <p class="lead">
-        Files ending in <code>.zest</code>, or <code>.zig</code> files compiled with <code>-fzest</code>, catch memory bugs and data races before your program runs, without a garbage collector or lifetime syntax.
+        Files ending in <code>.zest</code> (or <code>.zig</code> files compiled with <code>-fzest</code>) check ownership, borrows, and thread safety at compile time using explicit value, owner, and view rules.
       </p>
     </div>
   </section>
@@ -40,10 +40,13 @@
   <main class="container">
     <h2>Three Type Categories</h2>
     <p>
-      Without a garbage collector, it is easy to free memory early, free it twice, or race two threads on the same memory. Zest prevents these bugs by sorting every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a call.
+      Without a garbage collector, it is easy to free memory too early, free it twice, or race two threads against the same data. Zest prevents those bugs by sorting every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a call.
     </p>
     <p>
-      Because temporary references cannot be stored in structs, globals, or heap containers, the compiler checks them locally with no lifetime annotations. Regular <code>.zig</code> files remain unchecked behind a strict per-file boundary.
+      Because a <code>View</code> cannot be stored in a struct, global, or heap container, the compiler can check borrows locally without lifetime annotations. Regular <code>.zig</code> files stay unchecked behind a strict per-file boundary.
+    </p>
+    <p>
+      Those same restrictions also feed the optimiser and keep builds fast. Because stored raw pointers are disallowed and mutable <code>View</code>s are proven non-aliasing at compile time, <code>ZestSSA</code> can hoist loads, drop redundant bounds checks, and vectorise loops without LLVM&rsquo;s heavy alias-analysis passes. That lets a smaller self-hosted backend beat <code>gcc -O3</code> overall (1.03&times;, faster or within 1% on 8 of 10 kernels), beat Rust <code>-O3</code> on 9 of 10 (1.20&times;), beat Zig LLVM on all 10 (1.46&times; geomean), and outrun Blood Safe&rsquo;s runtime generational checks by 132&times; while compiling 7.3&times;&ndash;9.7&times; faster than Zig LLVM (~22&times; on self-host) and 1.9&times; faster than Rust <code>tokio</code>.
     </p>
 
     <figure class="diagram-wrap">
@@ -105,16 +108,16 @@
         <text x="594" y="220" fill="var(--text-muted)" font-size="11">No inline unsafe{}</text>
       </svg>
       <figcaption class="diagram-caption">
-        Low-level C bindings and OS syscalls live in separate <code>.zig</code> files rather than inline <code>unsafe {}</code> blocks. Because the compiler proves references do not overlap, <code>ZestSSA</code> can also generate faster machine code. Long-lived graphs and cycles use safe integer handles in <code>std.zest.SlotMap</code> instead of raw pointers.
+        Low-level C bindings and OS syscalls live in separate <code>.zig</code> files rather than inline <code>unsafe {}</code> blocks. Because the compiler proves references do not overlap, <code>ZestSSA</code> can also generate tighter machine code. Long-lived graphs and cycles use integer handles in <code>std.zest.SlotMap</code> instead of raw pointers.
       </figcaption>
     </figure>
 
     <h2 id="slotmap-demo-heading">Handles Instead of Pointers: <code>SlotMap</code> (Live Demo)</h2>
     <p>
-      Without a garbage collector, storing raw pointers in a long-lived table or graph is dangerous: if an item is deleted and a new item reuses that memory slot, an old pointer silently reads or corrupts the wrong data. A <code>SlotMap</code> stores items in a flat array and hands out small 32-bit integer IDs (<strong>handles</strong>) instead of pointers. Each handle packs a slot index plus a version number (generation) that increments every time that slot is freed, so any old handle is immediately rejected even after the slot is reused.
+      Storing raw pointers inside a long-lived table or graph is fragile: if an entry is deleted and a new one reuses that slot, any old pointer silently reads or corrupts the wrong data. A <code>SlotMap</code> keeps items in a flat array and hands out 32-bit integer IDs (<strong>handles</strong>) instead. Each handle packs a slot index with a generation counter that increments whenever the slot is freed, so stale handles are rejected even after the slot is reused.
     </p>
     <p>
-      Below is <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to WebAssembly (12-bit generation and 20-bit index; generation <code>0</code> is invalid, and slots reaching <code>4095</code> retire permanently so versions never wrap). Click <strong>Lookup Stale Handle</strong> below to see the compiled Zest code reject an old handle to slot #0 after a new item took its place.
+      Below is <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to WebAssembly (12-bit generation and 20-bit index; generation <code>0</code> is invalid, and slots reaching <code>4095</code> retire permanently so versions never wrap). Click <strong>Lookup Stale Handle</strong> to watch the compiled Zest code reject an old handle to slot #0 after a new item took its place.
     </p>
 
     <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">
@@ -136,10 +139,10 @@
 
     <h2>Bugs Caught at Compile Time</h2>
     <p>
-      The test suite checks eight common low-level bug classes: reading freed memory (use-after-free), freeing twice (double-free), leaking memory, returning a reference to dead stack data, modifying overlapping slices, reading uninitialized memory, unsynchronized shared globals (data races), and forgetting to await a background task.
+      The test suite checks eight common low-level bug classes: reading freed memory (use-after-free), freeing twice (double-free), leaking memory, returning a reference to dead stack data, modifying overlapping slices, reading uninitialised memory, unsynchronised shared globals (data races), and forgetting to await a background task.
     </p>
     <p>
-      Running <code>benchmarks/run_all.zig -- --only safety</code> checks each example: Zest rejects all eight buggy programs at compile time, whereas Zig's <code>ReleaseSafe</code> mode compiles the seven applicable ones. The fixed counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
+      Running <code>benchmarks/run_all.zig -- --only safety</code> checks each case: Zest rejects all eight buggy programs at compile time, whereas Zig&rsquo;s <code>ReleaseSafe</code> mode compiles the seven applicable ones. The fixed counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
     </p>
 
     <details class="disclosure">
@@ -214,19 +217,19 @@
           <li><strong>Temporary borrows:</strong> A <code>View</code> cannot be stored in globals, heap containers, or <code>Owner</code> structs.</li>
           <li><strong>Single-source return borrows:</strong> A returned <code>View</code> must borrow from the first parameter, static literals, <code>null</code>, or an error.</li>
           <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed. Tasks use <code>std.zest.Scope</code>, <code>TaskGroup</code>, <code>Future</code>, or <code>Channel</code> so they cannot outlive borrowed data.</li>
-          <li><strong>Synchronized mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
+          <li><strong>Synchronised mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
           <li><strong>File boundary:</strong> Checked <code>.zest</code> files cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
           <li><strong>Strict by default:</strong> Any expression the compiler cannot prove safe is rejected.</li>
         </ol>
         <div class="note">
-          <strong>Runtime checks and scope:</strong> Null dereferences, slice bounds, integer overflow, and union tags are checked at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds, and elided by <code>ZestSSA</code> when proven safe. <code>ReleaseFast</code> disables those runtime checks. Deadlocks, out-of-memory aborts, logic errors, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
+          <strong>Runtime checks and scope:</strong> Null dereferences, slice bounds, integer overflow, and union tags are checked at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds, and elided by <code>ZestSSA</code> when proven safe. <code>ReleaseFast</code> disables those runtime checks. Deadlocks, out-of-memory aborts, logic errors, and unchecked <code>.zig</code> FFI code sit outside the compile-time proof.
         </div>
       </div>
     </details>
 
     <h2>Formal Proofs in Lean 4</h2>
     <p>
-      <code>proofs/lean4/</code> holds 115 machine-checked Lean 4 theorems (0 <code>sorry</code>) proving that Zest's core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, that key <code>ZestSSA</code> optimizer rewrites preserve exact program behavior, and (via <code>zest2lean</code>) that Zest's Core <code>.zest</code> HTTP/1.1 parser (65 theorems, 1.34 GB/s = 92.5% of <code>gcc -O3</code>) upholds its parsing invariants.
+      <code>proofs/lean4/</code> holds 115 machine-checked Lean 4 theorems (0 <code>sorry</code>). They prove that Zest&rsquo;s core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key <code>ZestSSA</code> optimiser rewrites preserve program behaviour. Another 65 of those theorems (exported via <code>zest2lean</code>) verify Zest&rsquo;s Core <code>.zest</code> HTTP/1.1 parser, which runs at 92.5% of <code>gcc -O3</code>.
     </p>
     <p>
       Alongside the Lean 4 proofs, 233 differential tests check <code>ZestSSA</code> against a reference evaluator, and <code>zest_verify</code> hashes verified builds with BLAKE3 so you can check that a binary matches its proofs.
@@ -262,7 +265,7 @@
               </tr>
               <tr>
                 <td class="mono">ZestSSA.lean</td>
-                <td>Algebraic, bit-level, and control-flow optimization equivalence theorems.</td>
+                <td>Algebraic, bit-level, and control-flow optimisation equivalence theorems.</td>
               </tr>
               <tr>
                 <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
@@ -270,7 +273,7 @@
               </tr>
               <tr>
                 <td class="mono">Http1Generated.lean &amp; Http1Proofs.lean</td>
-                <td>Auto-exported <code>zest2lean</code> model and 65 machine-checked theorems (0 <code>sorry</code>) for Zest's Core <code>.zest</code> HTTP/1.1 parser (1.34 GB/s, 92.5% of <code>gcc -O3</code>).</td>
+                <td>Auto-exported <code>zest2lean</code> model and 65 machine-checked theorems (0 <code>sorry</code>) for Zest&rsquo;s Core <code>.zest</code> HTTP/1.1 parser (running at 92.5% of <code>gcc -O3</code>).</td>
               </tr>
             </tbody>
           </table>

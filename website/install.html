@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Install — Zest</title>
-  <meta name="description" content="Download Zest v0.3.0 for Linux, macOS, or Windows, verify checksums, or build from source without LLVM.">
+  <meta name="description" content="Download Zest v0.3.0 for Linux, macOS, or Windows, verify checksums, or build the self-hosted compiler from source.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -32,14 +32,14 @@
     <div class="container hero-inner">
       <h1>Install Zest <code>v0.3.0</code></h1>
       <p class="lead">
-        Single compiler binary with the standard library, <code>std.zest</code>, and per-target <code>SHA256SUMS-*.txt</code> checksums. No LLVM or external linker required.
+        One self-contained compiler binary with the standard library, <code>std.zest</code>, built-in linker, and per-target <code>SHA256SUMS-*.txt</code> checksums.
       </p>
     </div>
   </section>
 
   <main class="container">
     <h2>Install Zest</h2>
-    <p>Use the one-line installer for your platform (verifies SHA-256 automatically), or download and verify the archive manually:</p>
+    <p>Use the one-line installer for your platform (verifies SHA-256 automatically), or download and verify the archive by hand:</p>
     <div data-os-tabs>
       <section class="os-panel" id="os-linux" data-os-panel="linux" data-os-label="Linux">
         <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
@@ -137,12 +137,12 @@ zest build run</code></pre>
 
     <h2>Updating &amp; Diagnostics</h2>
     <p>
-      Run <code>zest update</code> to fetch, verify, and install the latest release in place. Run <code>zest doctor</code> to check your toolchain, async I/O backend, cache, and GPU setup.
+      Run <code>zest update</code> to fetch, verify, and install the latest release in place. Run <code>zest doctor</code> to check your toolchain, native async I/O backend, cache, and workspace <code>.zest</code> setup.
     </p>
 
     <h2>Editor &amp; AI Agent Setup</h2>
     <p>
-      For go-to-definition, hover, and live diagnostics in VS Code, Neovim, or Helix, Zest includes a built-in language server (<code>zest lsp</code>) with starter configs in the <code>zestlang-org/zest</code> repository under <code>editors/</code>. To give AI coding agents Zest's syntax and safety rules, install the agent skill:
+      For go-to-definition, hover, and live diagnostics in VS Code, Neovim, or Helix, Zest ships with a built-in language server (<code>zest lsp</code>) and starter configs under <code>editors/</code> in the <code>zestlang-org/zest</code> repository. To give AI coding agents Zest&rsquo;s syntax and safety rules, install the agent skill:
     </p>
     <div class="code-block">
       <div class="code-block-header">
@@ -154,10 +154,10 @@ zest build run</code></pre>
 
     <h2>Build From Source &amp; Run Tests</h2>
     <p>
-      Requires a prebuilt <code>zest</code> compiler in <code>PATH</code> and a local clone of the repository. <code>zest build</code> outputs <code>./zest-out/bin/zest</code> (<code>.\zest-out\bin\zest.exe</code> on Windows).
+      Requires an existing <code>zest</code> binary in <code>PATH</code> and a local clone of the repository. Because the build uses <code>ZestSSA</code> instead of LLVM, self-hosting is roughly 22&times; faster than building upstream Zig with LLVM. <code>zest build</code> writes <code>./zest-out/bin/zest</code> (<code>.\zest-out\bin\zest.exe</code> on Windows).
     </p>
     <details class="disclosure">
-      <summary>Build the Compiler From Source (~35s)</summary>
+      <summary>Build the Compiler From Source</summary>
       <div class="disclosure-body">
         <div class="code-block">
           <div class="code-block-header">

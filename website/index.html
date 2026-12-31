@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest — Fast, safe code, fast.</title>
-  <meta name="description" content="A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, no LLVM, structured async I/O, Go-style interfaces, and 115 Lean 4 proofs.">
+  <meta name="description" content="A systems language built on Zig, with compile-time memory safety, Go-style interfaces, structured async I/O, a self-hosted native optimising backend, and 115 Lean 4 proofs.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -32,16 +32,16 @@
     <div class="container hero-inner">
       <h1>Fast, safe code, fast.</h1>
       <p class="lead">
-        A Zig-compatible systems language with compile-time memory safety, no garbage collector or lifetime syntax, and no LLVM. One binary ships the compiler, structured async I/O, Go-style interfaces, profiler, and language server.
+        A systems language built on Zig, with compile-time memory safety, Go-style interfaces, structured async I/O, and a self-hosted optimising backend. Restricting stored pointers and proving views non-aliasing gives <code>ZestSSA</code> hard guarantees about memory, so <code>.zest</code> beats <code>gcc -O3</code>, Rust, and Zig LLVM at runtime while compiling 7.3&times;&ndash;9.7&times; faster than Zig LLVM and 1.9&times; faster than Rust <code>tokio</code>. Existing <code>.zig</code> code compiles alongside <code>.zest</code> in a single binary.
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="install.html">Install v0.3.0</a>
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
-      <ul class="stat-chips" aria-label="v0.3.0 highlights">
-        <li class="stat-chip"><strong>0.90 s</strong><span>clean HTTP build (22 ms incremental)</span></li>
-        <li class="stat-chip"><strong>115 Proofs</strong><span>Lean 4 verified (0 sorry) + 1.34 GB/s HTTP/1.1</span></li>
-        <li class="stat-chip"><strong>25 KiB</strong><span>minimal binary (9&times;&ndash;164&times; smaller in v0.3.0)</span></li>
+      <ul class="stat-chips" aria-label="Benchmark and safety highlights">
+        <li class="stat-chip"><strong>1.03&times; / 1.20&times; / 1.36&times;</strong><span>CPU runtime vs <code>gcc -O3</code>, Rust &amp; Zig LLVM (132&times; vs Blood Safe)</span></li>
+        <li class="stat-chip"><strong>7.3&times;&ndash;9.7&times; faster</strong><span>clean builds vs Zig LLVM (1.9&times; vs Rust <code>tokio</code>, 2.3&times; vs Blood)</span></li>
+        <li class="stat-chip"><strong>#1 HTTP/1.1 &middot; 115 Proofs</strong><span>fastest at C=64, 2&times; lower tail latency than Tokio; Lean 4 verified</span></li>
       </ul>
     </div>
   </section>
@@ -52,29 +52,121 @@
       <div class="feature-grid">
         <article class="feature-card">
           <h3>Memory Safety &amp; Data-Oriented Design</h3>
-          <p>
-            <code>.zest</code> files catch use-after-free, double-free, leaks, uninitialized reads, and data races at compile time without lifetime annotations. Because raw pointers cannot live in structs or heap containers, you store state in contiguous arrays, <code>Arena</code>s, and 32-bit <code>SlotMap</code> handles, improving cache locality alongside ownership. Existing <code>.zig</code> files compile unchanged alongside <code>.zest</code>.
-          </p>
+          <ul>
+            <li>Catches use-after-free, double-free, leaks, uninitialised reads, and data races at compile time.</li>
+            <li>Disallows stored raw pointers: state lives in contiguous arrays, <code>Arena</code>s, and 32-bit <code>SlotMap</code> handles for safety and cache locality.</li>
+            <li>Compiles existing <code>.zig</code> files unchanged alongside <code>.zest</code>.</li>
+          </ul>
         </article>
         <article class="feature-card">
-          <h3>C-Speed Runtime &amp; Instant Rebuilds</h3>
-          <p>
-            <code>ZestSSA</code> replaces LLVM with a self-hosted optimizing backend written in Zest. Release CPU benchmarks land within 2.5% of <code>gcc -O3</code>, clean HTTP server builds finish in <code>0.90 s</code>, and <code>--watch</code> incremental caching rebuilds edits in <code>22 ms</code>.
-          </p>
+          <h3>Self-Hosted Backend, Fast Builds</h3>
+          <ul>
+            <li><code>ZestSSA</code> uses <code>.zest</code>&rsquo;s restricted ownership and non-aliasing view rules to optimise loops and memory accesses without guessing about pointers.</li>
+            <li>Beats <code>gcc -O3</code> overall (1.03&times;, faster or within 1% on 8 of 10), Rust <code>-O3</code> (1.20&times;, 9 of 10), Zig LLVM (1.36&times; total / 1.46&times; geomean, 10 of 10), and Blood Safe (132&times;).</li>
+            <li>Clean project builds run 7.3&times;&ndash;9.7&times; faster than Zig LLVM (~22&times; on self-host), 1.9&times; faster than Rust <code>tokio</code>, and 2.1&times;&ndash;2.3&times; faster than Blood; <code>--watch</code> cuts rebuild codegen by 35%.</li>
+          </ul>
         </article>
         <article class="feature-card">
           <h3>Structured Async I/O &amp; <code>SimIo</code></h3>
-          <p>
-            Native <code>io_uring</code> (Linux), <code>IOCP</code> (Windows), and <code>kqueue</code> (macOS) with <code>TaskGroup</code>, <code>Channel</code>, <code>AsyncMutex</code>, and <code>Future</code>, where forgetting to await a task is a compile error. Swap the runtime for <code>SimIo</code> to run the same code under injected faults with deterministic seed replay.
-          </p>
+          <ul>
+            <li>Native <code>io_uring</code> (Linux), <code>IOCP</code> (Windows), and <code>kqueue</code> (macOS) with <code>TaskGroup</code>, <code>Channel</code>, <code>AsyncMutex</code>, and <code>Future</code>.</li>
+            <li>Forgetting to await or cancel a spawned task is a compile error.</li>
+            <li>Swap in <code>SimIo</code> to run the same code in memory with fault injection and deterministic seed replay.</li>
+          </ul>
         </article>
         <article class="feature-card">
           <h3>Kernel Codegen &amp; Formal Proofs</h3>
-          <p>
-            Freestanding Linux kernel codegen (GP-only <code>-sse2/+soft_float</code>, external retpoline thunks, <code>+ibt</code> / <code>endbr64</code>, <code>objtool</code> 0 warnings) and a formally verified Core <code>.zest</code> HTTP/1.1 parser (<strong>1.34 GB/s</strong>, 115 Lean 4 theorems, 0 <code>sorry</code>).
-          </p>
+          <ul>
+            <li>Freestanding Linux kernel codegen: GP-only (<code>-sse2/+soft_float</code>), external retpolines, <code>+ibt</code> / <code>endbr64</code>, 0 <code>objtool</code> warnings.</li>
+            <li>115 machine-checked Lean 4 theorems (0 <code>sorry</code>) covering core safety and <code>ZestSSA</code> rewrites.</li>
+            <li>Verified <code>.zest</code> HTTP/1.1 parser running at 92.5% of <code>gcc -O3</code>, and minimal binaries down to 25 KiB.</li>
+          </ul>
         </article>
       </div>
+    </section>
+
+    <section class="page-section">
+      <h2>Benchmarks vs C, Rust, Zig &amp; Blood</h2>
+      <p>
+        Wall-clock timings depend on your machine, so the summary below compares Zest against each baseline as relative ratios across CPU kernels, CLBG benchmarks, clean builds, and an HTTP/1.1 server under load.
+      </p>
+      <p class="muted">
+        Measured on an AMD Ryzen 7 1700X (Linux 7.3.11 <code>x86_64</code>, release builds, <code>-mcpu=native</code>) with bit-exact output checks across all languages.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Benchmark</th>
+              <th class="num">vs Pure C</th>
+              <th class="num">vs Rust</th>
+              <th class="num">vs Zig (LLVM)</th>
+              <th class="num">vs Blood</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>10 CPU kernels (<code>ReleaseFast</code>)</td>
+              <td class="num"><strong>1.03&times; faster</strong></td>
+              <td class="num"><strong>1.20&times; faster</strong></td>
+              <td class="num"><strong>1.36&times; faster</strong></td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>8 CPU kernels (Blood suite)</td>
+              <td class="num"><strong>1.06&times; faster</strong></td>
+              <td class="num"><strong>1.01&times; faster</strong></td>
+              <td class="num">&mdash;</td>
+              <td class="num"><strong>132&times;</strong> safe (<strong>24&times;</strong> raw)</td>
+            </tr>
+            <tr>
+              <td>4 CLBG benchmarks (total)</td>
+              <td class="num">1.17&times; slower</td>
+              <td class="num"><strong>1.37&times; faster</strong></td>
+              <td class="num">&mdash;</td>
+              <td class="num"><strong>6.4&times; faster</strong></td>
+            </tr>
+            <tr>
+              <td>Clean project builds</td>
+              <td class="num">4.3&times;&ndash;8.0&times; slower</td>
+              <td class="num"><strong>1.9&times; faster</strong> (<code>tokio</code>)</td>
+              <td class="num"><strong>7.3&times;&ndash;9.7&times; faster</strong></td>
+              <td class="num"><strong>2.1&times;&ndash;2.3&times; faster</strong></td>
+            </tr>
+            <tr>
+              <td>Async channel ring (200k ops)</td>
+              <td class="num"><strong>11.4&times; faster</strong></td>
+              <td class="num"><strong>2.50&times; faster</strong></td>
+              <td class="num"><strong>10.3&times; faster</strong></td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>HTTP/1.1 throughput (<code>C=64</code>)</td>
+              <td class="num"><strong>1.02&times; higher</strong></td>
+              <td class="num"><strong>1.13&times; higher</strong></td>
+              <td class="num"><strong>1.44&times; higher</strong></td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>HTTP/1.1 mixed p99 (<code>C=2048</code>)</td>
+              <td class="num">1.08&times; higher</td>
+              <td class="num"><strong>2.07&times; lower</strong></td>
+              <td class="num"><strong>1.88&times; lower</strong></td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>HTTP/1.1 server RAM (<code>C=2048</code>)</td>
+              <td class="num"><strong>1.38&times; less</strong></td>
+              <td class="num"><strong>1.02&times; less</strong></td>
+              <td class="num"><strong>15.4&times; less</strong></td>
+              <td class="num">&mdash;</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="muted">
+        Single-file <code>gcc</code>, <code>rustc</code>, and <code>go</code> builds remain faster on small harnesses, and <code>gcc -O3</code> still leads on <code>nbody</code> and <code>binarytrees</code>. Zest uses <code>ZestSSA</code> (<code>-fzest</code>) and Linux <code>io_uring</code>; Pure C uses <code>gcc 16.2.1</code> (<code>-O3</code>, <code>pthreads</code> / <code>epoll</code>); Rust uses <code>rustc 1.101.0</code> (<code>-O3</code> / <code>tokio</code> ThinLTO); Zig uses <code>0.17.1</code> LLVM and its shipping <code>Threaded</code> backend (upstream Zig&rsquo;s <code>std.Io.Uring</code> does not compile); Blood uses <code>0.1.0</code> (<code>first_gen</code>). <a href="benchmarks.html">Full CPU, Blood, and 5-way async tables, reference numbers, and reproduction steps &rarr;</a>
+      </p>
     </section>
 
     <section class="page-section">
@@ -85,7 +177,7 @@
 
       <h3>Structured Async I/O</h3>
       <p>
-        <code>TaskGroup</code> runs concurrent tasks over a bounded <code>Channel(u32)</code>. Forgetting to await or cancel a group is a compile error, and the same <code>run(io: std.Io)</code> function executes on <code>io_uring</code>, <code>IOCP</code>, <code>kqueue</code>, or deterministic <code>SimIo</code>.
+        <code>TaskGroup</code> runs concurrent tasks over a bounded <code>Channel(u32)</code>. Leaving a group unawaited or uncancelled is a compile error, and the same <code>run(io: std.Io)</code> function works on <code>io_uring</code>, <code>IOCP</code>, <code>kqueue</code>, or deterministic <code>SimIo</code>.
       </p>
       <div class="code-block">
         <div class="code-block-header">
@@ -128,7 +220,7 @@ pub fn run(io: std.Io) !u32 {
 
       <h3>Ownership &amp; Data-Oriented Safety</h3>
       <p>
-        <code>OwnedSlice</code> has a single owner freed by <code>defer</code>, <code>splitAt</code> yields two halves proven non-overlapping at compile time, and <code>OutSlice</code> prevents reading uninitialized buffer bytes. For long-lived object graphs, flat arrays and generational <code>SlotMap</code> handles replace stored pointers.
+        <code>OwnedSlice</code> has a single owner freed by <code>defer</code>, <code>splitAt</code> yields two halves proven non-overlapping at compile time, and <code>OutSlice</code> stops you reading uninitialised bytes. For long-lived object graphs, flat arrays and generational <code>SlotMap</code> handles replace stored pointers.
       </p>
       <div class="code-block">
         <div class="code-block-header">
@@ -154,7 +246,7 @@ pub fn main() !void {
 
       <h3>Go-Style Interfaces</h3>
       <p>
-        A type implements an <code>interface</code> by defining matching methods, with no separate <code>impl</code> block. Embedded interfaces such as <code>ReadCloser</code> upcast automatically to <code>Closer</code>.
+        A type satisfies an <code>interface</code> by defining matching methods, with no separate <code>impl</code> block. Embedded interfaces like <code>ReadCloser</code> upcast automatically to <code>Closer</code>.
       </p>
       <div class="code-block">
         <div class="code-block-header">
@@ -203,106 +295,22 @@ pub fn run() ?u8 {
     </section>
 
     <section class="page-section">
-      <h2>Benchmarks vs C, Rust &amp; Zig</h2>
-      <p>
-        Build times, runtime speed, and server RAM (RSS) under 2,048 concurrent connections.
-      </p>
-      <p class="muted">
-        Ryzen 7 5700G, Linux <code>x86_64</code>, release builds (<code>-mcpu=native</code>), bit-exact verified outputs. Lower is better except throughput (req/s).
-      </p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Benchmark</th>
-              <th class="num">Zest</th>
-              <th class="num">Pure C</th>
-              <th class="num">Rust</th>
-              <th class="num">Zig</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>HTTP server build (clean)</td>
-              <td class="num">0.90 s</td>
-              <td class="num"><strong>0.13 s</strong></td>
-              <td class="num">2.29 s</td>
-              <td class="num">12.61 s</td>
-            </tr>
-            <tr>
-              <td>1-function edit rebuild</td>
-              <td class="num"><strong>1.46 s</strong> (22 ms <code>--watch</code>)</td>
-              <td class="num">&mdash;</td>
-              <td class="num">2.26 s</td>
-              <td class="num">12.24 s</td>
-            </tr>
-            <tr>
-              <td>Self-host compiler build</td>
-              <td class="num"><strong>~35 s</strong></td>
-              <td class="num">&mdash;</td>
-              <td class="num">&mdash;</td>
-              <td class="num">13m 21s</td>
-            </tr>
-            <tr>
-              <td>10 CPU benchmarks</td>
-              <td class="num">129.3 ms</td>
-              <td class="num"><strong>126.1 ms</strong></td>
-              <td class="num">148.4 ms</td>
-              <td class="num">163.3 ms</td>
-            </tr>
-            <tr>
-              <td>Async channel ring (200k hops)</td>
-              <td class="num"><strong>11.3 ms</strong></td>
-              <td class="num">102.9 ms</td>
-              <td class="num">12.6 ms</td>
-              <td class="num">105.6 ms</td>
-            </tr>
-            <tr>
-              <td>Async task fanout (50k tasks)</td>
-              <td class="num">11.9 ms</td>
-              <td class="num"><strong>8.0 ms</strong></td>
-              <td class="num">18.9 ms</td>
-              <td class="num">15.1 ms</td>
-            </tr>
-            <tr>
-              <td>HTTP/1.1 C=2048 p99 / RSS</td>
-              <td class="num"><strong>13.8 ms</strong> / <strong>12.3 MiB</strong></td>
-              <td class="num">16.6 ms / 17.7 MiB</td>
-              <td class="num">15.1 ms / 13.1 MiB</td>
-              <td class="num">15.0 ms / 536.9 MiB</td>
-            </tr>
-            <tr>
-              <td>HTTP/1.1 throughput (C=2048)</td>
-              <td class="num"><strong>255.8k/s</strong></td>
-              <td class="num">247.5k/s</td>
-              <td class="num">253.5k/s</td>
-              <td class="num">210.6k/s</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="muted">
-        Zest uses <code>ZestSSA</code> and Linux <code>io_uring</code>; Pure C uses <code>gcc 15.2</code> (<code>-O3</code>, <code>pthreads</code> / <code>epoll</code>); Rust uses <code>rustc 1.99.1</code> (<code>-O3</code> / <code>tokio</code> ThinLTO); Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile). <a href="benchmarks.html">Full 4-way &amp; 5-way results &rarr;</a>
-      </p>
-    </section>
-
-    <section class="page-section">
       <h2>Pragmatism First</h2>
       <p>
-        Zest avoids heavy type-system ceremony and multi-tool setup by shipping compiler, runtime, editor, and profiling tools together in one binary:
+        One binary bundles the compiler, runtime, editor tooling, and profiler:
       </p>
       <ul>
         <li>
-          <strong>Owning the SSA backend (<code>ZestSSA</code>):</strong> Full-stack iteration without waiting on upstream LLVM releases: feeding <code>-fzest</code> alias proofs directly into codegen, tuning hot loops, and fixing backend bugs ourselves.
+          <strong>Owning the SSA backend (<code>ZestSSA</code>):</strong> Maintaining our own backend lets us feed <code>-fzest</code> alias proofs directly into codegen, tune hot loops, and fix compiler bugs without waiting on upstream LLVM releases.
         </li>
         <li>
           <strong>Go-style interfaces:</strong> Structural polymorphism with <code>.as(T)</code> downcasting and read-only <code>.Const</code> views, with no <code>impl</code> boilerplate.
         </li>
         <li>
-          <strong>Developer &amp; AI-agent experience:</strong> Built-in multi-file language server (<code>zest lsp</code> with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest cache</code> LRU management, <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an official agent skill (<code>npx skills add zestlang-org/zest</code>).
+          <strong>Developer &amp; AI-agent tooling:</strong> Built-in multi-file language server (<code>zest lsp</code>, with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest cache</code> LRU management, <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an agent skill (<code>npx skills add zestlang-org/zest</code>).
         </li>
         <li>
-          <strong>Built-in profiling, kernel codegen &amp; proofs:</strong> Native Linux <code>pprof</code> CPU profiling, freestanding Linux kernel GP-only + retpoline codegen (<code>objtool</code> 0 warnings), test-time <code>AllocBudget</code>, and 115 Lean 4 theorems (0 <code>sorry</code>).
+          <strong>Built-in profiling, kernel codegen &amp; proofs:</strong> Native Linux <code>pprof</code> CPU profiling, freestanding Linux kernel GP-only + retpoline codegen (0 <code>objtool</code> warnings), test-time <code>AllocBudget</code>, and 115 Lean 4 theorems (0 <code>sorry</code>).
         </li>
       </ul>
     </section>
@@ -323,7 +331,7 @@ pub fn run() ?u8 {
         <li class="platform-row">
           <span class="platform-target">macOS Apple Silicon</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">native async I/O (<code>kqueue</code>) and ARM64 SIMD vectorization</span>
+          <span class="platform-detail">native async I/O (<code>kqueue</code>) and ARM64 SIMD vectorisation</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Android &amp; iOS aarch64</span>
@@ -339,7 +347,7 @@ pub fn run() ?u8 {
     <section class="page-section">
       <h2>Why Zest</h2>
       <p>
-        I forked Zig <code>0.17.1</code> as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those same rules also make it practical to drop LLVM for a self-hosted backend (<code>ZestSSA</code>) and get clean builds under a second.
+        I forked Zig <code>0.17.1</code> as an experiment to see if I could make it safe like Rust without lifetime annotations. It worked. Those same rules also made it practical to drop LLVM for a self-hosted backend (<code>ZestSSA</code>) and cut clean build times by an order of magnitude.
       </p>
       <p>
         I like where Zig has been heading, but upstream does not accept AI-assisted contributions, so I could never meaningfully contribute there. Forking was the only way to experiment at this pace with AI-assisted development while keeping existing <code>.zig</code> files working alongside <code>.zest</code>.
@@ -358,12 +366,12 @@ pub fn run() ?u8 {
         <li><strong>Zig (<code>0.17.1</code>):</strong> the language, compiler frontend, <code>comptime</code>, build system, and standard library Zest forked from.</li>
         <li><strong>Rust:</strong> proving compile-time memory safety and data-race freedom without a garbage collector works for systems code.</li>
         <li><strong>Go:</strong> fast builds, structural interfaces without boilerplate, and practical developer tooling.</li>
-        <li><strong>Cranelift &amp; QBE:</strong> proving clean, fast, non-LLVM SSA backends are practical to build and maintain.</li>
+        <li><strong>Cranelift &amp; QBE:</strong> showing that clean, fast, non-LLVM SSA backends are practical to build and maintain.</li>
         <li><strong>TigerBeetle &amp; FoundationDB:</strong> deterministic simulation testing (<code>SimIo</code>), strict resource budgets (<code>AllocBudget</code>), and data-oriented systems design.</li>
         <li><strong>Game-dev data-oriented patterns (<code>slotmap</code>):</strong> generational handles for safe, cache-friendly graphs without pointer chasing.</li>
         <li><strong>pprof:</strong> open profiling format (<code>std.zest.pprof</code>).</li>
-        <li><strong>Lean 4:</strong> machine-checked formal proofs for the core safety rules and backend optimizations.</li>
-        <li><strong>Google Gemini:</strong> AI-assisted compiler engineering, optimization iteration, and adversarial review.</li>
+        <li><strong>Lean 4:</strong> machine-checked formal proofs for the core safety rules and backend optimisations.</li>
+        <li><strong>Google Gemini:</strong> AI-assisted compiler engineering, optimisation iteration, and adversarial review.</li>
       </ul>
     </section>
 
@@ -376,7 +384,7 @@ pub fn run() ?u8 {
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Build times, binary sizes, CPU kernels, verified HTTP/1.1 parsing, and async HTTP throughput against C, Rust, Go, and Zig.</span>
+          <span class="nav-card-desc">Relative ratios, reference runs, and reproduction commands for CPU kernels, Blood CLBG comparisons, clean builds, and async HTTP against C, Rust, Go, Zig, and Blood.</span>
         </a>
         <a class="nav-card" href="docs/index.html">
           <span class="nav-card-title">Documentation <span class="nav-card-arrow">&rarr;</span></span>
@@ -384,11 +392,11 @@ pub fn run() ?u8 {
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Where Zest splits from Zig <code>0.17.1</code>, what shipped in <code>v0.3.0</code>, known gaps, and what is planned next toward <code>v1.0</code>.</span>
+          <span class="nav-card-desc">Where Zest differs from Zig <code>0.17.1</code>, what shipped in <code>v0.3.0</code>, known gaps, and what is planned next toward <code>v1.0</code>.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Prebuilt archives and checksums for Linux, macOS, and Windows, editor configs, or instructions to build the compiler from source.</span>
+          <span class="nav-card-desc">Prebuilt archives and checksums for Linux, macOS, and Windows, editor configs, and instructions for building from source.</span>
         </a>
       </div>
     </section>

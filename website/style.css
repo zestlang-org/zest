@@ -648,6 +648,18 @@ pre code {
   color: var(--text-muted);
 }
 
+.feature-card ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.feature-card li + li {
+  margin-top: 0.35rem;
+}
+
 /* 2x2 Navigation Cards (index.html) */
 .nav-cards {
   display: grid;
