@@ -89,13 +89,13 @@ jobs:
           "ZIG_GLOBAL_CACHE_DIR=$gcacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$zestDir\bin\zest.exe" version
 
-      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA, baseline CPU)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $env:ZIG_LIB_DIR = Join-Path (Get-Location).Path "lib"
-          zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" -Dstrip "-Duse-llvm=false" -Dno-langref
+          zest.exe build "-j$env:ZEST_JOBS" -p zest-out "-Doptimize=ReleaseFast" "-Dcpu=baseline" -Dstrip "-Duse-llvm=false" -Dno-langref
           Remove-Item Env:ZIG_LIB_DIR
           .\zest-out\bin\zest.exe version
           .\zest-out\bin\zest.exe env

@@ -57,20 +57,20 @@ jobs:
           "${ZEST_DIR}/bin/zest" version
           "${ZEST_DIR}/bin/zest" env
 
-      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA, baseline CPU)
         shell: bash
         run: |
           set -euo pipefail
-          ZIG_LIB_DIR="${PWD}/lib" timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          ZIG_LIB_DIR="${PWD}/lib" timeout -k 2s 900s zest build -j"${ZEST_JOBS}" -p zest-out -Doptimize=ReleaseFast -Dcpu=baseline -Dstrip -Duse-llvm=false -Dno-langref
           ./zest-out/bin/zest version
           ./zest-out/bin/zest env
 
-      - name: Build zest-runner once for downstream test jobs
+      - name: Build zest-runner once for downstream test jobs (portable baseline CPU)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p ci-artifacts
-          timeout -k 2s 300s ./zest-out/bin/zest build-exe -OReleaseSafe \
+          timeout -k 2s 300s ./zest-out/bin/zest build-exe -OReleaseSafe -mcpu=baseline \
             --cache-dir "${RUNNER_TEMP}/ci-build-runner-cache" \
             zest-tests/runner.zig \
             -femit-bin=ci-artifacts/zest-runner
