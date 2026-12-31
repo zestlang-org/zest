@@ -21,5 +21,4 @@ Plain-English definitions for every term used across the Zest documentation.
 | **Type Wall** | Core Zest's rule partitioning every type into strictly separated `Value`, `Owner`, and `View` universes — forbidding structs that mix `Owner` and `View` fields, `**T`, raw pointers (`[*]T`, `[*c]T`, `*anyopaque`), and recursive pointer cycles. |
 | **Value** | Universe 1 of the Type Wall: plain copyable data (`u32`, `f64`, POD structs, enums, `Handle(T)`) with no heap ownership and no borrowed pointers. |
 | **View (Ref)** | Universe 3 of the Type Wall: a temporary borrowed reference (`*T`, `*const T`, `[]T`, `[]const T`, `OutSlice(T)`, `Channel(T)`). Cannot be stored inside `Owner` structs, reassigned via `var`, or returned unless borrowed from parameter 0. |
-| **`ZACC` v1 (`zest-accel`)** | Versioned canonical little-endian binary wire protocol connecting public `ZestSSA` to an external accelerator compiler plugin (`zest-accel compile --abi=1`). |
 | **`ZestSSA`** | Zest's zero-LLVM native SSA optimizing backend (`src/zest_ssa/`), targeting Linux `x86_64`/`aarch64`, Windows `x86_64`, and macOS `aarch64`, backed by 115 Lean 4 proofs (0 `sorry`). |

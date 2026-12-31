@@ -1,6 +1,6 @@
 # CLI & Environment Variable Reference
 
-The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source). Zest preserves the standard Zig `0.17.1` command-line interface and adds Core Zest checking (`-fzest` / `zest check`), project scaffolding (`zest init --zest`), a built-in language server (`zest lsp`), cache management (`zest cache`), diagnostics (`zest doctor`, `zest explain`), self-updates (`zest update`), `zest_doc`, `ZestSSA` CPU backend and external `zest-accel` plugin controls, static stack-budget reporting, and C/C++20 translation commands.
+The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source). Zest preserves the standard Zig `0.17.1` command-line interface and adds Core Zest checking (`-fzest` / `zest check`), project scaffolding (`zest init --zest`), a built-in language server (`zest lsp`), built-in DAP debugger (`zest dap`), cache management (`zest cache`), diagnostics (`zest doctor`, `zest explain`), self-updates (`zest update`), `zest_doc`, `ZestSSA` CPU backend controls, static stack-budget reporting, and C translation commands.
 
 ---
 
@@ -16,14 +16,11 @@ The compiler binary is **`zest`** (`./zest-out/bin/zest` when built from source)
 | `zest run <file> [-- args]` | Compile and execute a program immediately. |
 | `zest fmt [--check] <paths...>` | Format `.zig` and `.zest` source files identically to Zig's canonical formatter. |
 | `zest cache <status\|clean\|prune> [options]` | Inspect, clean, or LRU-prune `.zig-cache` and global caches (`status [--json]`, `clean [--global\|--all]`, `prune [--max-gb N] [--min-age-secs S] [--global] [--dry-run]`). Auto-pruning enforces `ZEST_CACHE_MAX_GB` (default `8` GiB, `0` disables) at most once per hour. |
-| `zest doctor [--json]` | Run health checks on the Zest toolchain, host `uname` OS/kernel version, native async I/O backend, cache, workspace, and GPU availability. |
-| `zest explain <code>` | Print an explanation and fix example for a Core Zest diagnostic code (e.g. `zest.core.double_free`). |
-| `zest update` | Download, SHA-256 verify, and install the latest Zest release in place. |
+| `zest doctor [--json]` | Check toolchain health, host `uname` OS/kernel version, native async I/O backend, cache size, and workspace `.zest` setup. |
+| `zest explain <code>` | Print an explanation and before/after fix example for a Core Zest diagnostic code (e.g. `zest.core.double_free`, `zest.core.alias_conflict`). |
+| `zest update [--check\|--dry-run]` | Download, SHA-256 verify, and install the latest Zest release in place with atomic rollback. |
 | `zest lsp` | Start Zest's built-in Language Server (JSON-RPC 2.0 over stdio) for live Core Zest static safety diagnostics. |
-| `zest doctor` | Check toolchain health, async I/O (`io_uring` kernel support), cache size, workspace `.zest` setup, and optional `zest-accel` plugin availability. |
-| `zest explain <code>` | Explain a Zest diagnostic code (e.g. `zest.core.alias_conflict`) with before/after fixes. |
-| `zest cache [status\|clean\|prune]` | Inspect, clean, or LRU-prune build caches (soft cap via `ZEST_CACHE_MAX_GB`). |
-| `zest update [--check\|--dry-run]` | Update the Zest toolchain from GitHub Releases with SHA-256 verification and atomic rollback. |
+| `zest dap` | Start Zest's built-in Debug Adapter Protocol (DAP) server over stdio. |
 | `zest_doc [flags] <query\|file>` | Go-inspired (`go doc` + `pkg.go.dev`) API documentation tool (`-all`, `-src`, `-short`, `-u`, `-c`, `--emit-md`, `--emit-html`, `--check`). Build via `zest build` inside `website/`. |
 | `zest version` / `zest env` | Print Zest's release version (`0.4.0+zig.0.17.1`) and environment (`.version` stays `"0.17.1"` for ZLS/package compatibility; `.zest_version` shows Zest's release string). |
 
@@ -62,9 +59,6 @@ zest build-obj -target x86_64-freestanding-none \
   -mcpu=x86_64-sse2+soft_float+retpoline+retpoline_external_thunk \
   -fno-function-sections -fno-data-sections -OReleaseFast -fno-llvm -fzest \
   src/kmod.zest
-
-# Compile a kernel via the external zest-accel plugin seam (requires zest-accel installed)
-ZEST_ACCEL_TARGET=ptx zest build-obj -target spirv64-vulkan-none -OReleaseFast -fzest -femit-bin=saxpy.ptx saxpy.zest
 ```
 
 ---
@@ -77,10 +71,6 @@ Every environment variable inspected by the compiler (`src/`), runtime (`lib/std
 |---|---|---|
 | `ZEST_SSA` | `0` / `1` | Enable or disable the `ZestSSA` native backend (`0` forces fallback to upstream Zig's backend). |
 | `ZEST_SSA_NO_CACHE` | `1` | Disable the per-function BLAKE3 `ZestSSA` incremental compilation cache (enabled by default). |
-| `ZEST_ACCEL_BIN` | `<path>` | Explicit path to the external `zest-accel` accelerator plugin binary (`ZACC` v1). |
-| `ZEST_ACCEL_TARGET` | `ptx` \| `amdgcn` \| `msl` \| `spirv` \| `tpu` | Route `spirv64-vulkan-none` compute kernels through `ZestSSA` to the external `zest-accel` plugin. |
-| `ZEST_ACCEL_ARCH` | `<arch>` | Optional accelerator target architecture forwarded to `zest-accel` (e.g. `sm_89`, `gfx90c`). |
-| `ZEST_SSA_PTX`, `ZEST_SSA_AMDGCN`, `ZEST_SSA_MSL`, `ZEST_SSA_SPIRV`, `ZEST_SSA_TPU` | `1` | Single-target shorthand aliases for `ZEST_ACCEL_TARGET` (mutually exclusive; require `zest-accel`). |
 | `ZEST_CACHE_MAX_GB` | `<GiB>` | Default soft cap in GiB for `zest cache` and rate-limited automatic build cache pruning (default `8`; `0` disables auto-prune). |
 | `ZEST_SSA_STATS` | `1` | Log per-function compilation stats (blocks, insts, loops, spills, cache hits) and fallback reasons to `stderr`. |
 | `ZEST_INLINE_STATS` | `1` | Print `ZestSSA` / AIR pre-pass inliner statistics to `stderr`. |
@@ -90,7 +80,6 @@ Every environment variable inspected by the compiler (`src/`), runtime (`lib/std
 | `ZEST_TRACE_FN` | `<substring>` | Dump Zig AIR pre-pass (`src/zest_opt/`) and AIR→MIR origin maps for functions matching `<substring>`. |
 | `ZEST_TRACE_PRE` | *(any value)* | Used with `ZEST_TRACE_FN` to dump AIR *before* `src/zest_opt/` pre-passes. |
 | `ZEST_STACK_BUDGET` | `summary` \| `1` | Compute exact transitive call-graph stack budgets via `ZestSSA`: `summary` prints sorted `ZEST_STACK_BUDGET_GRAPH:` lines at end of compile; `1` prints per-function lines plus the summary. Unset = zero overhead. |
-| `ZEST_GPU_CACHE_DIR` | `<dir>` | Override the disk cache directory used by `std.zest.gpu.autotune`. |
 | `ZEST_INSTALL_DIR` | `<dir>` | Override the target installation directory updated by `zest update`. |
 | `ZEST_RELEASE_BASE_URL` | `HTTPS URL` | Override the release download base URL for `zest update` (must use the `https` scheme with a valid host). |
 | `ZEST_LSP_CACHE_DIR` | `<dir>` | Override the scratch/cache directory used by `zest lsp` for compiler diagnostics. |

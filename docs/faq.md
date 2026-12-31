@@ -48,9 +48,9 @@ This keeps every unsafe operation visible in your module graph and `build.zig` r
 
 ---
 
-## What is the license? Is Zest open-core or proprietary?
+## What is the license?
 
-Zest is **MIT-licensed** (forked from Zig `0.17.1`; see `LICENSE` in the repository root). Every compiler feature documented here — `-fzest` static checking, `ZestSSA`, `std.zest`, GPU compute & tracing, `pprof`, `translate-c -fidiomatic`, and the Lean 4 proofs — is part of the MIT-licensed open-source repository.
+Zest is **MIT-licensed** (forked from Zig `0.17.1`; see `LICENSE` in the repository root). Every compiler feature documented here — `-fzest` static checking, `ZestSSA`, `std.zest`, `pprof`, `translate-c -fidiomatic`, and the Lean 4 proofs — is part of the MIT-licensed open-source repository.
 
 ---
 
@@ -61,8 +61,6 @@ Zest is **MIT-licensed** (forked from Zig `0.17.1`; see `LICENSE` in the reposit
   - **macOS `aarch64` (Apple Silicon):** Full `ZestSSA` (Mach-O, NEON auto-vec, `x18` reserved), native `kqueue` (`std.zest.Kqueue`), prebuilt archive.
   - **Windows `x86_64`:** Full `ZestSSA` (COFF / Win64), native `IOCP` (`std.zest.Iocp`), prebuilt archive.
   - **Other targets (e.g. `wasm32`, Android/iOS `aarch64` cross-compile):** Compile via `ZestSSA` or Zig's built-in non-LLVM backends; `-fzest` static safety runs on every Zig target.
-- **External Accelerators (`zest-accel` seam):**
-  - GPU and TPU compilation plugs in across the versioned `ZACC` v1 binary protocol ([External Accelerator Plugin Seam](reference/zest-accel-seam.md)) without bundling proprietary GPU backends in the open-core `zest` binary.
 - **Recently shipped & planned compiler work:**
   - **Shipped (`v0.2.0`–`v0.3.0`):** Go-style structural `interface` types (`v0.2.0`), `9×–164×` smaller binaries (`v0.3.0`, minimal binary `4 MiB -> 25 KiB`), `zest cache` LRU management, Linux kernel freestanding codegen, and 115 Lean 4 theorems (0 `sorry`).
   - **Planned:** `aarch64` large struct returns (`sret`), faster switch-heavy state machines, a parallel linker, incremental relinking, and a pure-Zest static `libc`.

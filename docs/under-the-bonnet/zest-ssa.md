@@ -1,8 +1,8 @@
 # `ZestSSA`: Zero-LLVM Native Optimizing Backend
 
-A compiler backend turns intermediate code into CPU or GPU machine instructions. Most native languages, including Zig and Rust, rely on LLVM for this step: it generates fast code, but it is a massive dependency that slows down builds.
+A compiler backend turns intermediate code into native CPU machine instructions. Most native languages, including Zig and Rust, rely on LLVM for this step: it generates fast code, but it is a massive dependency that slows down builds.
 
-`ZestSSA` (`src/zest_ssa/` and `src/zest_opt/`) replaces LLVM with a smaller optimizing SSA backend written in Zig. It compiles directly from Zig's AIR across four CPU targets — achieving **13.6×–14.0× faster clean builds** than LLVM-backed Zig (`~35 s` self-host compiler build vs `13m 21s`) while delivering **1.26× faster** 10-kernel `x86_64` runtime, **1.05× faster** `aarch64` NEON kernel runtime, and **9×–164× smaller binaries** in `v0.3.0`. External GPU/accelerator plugins connect via the versioned `ZACC` v1 seam (`src/zest_ssa/accel_seam.zig`).
+`ZestSSA` (`src/zest_ssa/` and `src/zest_opt/`) replaces LLVM with a smaller optimizing SSA backend written in Zig. It compiles directly from Zig's AIR across four CPU targets — achieving **13.6×–14.0× faster clean builds** than LLVM-backed Zig (`~35 s` self-host compiler build vs `13m 21s`) while delivering **1.26× faster** 10-kernel `x86_64` runtime, **1.05× faster** `aarch64` NEON kernel runtime, and **9×–164× smaller binaries** in `v0.3.0`.
 
 ---
 
@@ -14,7 +14,6 @@ A compiler backend turns intermediate code into CPU or GPU machine instructions.
 | **Windows `x86_64`** | COFF / Win64 ABI | 10/10 compute kernels bit-exact (`1,485` functions compiled in `kernels.exe`). |
 | **Linux `aarch64`** | ELF / AAPCS64 | NEON `v128` auto-vectorization (`338.6 ms` vs LLVM `354.3 ms` on Cortex-A76). |
 | **macOS `aarch64`** | Mach-O / AAPCS64 | NEON `v128` auto-vectorization; platform register `x18` reserved for macOS ABI. |
-| **External Accelerators (`zest-accel`)** | `ZACC` v1 / `ZACR` v1 plugin seam | Process-isolated binary wire protocol for external GPU/TPU plugins (`ptx`, `amdgcn`, `msl`, `spirv`, `tpu`). See [External Accelerator Plugin Seam](../reference/zest-accel-seam.md). |
 
 WebAssembly (`wasm32`) and other architectures compile via Zig's built-in non-LLVM backends, while `-fzest` safety checks run on every Zig target.
 
@@ -97,5 +96,4 @@ Enabling `-fzest` adds zero runtime penalty and actively speeds up `matmul_f64` 
 
 ## Further Reading
 
-- [External Accelerator Plugin Seam](../reference/zest-accel-seam.md) — Versioned `ZACC` v1 / `ZACR` v1 binary wire protocol for external `zest-accel` plugins.
 - [Benchmarks & Methodology](benchmarks.md) — Full reproducible tables and commands.

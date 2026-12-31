@@ -192,7 +192,6 @@ Provides:
 | `iocp` | [`std.zest.iocp`](std-zest-iocp.md) | Native Windows IOCP async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives. |
 | `kqueue` | [`std.zest.kqueue`](std-zest-kqueue.md) | Native Darwin kqueue async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives. |
 | `pprof` | [`std.zest.pprof`](std-zest-pprof.md) | Zero-privilege Go-style CPU (`SIGPROF`) and heap/allocator profiler emitting `.pb.gz` profiles. |
-| `gpu` | `std.zest.gpu` | Open-Core stub for GPU/accelerator integration (`zest-accel` external plugin seam; `available = false`). |
 
 ## Aliases
 
