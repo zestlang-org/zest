@@ -6,8 +6,8 @@
     .minimum_zest_version = "_ZESTVER",
     .dependencies = .{},
     .paths = .{
-        "build.zig",
-        "build.zig.zon",
+        "build.zest",
+        "build.zest.zon",
         "src",
     },
 }

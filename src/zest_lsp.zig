@@ -9256,12 +9256,13 @@ fn extractBPathLiteral(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     return unquoteStringLiteralNode(tree, call.ast.params[0]);
 }
 
-/// Extracts `.root_source_file = b.path("<rel>")` from a module options struct literal.
+/// Extracts `.root_source_file = b.path("<rel>")` (for `build.zig`) or
+/// `.root_source_file = "<rel>"` (for `build.zest`) from a module options struct literal.
 fn extractModuleRootFromStructInit(tree: *const Ast, opts_node: Ast.Node.Index) ?[]const u8 {
     var sbuf: [2]Ast.Node.Index = undefined;
     const si = tree.fullStructInit(&sbuf, opts_node) orelse return null;
     const root_expr = structInitFieldValue(tree, si, "root_source_file") orelse return null;
-    return extractBPathLiteral(tree, root_expr);
+    return extractBPathLiteral(tree, root_expr) orelse unquoteStringLiteralNode(tree, root_expr);
 }
 
 /// Extracts the relative root source path from `b.createModule(.{ ... })` or

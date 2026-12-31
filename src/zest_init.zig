@@ -48,8 +48,8 @@ pub const example_template_paths = [_][]const u8{
 
 /// Template file list for `zest init --zest` / `-z` (`lib/init-zest/`).
 pub const zest_template_paths = [_][]const u8{
-    core.build_zig_basename,
-    core.manifest_basename,
+    core.zest_build_basename,
+    core.zest_manifest_basename,
     "src" ++ s ++ "main.zest",
     "src" ++ s ++ "root.zest",
 };
@@ -342,9 +342,10 @@ fn openZigLibDir(
 
 /// CLI entry point for `zest init`, invoked directly from `src/main.zig`.
 ///
-/// Passes `zig_version` (`build_options.version`) rather than
-/// `builtin.zig_version_string` so cross-stage compiler builds still emit this
-/// compiler's own version in `.minimum_zig_version`, matching `Maker.zig`.
+/// Passes `zig_version` (`build_options.version`) and `zest_version`
+/// (`build_options.zest_version`) rather than `builtin.zig_version_string` so
+/// cross-stage compiler builds emit this compiler's own versions in
+/// `.minimum_zig_version` and `.minimum_zest_version`, matching `Maker.zig`.
 pub fn run(
     gpa: Allocator,
     arena: Allocator,
@@ -353,6 +354,7 @@ pub fn run(
     environ_map: *const process.Environ.Map,
     preopens: process.Preopens,
     zig_version: []const u8,
+    zest_version: []const u8,
 ) !void {
     const opts: RunOptions = switch (parseCliArgs(args)) {
         .run => |r| r,
@@ -378,6 +380,7 @@ pub fn run(
         .root_name = root_name,
         .fingerprint_hex = fingerprint.formatHex(&fp_buf),
         .zig_version = zig_version,
+        .zest_version = core.stripBuildMetadata(zest_version),
     };
 
     switch (opts.template) {
@@ -583,6 +586,7 @@ test "initTemplateDir writes Core Zest (--zest) starter files" {
         .root_name = sanitized.slice(),
         .fingerprint_hex = fp_hex,
         .zig_version = "0.17.1",
+        .zest_version = core.stripBuildMetadata("0.4.0-dev.3+zig.0.17.1"),
     };
 
     var failure: ?TemplateInitFailure = null;
@@ -590,21 +594,23 @@ test "initTemplateDir writes Core Zest (--zest) starter files" {
     try testing.expectEqual(@as(usize, 4), rep.created_count);
     try testing.expectEqual(@as(usize, 0), rep.preserved_count);
 
-    const build_zig = try tmp.dir.readFileAlloc(io, "build.zig", gpa, .limited(64 * 1024));
-    defer gpa.free(build_zig);
-    try testing.expect(std.mem.indexOf(u8, build_zig, ".zest = true") != null);
-    try testing.expect(std.mem.indexOf(u8, build_zig, "\"_01_hello_zest\"") != null);
-    try testing.expect(std.mem.indexOf(u8, build_zig, "src/main.zest") != null);
-    try testing.expect(std.mem.indexOf(u8, build_zig, "src/root.zest") != null);
+    const build_zest = try tmp.dir.readFileAlloc(io, "build.zest", gpa, .limited(64 * 1024));
+    defer gpa.free(build_zest);
+    try testing.expect(std.mem.indexOf(u8, build_zest, "*std.zest.Build") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zest, "\"_01_hello_zest\"") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zest, "src/main.zest") != null);
+    try testing.expect(std.mem.indexOf(u8, build_zest, "src/root.zest") != null);
 
     const main_zest = try tmp.dir.readFileAlloc(io, "src" ++ s ++ "main.zest", gpa, .limited(64 * 1024));
     defer gpa.free(main_zest);
     try testing.expect(std.mem.indexOf(u8, main_zest, "const _01_hello_zest = @import(\"_01_hello_zest\");") != null);
 
-    const zon = try tmp.dir.readFileAlloc(io, "build.zig.zon", gpa, .limited(64 * 1024));
+    const zon = try tmp.dir.readFileAlloc(io, "build.zest.zon", gpa, .limited(64 * 1024));
     defer gpa.free(zon);
     try testing.expect(std.mem.indexOf(u8, zon, ".name = ._01_hello_zest,") != null);
     try testing.expect(std.mem.indexOf(u8, zon, fp_hex) != null);
+    try testing.expect(std.mem.indexOf(u8, zon, ".minimum_zest_version = \"0.4.0-dev.3\",") != null);
+    try testing.expect(std.mem.indexOf(u8, zon, "_ZESTVER") == null);
 }
 
 test "initTemplateDir preserves existing files without clobbering" {
@@ -618,8 +624,8 @@ test "initTemplateDir preserves existing files without clobbering" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    // Seed pre-existing build.zig and src/main.zest that must not be clobbered.
-    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "// custom build.zig\n" });
+    // Seed pre-existing build.zest and src/main.zest that must not be clobbered.
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zest", .data = "// custom build.zest\n" });
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{ .sub_path = "src" ++ s ++ "main.zest", .data = "// custom main.zest\n" });
 
@@ -627,6 +633,7 @@ test "initTemplateDir preserves existing files without clobbering" {
         .root_name = "keep_me",
         .fingerprint_hex = "0xabcdef12345678",
         .zig_version = "0.17.1",
+        .zest_version = "0.4.0",
     };
 
     var failure: ?TemplateInitFailure = null;
@@ -636,18 +643,19 @@ test "initTemplateDir preserves existing files without clobbering" {
     try testing.expectEqual(@as(usize, 0), rep.failed_count);
 
     // Existing files remain byte-for-byte untouched.
-    const kept_build = try tmp.dir.readFileAlloc(io, "build.zig", gpa, .limited(1024));
+    const kept_build = try tmp.dir.readFileAlloc(io, "build.zest", gpa, .limited(1024));
     defer gpa.free(kept_build);
-    try testing.expectEqualStrings("// custom build.zig\n", kept_build);
+    try testing.expectEqualStrings("// custom build.zest\n", kept_build);
 
     const kept_main = try tmp.dir.readFileAlloc(io, "src" ++ s ++ "main.zest", gpa, .limited(1024));
     defer gpa.free(kept_main);
     try testing.expectEqualStrings("// custom main.zest\n", kept_main);
 
     // Missing files were created cleanly.
-    const created_zon = try tmp.dir.readFileAlloc(io, "build.zig.zon", gpa, .limited(64 * 1024));
+    const created_zon = try tmp.dir.readFileAlloc(io, "build.zest.zon", gpa, .limited(64 * 1024));
     defer gpa.free(created_zon);
     try testing.expect(std.mem.indexOf(u8, created_zon, ".name = .keep_me,") != null);
+    try testing.expect(std.mem.indexOf(u8, created_zon, ".minimum_zest_version = \"0.4.0\",") != null);
 
     const created_root = try tmp.dir.readFileAlloc(io, "src" ++ s ++ "root.zest", gpa, .limited(64 * 1024));
     defer gpa.free(created_root);

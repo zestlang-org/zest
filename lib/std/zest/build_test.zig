@@ -108,6 +108,7 @@ test "std.zest.Build wires executable, test, run, args, filters, and step depend
 
     const run_cmd = b.addRunArtifact(exe);
     try testing.expect(run_cmd.isValid());
+    run_cmd.addPassthruArgs();
     run_cmd.addArgs(&.{ "--flag", "value" });
     const rt_args_buf = [_][]const u8{ "--rt", "arg" };
     const rt_args: []const []const u8 = &rt_args_buf;

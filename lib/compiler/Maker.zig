@@ -2228,8 +2228,8 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
 
             const s = Dir.path.sep_str;
             const template_paths = [_][]const u8{
-                default_build_zig_basename,
-                Package.Manifest.basename,
+                std.zig.build_zest_basename,
+                Package.Manifest.zest_basename,
                 "src" ++ s ++ "main.zest",
                 "src" ++ s ++ "root.zest",
             };

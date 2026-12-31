@@ -174,6 +174,17 @@ pub const RunHandle = struct {
         run_step.addArg(arg);
     }
 
+    /// Forwards CLI arguments supplied after `--` on `zest build <step> -- ...`
+    /// to this run step (mirrors `std.Build.Step.Run.addPassthruArgs`).
+    ///
+    /// Panics if `self` is invalid, stale, or belongs to a destroyed `Build`.
+    pub fn addPassthruArgs(self: RunHandle) void {
+        registry_lock.lock();
+        defer registry_lock.unlock();
+        const run_step = resolveRunLockedOrPanic(self);
+        run_step.addPassthruArgs();
+    }
+
     /// Appends a runtime slice of command-line arguments while holding `registry_lock`
     /// for the entire batch so neither `*BuilderEntry` nor `*std.Build.Step.Run`
     /// escapes the lock.

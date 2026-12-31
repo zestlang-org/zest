@@ -40,11 +40,17 @@ pub const usage_init =
 /// Matches `Maker/Package/Manifest.zig:max_name_len`.
 pub const max_name_len: usize = 32;
 
-/// Canonical build manifest file name.
+/// Canonical Zig build manifest file name.
 pub const manifest_basename: []const u8 = "build.zig.zon";
 
-/// Canonical build script file name.
+/// Canonical Zig build script file name.
 pub const build_zig_basename: []const u8 = "build.zig";
+
+/// Canonical Core Zest build manifest file name.
+pub const zest_manifest_basename: []const u8 = "build.zest.zon";
+
+/// Canonical Core Zest build script file name.
+pub const zest_build_basename: []const u8 = "build.zest";
 
 /// Minimal `build.zig.zon` template used by `zest init -m` / `--minimal`.
 /// Expands identically to `Maker.zig`'s `.minimal` manifest output.
@@ -238,23 +244,39 @@ pub const Fingerprint = struct {
     }
 };
 
+/// Strips SemVer build metadata (`+zig.0.17.1...`) from a Zest version string
+/// for template emission (e.g. `"0.4.0-dev.3+zig.0.17.1"` -> `"0.4.0-dev.3"`).
+///
+/// Why: Pinning `.minimum_zest_version` without `+...` metadata avoids tying
+/// generated manifests to a specific Zig baseline or git SHA while remaining
+/// strictly SemVer-compatible with the initializing build and all later releases.
+pub fn stripBuildMetadata(ver: []const u8) []const u8 {
+    for (ver, 0..) |c, i| {
+        if (c == '+') return ver[0..i];
+    }
+    return ver;
+}
+
 /// Substitution values applied to `lib/init*` and minimal template files.
 pub const TemplateParams = struct {
     root_name: []const u8,
     fingerprint_hex: []const u8,
     zig_version: []const u8,
+    zest_version: []const u8 = "",
 };
 
 const Placeholder = enum {
     name,
     fingerprint,
     zig_version,
+    zest_version,
 
     fn consumedLen(self: Placeholder) usize {
         return switch (self) {
             .name => "_NAME".len,
             .fingerprint => "_FINGERPRINT".len,
             .zig_version => "_ZIGVER".len,
+            .zest_version => "_ZESTVER".len,
         };
     }
 };
@@ -265,6 +287,7 @@ fn replacementFor(params: TemplateParams, kind: Placeholder) []const u8 {
         .name => params.root_name,
         .fingerprint => params.fingerprint_hex,
         .zig_version => params.zig_version,
+        .zest_version => params.zest_version,
     };
 }
 
@@ -280,6 +303,8 @@ fn matchPlaceholder(rest: []const u8) ?Placeholder {
         return .fingerprint;
     } else if (std.mem.startsWith(u8, after_prefix, "ZIGVER")) {
         return .zig_version;
+    } else if (std.mem.startsWith(u8, after_prefix, "ZESTVER")) {
+        return .zest_version;
     }
     return null;
 }
@@ -436,11 +461,18 @@ test "Fingerprint matches Package.Fingerprint CRC32 layout and hex formatting" {
     try std.testing.expectEqualStrings("0x5", small.formatHex(&small_buf));
 }
 
+test "stripBuildMetadata strips SemVer +build suffix without mutating core version" {
+    try std.testing.expectEqualStrings("0.4.0-dev.3", stripBuildMetadata("0.4.0-dev.3+zig.0.17.1.ecac9cab2"));
+    try std.testing.expectEqualStrings("0.4.0", stripBuildMetadata("0.4.0+zig.0.17.1"));
+    try std.testing.expectEqualStrings("0.4.0", stripBuildMetadata("0.4.0"));
+}
+
 test "expandTemplate substitutes all prefix variants and preserves trailing punctuation" {
     const params: TemplateParams = .{
         .root_name = "demo_pkg",
         .fingerprint_hex = "0xdeadbeef12345678",
         .zig_version = "0.17.1",
+        .zest_version = "0.4.0-dev.3",
     };
 
     const input =
@@ -449,7 +481,8 @@ test "expandTemplate substitutes all prefix variants and preserves trailing punc
         \\.fingerprint = .FINGERPRINT,
         \\// alt _FINGERPRINT
         \\.minimum_zig_version = "_ZIGVER",
-        \\// dot .ZIGVER
+        \\.minimum_zest_version = "_ZESTVER",
+        \\// dot .ZIGVER .ZESTVER
         \\literal _FOO .BAR trailing_
     ;
     const expected =
@@ -458,7 +491,8 @@ test "expandTemplate substitutes all prefix variants and preserves trailing punc
         \\.fingerprint = 0xdeadbeef12345678,
         \\// alt 0xdeadbeef12345678
         \\.minimum_zig_version = "0.17.1",
-        \\// dot 0.17.1
+        \\.minimum_zest_version = "0.4.0-dev.3",
+        \\// dot 0.17.1 0.4.0-dev.3
         \\literal _FOO .BAR trailing_
     ;
 

@@ -407,6 +407,7 @@ fn mainArgs(
                 environ_map,
                 preopens,
                 build_options.version,
+                build_options.zest_version,
             );
         },
         .clang, .@"-cc1", .@"-cc1as" => {
