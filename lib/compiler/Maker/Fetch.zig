@@ -888,6 +888,11 @@ fn loadManifest(f: *Fetch, pkg_root: Path) RunError!void {
     const arena = f.arena.allocator();
     const manifest_path = try pkg_root.join(arena, Manifest.basename);
 
+    const actual_zest_version: ?std.SemanticVersion = if (@hasDecl(builtin, "zest_version"))
+        builtin.zest_version
+    else
+        null;
+
     Manifest.load(
         io,
         arena,
@@ -896,6 +901,7 @@ fn loadManifest(f: *Fetch, pkg_root: Path) RunError!void {
         eb,
         &f.manifest,
         f.allow_missing_paths_field,
+        actual_zest_version,
     ) catch |err| switch (err) {
         error.FileNotFound => return,
         error.Canceled => |e| return e,

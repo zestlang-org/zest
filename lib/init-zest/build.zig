@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Build script for a Core Zest (`.zest`) starter project.
 ///
@@ -6,6 +7,12 @@ const std = @import("std");
 /// enable `.zest = true` so static memory, aliasing, and initialization safety
 /// checks run unconditionally during `build`, `run`, and `test`.
 pub fn build(b: *std.Build) void {
+    // Plain upstream Zig ignores unknown fields in `build.zig.zon` (including
+    // `minimum_zest_version`), so fail fast here with a clear diagnostic.
+    if (!@hasDecl(builtin, "zest_version")) {
+        @compileError("This project requires the Zest compiler (see minimum_zest_version in build.zig.zon).");
+    }
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 

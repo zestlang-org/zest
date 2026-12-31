@@ -4227,11 +4227,13 @@ const Fork = struct {
             &error_bundle,
             &fork.manifest,
             true,
+            active_zest_version,
         ) catch |err| switch (err) {
             error.Canceled => |e| return e,
             error.ErrorsBundled => {
                 assert(error_bundle.root_list.items.len > 0);
                 var errors = try error_bundle.toOwnedBundle("");
+                defer errors.deinit(gpa);
                 errors.renderToStderr(io, .{}, color) catch {};
                 return error.AlreadyReported;
             },
@@ -4257,6 +4259,30 @@ fn randInt(io: Io, comptime T: type) T {
     io.random(@ptrCast(&x));
     return x;
 }
+
+/// Active Zest compiler semantic version when built as part of Zest.
+///
+/// Guarded with `@hasDecl` so `Maker.zig` remains source-compatible if ever
+/// compiled by an upstream Zig toolchain that lacks `builtin.zest_version`.
+const active_zest_version: ?std.SemanticVersion = if (@hasDecl(builtin, "zest_version"))
+    builtin.zest_version
+else
+    null;
+
+/// Active Zest version string with SemVer build metadata (`+zig.0.17.1...`)
+/// stripped for template emission (e.g. `"0.4.0"`, `"0.4.0-rc.1"`, or
+/// `"0.4.0-dev.3"`).
+///
+/// Stripping `+...` avoids pinning generated manifests to a specific Zig
+/// baseline or git SHA while remaining strictly SemVer-compatible with the
+/// initializing build and all later releases. Remains `null` when built by an
+/// upstream Zig toolchain lacking `builtin.zest_version_string` rather than
+/// falling back to `builtin.zig_version_string` (which tracks a separate
+/// version line, `0.17.1` vs `0.4.0`).
+const active_zest_version_string: ?[]const u8 = if (@hasDecl(builtin, "zest_version_string"))
+    std.mem.sliceTo(builtin.zest_version_string, '+')
+else
+    null;
 
 const LoadManifestOptions = struct {
     root_name: []const u8,
@@ -4314,12 +4340,22 @@ fn loadManifest(
     var manifest = try Package.Manifest.parse(gpa, &ast, rng.interface(), .{});
     errdefer manifest.deinit(gpa);
 
-    if (manifest.errors.len > 0) {
+    const zest_incompatible = if (active_zest_version) |actual_zest|
+        if (manifest.minimum_zest_version) |required|
+            Package.Manifest.checkMinimumZestVersion(required, actual_zest) == .incompatible
+        else
+            false
+    else
+        false;
+    if (manifest.errors.len > 0 or zest_incompatible) {
         var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
         defer wip_errors.deinit();
 
         const src_path = try wip_errors.addString(Package.Manifest.basename);
         try manifest.copyErrorsIntoBundle(ast, src_path, &wip_errors);
+        if (active_zest_version) |actual_zest| {
+            _ = try manifest.validateMinimumZestVersion(ast, src_path, actual_zest, &wip_errors);
+        }
 
         var error_bundle = try wip_errors.toOwnedBundle("");
         defer error_bundle.deinit(gpa);
@@ -4363,6 +4399,10 @@ test sanitizeExampleName {
     try std.testing.expectEqualStrings("foo", try sanitizeExampleName(arena, "test"));
     try std.testing.expectEqualStrings("tests", try sanitizeExampleName(arena, "tests"));
     try std.testing.expectEqualStrings("test_project", try sanitizeExampleName(arena, "test project"));
+}
+
+test {
+    _ = Package.Manifest;
 }
 
 const Templates = struct {
@@ -4414,6 +4454,12 @@ const Templates = struct {
                 } else if (std.mem.startsWith(u8, contents[i + 1 ..], "ZIGVER")) {
                     try templates.buffer.appendSlice(builtin.zig_version_string);
                     i += "_ZIGVER".len;
+                    continue;
+                } else if (std.mem.startsWith(u8, contents[i + 1 ..], "ZESTVER")) {
+                    const ver = active_zest_version_string orelse
+                        fatal("cannot expand _ZESTVER placeholder: compiler does not expose builtin.zest_version_string", .{});
+                    try templates.buffer.appendSlice(ver);
+                    i += "_ZESTVER".len;
                     continue;
                 }
             }
