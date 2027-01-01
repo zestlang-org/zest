@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest — Fast, safe code, fast.</title>
-  <meta name="description" content="A systems language built on Zig, with compile-time memory safety, Go-style interfaces, structured async I/O, a self-hosted native optimising backend, and 115 Lean 4 proofs.">
+  <meta name="description" content="Fast like C, safe like Rust. A systems language built on Zig, with compile-time memory safety, Go-style interfaces, structured async I/O, a self-hosted native optimising backend, and 115 Lean 4 proofs.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -33,7 +33,7 @@
     <div class="container hero-inner">
       <h1>Fast, safe code, fast.</h1>
       <p class="lead">
-        A systems language built on Zig, with compile-time memory safety, Go-style interfaces, structured async I/O, and a self-hosted optimising backend. Restricting stored pointers and proving views non-aliasing gives <code>ZestSSA</code> hard guarantees about memory, so <code>.zest</code> beats <code>gcc -O3</code>, Rust, and Zig LLVM at runtime while compiling 7.3&times;&ndash;9.7&times; faster than Zig LLVM and 1.9&times; faster than Rust <code>tokio</code>. Existing <code>.zig</code> code compiles alongside <code>.zest</code> in a single binary.
+        <strong>Fast like C, safe like Rust.</strong> Zest is a systems language built on Zig, with compile-time memory safety, Go-style interfaces, structured async I/O, and a self-hosted optimising backend. Restricting stored pointers and proving views non-aliasing gives <code>ZestSSA</code> hard guarantees about memory, so <code>.zest</code> beats <code>gcc -O3</code>, Rust, and Zig LLVM at runtime while compiling 7.6&times;&ndash;10.2&times; faster than Zig LLVM and 1.9&times; faster than Rust <code>tokio</code>. Existing <code>.zig</code> code compiles alongside <code>.zest</code> in a single binary.
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="install.html">Install v0.3.0</a>
@@ -41,7 +41,7 @@
       </div>
       <ul class="stat-chips" aria-label="Benchmark and safety highlights">
         <li class="stat-chip"><strong>1.07&times; / 1.22&times; / 1.41&times;</strong><span>CPU runtime vs <code>gcc -O3</code>, Rust &amp; Zig LLVM (132&times; vs Blood Safe)</span></li>
-        <li class="stat-chip"><strong>7.3&times;&ndash;9.7&times; faster</strong><span>clean builds vs Zig LLVM (1.9&times; vs Rust <code>tokio</code>, 2.3&times; vs Blood)</span></li>
+        <li class="stat-chip"><strong>7.6&times;&ndash;10.2&times; faster</strong><span>clean builds vs Zig LLVM (1.9&times; vs Rust <code>tokio</code>, 2.3&times; vs Blood)</span></li>
         <li class="stat-chip"><strong>#1 HTTP/1.1 &middot; 115 Proofs</strong><span>fastest at C=64, 2&times; lower tail latency than Tokio; Lean 4 verified</span></li>
       </ul>
     </div>
@@ -64,7 +64,7 @@
           <ul>
             <li><code>ZestSSA</code> uses <code>.zest</code>&rsquo;s restricted ownership and non-aliasing view rules to optimise loops and memory accesses without guessing about pointers.</li>
             <li>Beats <code>gcc -O3</code> overall (1.07&times; total / 1.08&times; geomean, faster or tied on 8 of 10), Rust <code>-O3</code> (1.22&times; / 1.26&times; geomean), Zig LLVM (1.41&times; total / 1.55&times; geomean), and Blood Safe (132&times;).</li>
-            <li>Clean project builds run 7.3&times;&ndash;9.7&times; faster than Zig LLVM (~22&times; on self-host), 1.9&times; faster than Rust <code>tokio</code>, and 2.1&times;&ndash;2.3&times; faster than Blood; <code>--watch</code> cuts rebuild codegen by 35%.</li>
+            <li>Clean project builds run 7.6&times;&ndash;10.2&times; faster than Zig LLVM (~22&times; on self-host), 1.9&times; faster than Rust <code>tokio</code>, and 2.1&times;&ndash;2.3&times; faster than Blood; <code>--watch</code> cuts rebuild codegen by 35%.</li>
           </ul>
         </article>
         <article class="feature-card">
@@ -131,7 +131,7 @@
               <td>Clean project builds</td>
               <td class="num">4.3&times;&ndash;8.0&times; slower</td>
               <td class="num"><strong>1.9&times; faster</strong> (<code>tokio</code>)</td>
-              <td class="num"><strong>7.3&times;&ndash;9.7&times; faster</strong></td>
+              <td class="num"><strong>7.6&times;&ndash;10.2&times; faster</strong></td>
               <td class="num"><strong>2.1&times;&ndash;2.3&times; faster</strong></td>
             </tr>
             <tr>
