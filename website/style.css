@@ -472,8 +472,9 @@ code {
   font-size: 0.88em;
   background: var(--inline-code-bg);
   color: var(--text);
-  padding: 0.1em 0.34em;
+  padding: 0.06em 0.24em;
   border-radius: 3px;
+  white-space: nowrap;
 }
 
 pre {
@@ -494,6 +495,7 @@ pre code {
   background: transparent;
   border: 0;
   padding: 0;
+  white-space: pre;
   font-size: inherit;
   color: inherit;
 }
@@ -1248,17 +1250,27 @@ td.mono {
   color: var(--text-muted);
 }
 
-.article-prose {
-  max-width: 46rem;
+.article-prose > p,
+.article-prose > ul,
+.article-prose > ol {
+  max-width: 68ch;
 }
 
 .article-prose p,
 .article-prose li {
-  line-height: 1.72;
+  line-height: 1.7;
 }
 
 .article-prose h2 {
-  margin-top: 2.5rem;
+  margin-top: 2.35rem;
+}
+
+.article-prose .table-wrap {
+  margin: 1.35rem 0 1.6rem;
+}
+
+.article-prose td.num {
+  white-space: nowrap;
 }
 
 /* Responsive Breakpoints */

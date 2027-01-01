@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest 0.4.0: Beating GCC and Rust Without LLVM — Zest</title>
-  <meta name="description" content="Zest 0.4.0 beats gcc -O3, Rust, and Zig LLVM across our 10-kernel CPU suite while compiling 7.6x–10.2x faster than LLVM. Here are the numbers, why Zest exists, what ships in 0.4.0, and a hint at zest-accel and zest-winnow.">
+  <meta name="description" content="Fast like C, safe like Rust. Zest 0.4.0 beats gcc -O3, Rust, and Zig LLVM across our 10-kernel CPU suite while compiling 7.6x–10.2x faster than LLVM.">
   <link rel="stylesheet" href="../style.css">
   <script defer src="../zest.js"></script>
 </head>
@@ -45,8 +45,18 @@
 
   <main class="container article-prose">
     <p>
-      <strong>Fast like C, safe like Rust.</strong> That is the short pitch for Zest, and with <code>0.4.0</code> we have the numbers to back it up: across our 10-kernel CPU suite, Zest beats <code>gcc 16.2 -O3</code> (1.07&times; total, 1.08&times; geometric mean), <code>Rust 1.101 -O3</code> (1.22&times; / 1.26&times;), and upstream <code>Zig 0.17.1</code> LLVM (1.41&times; / 1.55&times;) with bit-exact output parity on every kernel. It does that with a small self-hosted backend written in Zest, without LLVM, while compiling projects 7.6&times;&ndash;10.2&times; faster than Zig LLVM and 1.9&times; faster than Rust <code>tokio</code>.
+      <strong>Fast like C, safe like Rust.</strong> That is the short pitch for Zest, and with <code>0.4.0</code> we have the numbers to back it up: across our 10-kernel CPU suite, Zest beats <code>gcc 16.2 -O3</code> (1.07&times; total, 1.08&times; geomean), <code>Rust 1.101 -O3</code> (1.22&times; / 1.26&times;), and upstream <code>Zig 0.17.1</code> LLVM (1.41&times; / 1.55&times;) with bit-exact output parity on every kernel. It does that with a small self-hosted backend written in Zest, without LLVM, while compiling projects 7.6&times;&ndash;10.2&times; faster than Zig LLVM and 1.9&times; faster than Rust <code>tokio</code>.
     </p>
+
+    <h2>What Is Zest?</h2>
+    <p>
+      Zest is a systems programming language built on Zig (<code>0.17.1</code>) that adds opt-in compile-time memory safety without a garbage collector or lifetime annotations. You write safe code in <code>.zest</code> files (or enable <code>-fzest</code> per module), while existing <code>.zig</code> files and C interop keep compiling unchanged behind a strict per-file boundary.
+    </p>
+    <p>
+      It ships as a single binary with its own self-hosted native optimising backend (<code>ZestSSA</code>), Go-style structural interfaces, structured async I/O (<code>io_uring</code>, <code>IOCP</code>, <code>kqueue</code>, plus in-memory <code>SimIo</code> fault injection), and built-in tooling (<code>fmt</code>, <code>vet</code>, <code>lsp</code>, <code>dap</code>, <code>pprof</code>, <code>nm</code>, <code>objdump</code>).
+    </p>
+
+    <h2>The 0.4.0 Benchmarks</h2>
     <p>
       Wall-clock numbers vary with hardware and compiler versions, so the summary below leads with relative ratios from a single interleaved run (1 warmup + 5 timed medians, <code>-mcpu=native</code>) on an AMD Ryzen 7 1700X running Linux <code>x86_64</code>. Full raw timings and reproduction commands live on the <a href="../benchmarks.html">Benchmarks</a> page.
     </p>
@@ -56,22 +66,22 @@
         <thead>
           <tr>
             <th>Workload</th>
-            <th class="num">vs Pure C (<code>gcc -O3</code>)</th>
-            <th class="num">vs Rust (<code>-O3</code>)</th>
-            <th class="num">vs Zig (LLVM)</th>
+            <th class="num">vs C (<code>gcc -O3</code>)</th>
+            <th class="num">vs Rust</th>
+            <th class="num">vs Zig LLVM</th>
             <th class="num">vs Blood</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td>10 CPU kernels (<code>ReleaseFast</code>, total)</td>
+            <td>10 CPU kernels (total)</td>
             <td class="num"><strong>1.07&times; faster</strong></td>
             <td class="num"><strong>1.22&times; faster</strong></td>
             <td class="num"><strong>1.41&times; faster</strong></td>
             <td class="num">&mdash;</td>
           </tr>
           <tr>
-            <td>10 CPU kernels (geometric mean)</td>
+            <td>10 CPU kernels (geomean)</td>
             <td class="num"><strong>1.08&times; faster</strong></td>
             <td class="num"><strong>1.26&times; faster</strong></td>
             <td class="num"><strong>1.55&times; faster</strong></td>
@@ -82,12 +92,12 @@
             <td class="num"><strong>1.06&times; faster</strong></td>
             <td class="num"><strong>1.01&times; faster</strong></td>
             <td class="num">&mdash;</td>
-            <td class="num"><strong>132&times;</strong> safe (<strong>24&times;</strong> raw)</td>
+            <td class="num"><strong>132&times;</strong> safe / <strong>24&times;</strong> raw</td>
           </tr>
           <tr>
-            <td>Clean project builds (10-kernel / 957 LOC / HTTP)</td>
+            <td>Clean project builds</td>
             <td class="num">4.3&times;&ndash;8.0&times; slower</td>
-            <td class="num"><strong>1.9&times; faster</strong> (<code>tokio</code>)</td>
+            <td class="num"><strong>1.9&times; faster</strong></td>
             <td class="num"><strong>7.6&times;&ndash;10.2&times; faster</strong></td>
             <td class="num"><strong>2.1&times;&ndash;2.3&times; faster</strong></td>
           </tr>
@@ -99,7 +109,7 @@
             <td class="num">&mdash;</td>
           </tr>
           <tr>
-            <td>HTTP/1.1 mixed p99 latency (<code>C=2048</code>)</td>
+            <td>HTTP/1.1 mixed p99 (<code>C=2048</code>)</td>
             <td class="num">1.08&times; higher</td>
             <td class="num"><strong>2.07&times; lower</strong></td>
             <td class="num"><strong>1.88&times; lower</strong></td>
@@ -154,7 +164,7 @@
       Runtime speed is only half of why I missed Go in lower-level work. The other half is day-to-day ergonomics, so 0.4.0 brings more of Go&rsquo;s single-binary toolchain feel into <code>zest</code>:
     </p>
     <ul>
-      <li><strong>Go-style structural <code>interface</code>s:</strong> Write polymorphic APIs with <code>interface</code>, <code>I.Const</code>, <code>Box(I)</code>, and <code>Rc(I)</code> instead of manual <code>*anyopaque</code> vtable structs, keeping dynamic dispatch completely inside <code>-fzest</code>.</li>
+      <li><strong>Go-style structural interfaces:</strong> Write polymorphic APIs with <code>interface</code>, <code>I.Const</code>, <code>Box(I)</code>, and <code>Rc(I)</code> instead of manual <code>*anyopaque</code> vtable structs, keeping dynamic dispatch completely inside <code>-fzest</code>.</li>
       <li><strong>Built-in developer tools:</strong> <code>zest fmt</code>, <code>zest vet</code>, <code>zest check</code>, <code>zest explain</code>, <code>zest lsp</code>, a native Debug Adapter Protocol server (<code>zest dap</code>), <code>zest tool pprof</code> (cross-platform CPU profiling with CLI, SVG flamegraphs, REPL, and <code>-http</code> UI), <code>zest tool nm</code>, <code>zest tool objdump</code>, and <code>zest update</code>.</li>
       <li><strong>Structured async I/O &amp; <code>SimIo</code>:</strong> Native <code>io_uring</code> (Linux), <code>IOCP</code> (Windows), and <code>kqueue</code> (macOS) with <code>TaskGroup</code>, <code>Channel</code>, and <code>AsyncMutex</code> where forgetting to await or cancel a task is a compile error. Swap in <code>SimIo</code> to run the exact same code in memory under deterministic fault injection and seed replay.</li>
       <li><strong>Kernel codegen &amp; formal proofs:</strong> Freestanding Linux kernel codegen (GP-only via <code>-sse2/+soft_float</code>, external retpolines, <code>+ibt</code> / <code>endbr64</code>, 0 <code>objtool</code> warnings), <code>AllocBudget</code> for test-time allocation caps, and 115 machine-checked Lean 4 theorems (0 <code>sorry</code>) with BLAKE3 build receipts.</li>
