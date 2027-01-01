@@ -1250,12 +1250,6 @@ td.mono {
   color: var(--text-muted);
 }
 
-.article-prose > p,
-.article-prose > ul,
-.article-prose > ol {
-  max-width: 68ch;
-}
-
 .article-prose p,
 .article-prose li {
   line-height: 1.7;
