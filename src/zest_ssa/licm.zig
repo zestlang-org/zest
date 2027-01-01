@@ -41,6 +41,10 @@ pub const AliasCtx = alias.AliasCtx;
 pub const runLoopUnswitch = loop_transform.runLoopUnswitch;
 pub const rotateLoops = loop_transform.rotateLoops;
 pub const unrollCountedLoops = loop_transform.unrollCountedLoops;
+pub const UnrollJamFactor = loop_transform.UnrollJamFactor;
+pub const UnrollJamConfig = loop_transform.UnrollJamConfig;
+pub const UnrollJamStats = loop_transform.UnrollJamStats;
+pub const unrollAndJamLoops = loop_transform.unrollAndJamLoops;
 
 // Re-exported sinking & dead-load elimination passes (`sink.zig`).
 pub const sinkPureInsts = sink.sinkPureInsts;

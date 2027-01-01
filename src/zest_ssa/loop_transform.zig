@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
+const alias_mod = @import("alias.zig");
 const simplify_cfg = @import("simplify_cfg.zig");
 const licm = @import("licm.zig");
 
@@ -1405,218 +1406,218 @@ pub fn unrollCountedLoops(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocato
             var ext_preds: usize = 0;
             var self_preds: usize = 0;
             for (active_cfg.preds(bb)) |p| {
-            if (p == bb) {
-                self_preds += 1;
-            } else {
-                ext_preds += 1;
-                pre_bb = p;
-            }
-        }
-        if (ext_preds != 1 or self_preds != 1 or pre_bb == .none) continue;
-
-        // Extract `init_args` from the unique edge `pre_bb -> bb`.
-        const pre_tid = func.blockConst(pre_bb).terminator() orelse continue;
-        const pre_term = func.instConst(pre_tid);
-        const init_args: []const InstId = switch (pre_term.op) {
-            .jmp => blk: {
-                if (pre_term.data.jmp.target != bb) continue;
-                break :blk func.extraInsts(pre_term.data.jmp.args);
-            },
-            .br_if => blk: {
-                const pbr = func.getBrIf(pre_term.data.br_if.payload);
-                if ((pbr.then_bb == bb) == (pbr.else_bb == bb)) continue;
-                break :blk func.extraInsts(if (pbr.then_bb == bb) pbr.then_args else pbr.else_args);
-            },
-            else => continue,
-        };
-        const back_args = func.extraInsts(if (back_is_then) br.then_args else br.else_args);
-        if (init_args.len != blk.params.items.len or back_args.len != blk.params.items.len) continue;
-
-        // Match counted loop condition `icmp_{ult,ne,slt}(iv_next, const_limit)` defined in `bb`.
-        const cond_id = term.data.br_if.cond;
-        const cond_inst = func.instConst(cond_id);
-        if (cond_inst.op != .icmp or cond_inst.block != bb) continue;
-        var eff_cond = if (back_is_then) cond_inst.data.icmp.cond else cond_inst.data.icmp.cond.invert();
-        var cmp_lhs = cond_inst.data.icmp.a;
-        var cmp_rhs = cond_inst.data.icmp.b;
-        if (func.instConst(cmp_lhs).op == .iconst and func.instConst(cmp_rhs).op != .iconst) {
-            std.mem.swap(InstId, &cmp_lhs, &cmp_rhs);
-            eff_cond = eff_cond.swap();
-        }
-        if (eff_cond != .ult and eff_cond != .ne and eff_cond != .slt) continue;
-        const limit_inst = func.instConst(cmp_rhs);
-        if (limit_inst.op != .iconst) continue;
-
-        // Match `iv_next = add(p_iv, 1)` where `p_iv` is a block param of `bb` and
-        // `back_args[iv_idx] == iv_next`.
-        const iv_next_inst = func.instConst(cmp_lhs);
-        if (iv_next_inst.op != .add or iv_next_inst.block != bb) continue;
-        const iv_ty = iv_next_inst.ty;
-        const iv_bits = iv_ty.bitSize(func.target);
-        if (iv_bits < 8 or iv_bits > 64) continue;
-        const iv_mask: u64 = if (iv_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(iv_bits)) - 1;
-
-        var iv_param: InstId = .none;
-        const add_a = func.instConst(iv_next_inst.data.bin.a);
-        const add_b = func.instConst(iv_next_inst.data.bin.b);
-        if (add_b.op == .iconst and (add_b.data.imm64 & iv_mask) == 1) {
-            iv_param = iv_next_inst.data.bin.a;
-        } else if (add_a.op == .iconst and (add_a.data.imm64 & iv_mask) == 1) {
-            iv_param = iv_next_inst.data.bin.b;
-        } else continue;
-
-        var iv_idx: ?usize = null;
-        for (blk.params.items, 0..) |pid, pi| {
-            if (pid == iv_param) {
-                iv_idx = pi;
-                break;
-            }
-        }
-        const idx_iv = iv_idx orelse continue;
-        if (back_args[idx_iv] != cmp_lhs) continue;
-
-        const init_inst = func.instConst(init_args[idx_iv]);
-        if (init_inst.op != .iconst) continue;
-
-        // Compute exact constant trip count `N`.
-        const trip_count: u64 = switch (eff_cond) {
-            .ult, .ne => blk: {
-                const init_u = init_inst.data.imm64 & iv_mask;
-                const lim_u = limit_inst.data.imm64 & iv_mask;
-                if (init_u >= lim_u) continue;
-                break :blk lim_u - init_u;
-            },
-            .slt => blk: {
-                const sh: u6 = @intCast(64 - iv_bits);
-                const init_s: i64 = @as(i64, @bitCast(init_inst.data.imm64 << sh)) >> sh;
-                const lim_s: i64 = @as(i64, @bitCast(limit_inst.data.imm64 << sh)) >> sh;
-                if (init_s >= lim_s) continue;
-                const diff: u64 = @as(u64, @bitCast(lim_s)) -% @as(u64, @bitCast(init_s));
-                break :blk diff;
-            },
-            else => unreachable,
-        };
-        if (trip_count < 4 or trip_count > 1_000_000) continue;
-
-        // Verify all non-terminator instructions in `bb` are safe to clone.
-        var all_safe = true;
-        for (blk.insts.items[0..n_non_term]) |iid| {
-            if (!isSafeToUnrollInst(func.instConst(iid))) {
-                all_safe = false;
-                break;
-            }
-        }
-        if (!all_safe) continue;
-
-        // Detect cyclic shift-register / FIFO block-param rotation to choose `U`.
-        const n_params = blk.params.items.len;
-        const total_state = n_params - 1;
-        var copy_params: usize = 0;
-        var max_chain_len: usize = 0;
-        for (0..n_params) |pi| {
-            if (pi == idx_iv) continue;
-            // Follow pure copy chain `p_cur <- p_src` among non-IV params.
-            var cur_idx = pi;
-            var chain: usize = 1;
-            while (chain <= 8) {
-                const src = back_args[cur_idx];
-                var found_src: ?usize = null;
-                for (blk.params.items, 0..) |cand, ci| {
-                    if (ci != idx_iv and ci != cur_idx and cand == src) {
-                        found_src = ci;
-                        break;
-                    }
+                if (p == bb) {
+                    self_preds += 1;
+                } else {
+                    ext_preds += 1;
+                    pre_bb = p;
                 }
-                if (found_src) |next_ci| {
-                    if (chain == 1) copy_params += 1;
-                    chain += 1;
-                    if (next_ci == pi) break;
-                    cur_idx = next_ci;
-                } else break;
             }
-            if (chain > max_chain_len) max_chain_len = chain;
-        }
+            if (ext_preds != 1 or self_preds != 1 or pre_bb == .none) continue;
 
-        const unroll_factor: usize = blk: {
-            if (copy_params >= 2 and total_state >= 2 and total_state <= 8 and copy_params * 2 >= total_state) {
-                const k = total_state;
-                if (trip_count % k == 0 and n_non_term * k <= 512) break :blk k;
-                if (k >= 4 and trip_count % 4 == 0 and n_non_term * 4 <= 320) break :blk 4;
-                if (trip_count % 2 == 0 and n_non_term * 2 <= 256) break :blk 2;
-                continue;
-            } else if (max_chain_len >= 2 and max_chain_len <= 8 and copy_params >= 1) {
-                const k = max_chain_len;
-                if (trip_count % k == 0 and n_non_term * k <= 512) break :blk k;
-                if (trip_count % 4 == 0 and n_non_term * 4 <= 320) break :blk 4;
-                if (trip_count % 2 == 0 and n_non_term * 2 <= 256) break :blk 2;
-                continue;
-            } else {
-                if (trip_count % 4 == 0 and n_non_term <= 48) break :blk 4;
-                if (trip_count % 2 == 0 and n_non_term <= 64) break :blk 2;
-                continue;
+            // Extract `init_args` from the unique edge `pre_bb -> bb`.
+            const pre_tid = func.blockConst(pre_bb).terminator() orelse continue;
+            const pre_term = func.instConst(pre_tid);
+            const init_args: []const InstId = switch (pre_term.op) {
+                .jmp => blk: {
+                    if (pre_term.data.jmp.target != bb) continue;
+                    break :blk func.extraInsts(pre_term.data.jmp.args);
+                },
+                .br_if => blk: {
+                    const pbr = func.getBrIf(pre_term.data.br_if.payload);
+                    if ((pbr.then_bb == bb) == (pbr.else_bb == bb)) continue;
+                    break :blk func.extraInsts(if (pbr.then_bb == bb) pbr.then_args else pbr.else_args);
+                },
+                else => continue,
+            };
+            const back_args = func.extraInsts(if (back_is_then) br.then_args else br.else_args);
+            if (init_args.len != blk.params.items.len or back_args.len != blk.params.items.len) continue;
+
+            // Match counted loop condition `icmp_{ult,ne,slt}(iv_next, const_limit)` defined in `bb`.
+            const cond_id = term.data.br_if.cond;
+            const cond_inst = func.instConst(cond_id);
+            if (cond_inst.op != .icmp or cond_inst.block != bb) continue;
+            var eff_cond = if (back_is_then) cond_inst.data.icmp.cond else cond_inst.data.icmp.cond.invert();
+            var cmp_lhs = cond_inst.data.icmp.a;
+            var cmp_rhs = cond_inst.data.icmp.b;
+            if (func.instConst(cmp_lhs).op == .iconst and func.instConst(cmp_rhs).op != .iconst) {
+                std.mem.swap(InstId, &cmp_lhs, &cmp_rhs);
+                eff_cond = eff_cond.swap();
             }
-        };
+            if (eff_cond != .ult and eff_cond != .ne and eff_cond != .slt) continue;
+            const limit_inst = func.instConst(cmp_rhs);
+            if (limit_inst.op != .iconst) continue;
 
-        // Snapshot original lists before mutating `func.insts` / `func.extra`.
-        orig_params.clearRetainingCapacity();
-        try orig_params.appendSlice(gpa, blk.params.items);
-        orig_body.clearRetainingCapacity();
-        try orig_body.appendSlice(gpa, blk.insts.items[0..n_non_term]);
-        orig_back_args.clearRetainingCapacity();
-        try orig_back_args.appendSlice(gpa, back_args);
-        orig_exit_args.clearRetainingCapacity();
-        try orig_exit_args.appendSlice(gpa, func.extraInsts(if (back_is_then) br.else_args else br.then_args));
+            // Match `iv_next = add(p_iv, 1)` where `p_iv` is a block param of `bb` and
+            // `back_args[iv_idx] == iv_next`.
+            const iv_next_inst = func.instConst(cmp_lhs);
+            if (iv_next_inst.op != .add or iv_next_inst.block != bb) continue;
+            const iv_ty = iv_next_inst.ty;
+            const iv_bits = iv_ty.bitSize(func.target);
+            if (iv_bits < 8 or iv_bits > 64) continue;
+            const iv_mask: u64 = if (iv_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(iv_bits)) - 1;
 
-        // Remove old terminator from `bb` (iter 0's body stays in place!).
-        _ = func.blockPtr(bb).insts.pop();
-        func.instPtr(term_id).block = .none;
+            var iv_param: InstId = .none;
+            const add_a = func.instConst(iv_next_inst.data.bin.a);
+            const add_b = func.instConst(iv_next_inst.data.bin.b);
+            if (add_b.op == .iconst and (add_b.data.imm64 & iv_mask) == 1) {
+                iv_param = iv_next_inst.data.bin.a;
+            } else if (add_a.op == .iconst and (add_a.data.imm64 & iv_mask) == 1) {
+                iv_param = iv_next_inst.data.bin.b;
+            } else continue;
 
-        const orig_num_insts = func.insts.items.len;
-        const val_map = try gpa.alloc(InstId, orig_num_insts);
-        defer gpa.free(val_map);
-        @memset(val_map, .none);
-        for (orig_params.items) |pid| val_map[pid.index()] = pid;
-        for (orig_body.items) |iid| val_map[iid.index()] = iid;
+            var iv_idx: ?usize = null;
+            for (blk.params.items, 0..) |pid, pi| {
+                if (pid == iv_param) {
+                    iv_idx = pi;
+                    break;
+                }
+            }
+            const idx_iv = iv_idx orelse continue;
+            if (back_args[idx_iv] != cmp_lhs) continue;
 
-        // Clone iterations `1 .. unroll_factor - 1` into `bb`, threading SSA values directly.
-        for (1..unroll_factor) |_| {
-            iter_params.clearRetainingCapacity();
+            const init_inst = func.instConst(init_args[idx_iv]);
+            if (init_inst.op != .iconst) continue;
+
+            // Compute exact constant trip count `N`.
+            const trip_count: u64 = switch (eff_cond) {
+                .ult, .ne => blk: {
+                    const init_u = init_inst.data.imm64 & iv_mask;
+                    const lim_u = limit_inst.data.imm64 & iv_mask;
+                    if (init_u >= lim_u) continue;
+                    break :blk lim_u - init_u;
+                },
+                .slt => blk: {
+                    const sh: u6 = @intCast(64 - iv_bits);
+                    const init_s: i64 = @as(i64, @bitCast(init_inst.data.imm64 << sh)) >> sh;
+                    const lim_s: i64 = @as(i64, @bitCast(limit_inst.data.imm64 << sh)) >> sh;
+                    if (init_s >= lim_s) continue;
+                    const diff: u64 = @as(u64, @bitCast(lim_s)) -% @as(u64, @bitCast(init_s));
+                    break :blk diff;
+                },
+                else => unreachable,
+            };
+            if (trip_count < 4 or trip_count > 1_000_000) continue;
+
+            // Verify all non-terminator instructions in `bb` are safe to clone.
+            var all_safe = true;
+            for (blk.insts.items[0..n_non_term]) |iid| {
+                if (!isSafeToUnrollInst(func.instConst(iid))) {
+                    all_safe = false;
+                    break;
+                }
+            }
+            if (!all_safe) continue;
+
+            // Detect cyclic shift-register / FIFO block-param rotation to choose `U`.
+            const n_params = blk.params.items.len;
+            const total_state = n_params - 1;
+            var copy_params: usize = 0;
+            var max_chain_len: usize = 0;
+            for (0..n_params) |pi| {
+                if (pi == idx_iv) continue;
+                // Follow pure copy chain `p_cur <- p_src` among non-IV params.
+                var cur_idx = pi;
+                var chain: usize = 1;
+                while (chain <= 8) {
+                    const src = back_args[cur_idx];
+                    var found_src: ?usize = null;
+                    for (blk.params.items, 0..) |cand, ci| {
+                        if (ci != idx_iv and ci != cur_idx and cand == src) {
+                            found_src = ci;
+                            break;
+                        }
+                    }
+                    if (found_src) |next_ci| {
+                        if (chain == 1) copy_params += 1;
+                        chain += 1;
+                        if (next_ci == pi) break;
+                        cur_idx = next_ci;
+                    } else break;
+                }
+                if (chain > max_chain_len) max_chain_len = chain;
+            }
+
+            const unroll_factor: usize = blk: {
+                if (copy_params >= 2 and total_state >= 2 and total_state <= 8 and copy_params * 2 >= total_state) {
+                    const k = total_state;
+                    if (trip_count % k == 0 and n_non_term * k <= 512) break :blk k;
+                    if (k >= 4 and trip_count % 4 == 0 and n_non_term * 4 <= 320) break :blk 4;
+                    if (trip_count % 2 == 0 and n_non_term * 2 <= 256) break :blk 2;
+                    continue;
+                } else if (max_chain_len >= 2 and max_chain_len <= 8 and copy_params >= 1) {
+                    const k = max_chain_len;
+                    if (trip_count % k == 0 and n_non_term * k <= 512) break :blk k;
+                    if (trip_count % 4 == 0 and n_non_term * 4 <= 320) break :blk 4;
+                    if (trip_count % 2 == 0 and n_non_term * 2 <= 256) break :blk 2;
+                    continue;
+                } else {
+                    if (trip_count % 4 == 0 and n_non_term <= 48) break :blk 4;
+                    if (trip_count % 2 == 0 and n_non_term <= 64) break :blk 2;
+                    continue;
+                }
+            };
+
+            // Snapshot original lists before mutating `func.insts` / `func.extra`.
+            orig_params.clearRetainingCapacity();
+            try orig_params.appendSlice(gpa, blk.params.items);
+            orig_body.clearRetainingCapacity();
+            try orig_body.appendSlice(gpa, blk.insts.items[0..n_non_term]);
+            orig_back_args.clearRetainingCapacity();
+            try orig_back_args.appendSlice(gpa, back_args);
+            orig_exit_args.clearRetainingCapacity();
+            try orig_exit_args.appendSlice(gpa, func.extraInsts(if (back_is_then) br.else_args else br.then_args));
+
+            // Remove old terminator from `bb` (iter 0's body stays in place!).
+            _ = func.blockPtr(bb).insts.pop();
+            func.instPtr(term_id).block = .none;
+
+            const orig_num_insts = func.insts.items.len;
+            const val_map = try gpa.alloc(InstId, orig_num_insts);
+            defer gpa.free(val_map);
+            @memset(val_map, .none);
+            for (orig_params.items) |pid| val_map[pid.index()] = pid;
+            for (orig_body.items) |iid| val_map[iid.index()] = iid;
+
+            // Clone iterations `1 .. unroll_factor - 1` into `bb`, threading SSA values directly.
+            for (1..unroll_factor) |_| {
+                iter_params.clearRetainingCapacity();
+                for (orig_back_args.items) |arg| {
+                    try iter_params.append(gpa, remapUnrollVal(arg, val_map));
+                }
+                for (orig_params.items, 0..) |pid, pi| {
+                    val_map[pid.index()] = iter_params.items[pi];
+                }
+                for (orig_body.items) |orig_iid| {
+                    const cloned = try cloneInstForUnroll(gpa, func, bb, orig_iid, val_map);
+                    val_map[orig_iid.index()] = cloned;
+                }
+            }
+
+            // Emit final `br_if` using the `(unroll_factor - 1)`-th iteration's condition and args.
+            final_back_args.clearRetainingCapacity();
             for (orig_back_args.items) |arg| {
-                try iter_params.append(gpa, remapUnrollVal(arg, val_map));
+                try final_back_args.append(gpa, remapUnrollVal(arg, val_map));
             }
-            for (orig_params.items, 0..) |pid, pi| {
-                val_map[pid.index()] = iter_params.items[pi];
+            final_exit_args.clearRetainingCapacity();
+            for (orig_exit_args.items) |arg| {
+                try final_exit_args.append(gpa, remapUnrollVal(arg, val_map));
             }
-            for (orig_body.items) |orig_iid| {
-                const cloned = try cloneInstForUnroll(gpa, func, bb, orig_iid, val_map);
-                val_map[orig_iid.index()] = cloned;
+            const final_cond = remapUnrollVal(cond_id, val_map);
+            if (back_is_then) {
+                _ = try func.addBrIf(gpa, bb, final_cond, bb, final_back_args.items, exit_bb, final_exit_args.items);
+            } else {
+                _ = try func.addBrIf(gpa, bb, final_cond, exit_bb, final_exit_args.items, bb, final_back_args.items);
             }
-        }
 
-        // Emit final `br_if` using the `(unroll_factor - 1)`-th iteration's condition and args.
-        final_back_args.clearRetainingCapacity();
-        for (orig_back_args.items) |arg| {
-            try final_back_args.append(gpa, remapUnrollVal(arg, val_map));
-        }
-        final_exit_args.clearRetainingCapacity();
-        for (orig_exit_args.items) |arg| {
-            try final_exit_args.append(gpa, remapUnrollVal(arg, val_map));
-        }
-        const final_cond = remapUnrollVal(cond_id, val_map);
-        if (back_is_then) {
-            _ = try func.addBrIf(gpa, bb, final_cond, bb, final_back_args.items, exit_bb, final_exit_args.items);
-        } else {
-            _ = try func.addBrIf(gpa, bb, final_cond, exit_bb, final_exit_args.items, bb, final_back_args.items);
-        }
-
-        // Rewrite any dominated external uses of `bb`'s original defs in blocks `u != bb`
-        // to the final `(unroll_factor - 1)`-th iteration's values.
-        for (func.blocks.items, 0..) |*ub, ubi| {
-            if (ubi == bb.index()) continue;
-            for (ub.insts.items) |iid| {
-                simplify_cfg.rewriteOperands(func, iid, val_map);
+            // Rewrite any dominated external uses of `bb`'s original defs in blocks `u != bb`
+            // to the final `(unroll_factor - 1)`-th iteration's values.
+            for (func.blocks.items, 0..) |*ub, ubi| {
+                if (ubi == bb.index()) continue;
+                for (ub.insts.items) |iid| {
+                    simplify_cfg.rewriteOperands(func, iid, val_map);
+                }
             }
-        }
 
             total_unrolled += 1;
         }
@@ -2021,4 +2022,1176 @@ fn tryUnrollEarlyExit2BlockLoop(
     func.instPtr(oth_tid).block = .none;
 
     return true;
+}
+
+/// Outer-loop unroll-and-jam factor selection for `unrollAndJamLoops`.
+///
+/// Why: `x2` halves destination memory load/store traffic while `x4` cuts it by 75%
+/// when register pressure and load-base budgets permit.
+pub const UnrollJamFactor = enum(u8) {
+    x2 = 2,
+    x4 = 4,
+
+    pub fn count(self: UnrollJamFactor) u32 {
+        return @backingInt(self);
+    }
+};
+
+/// Configuration for `unrollAndJamLoops`.
+pub const UnrollJamConfig = struct {
+    /// Maximum outer-loop unroll-and-jam factor. Automatically steps down from `.x4`
+    /// to `.x2` (or skips) when load-base count, live broadcast pressure, or body size
+    /// budgets would risk vector/GP spills.
+    max_factor: UnrollJamFactor = .x4,
+};
+
+/// Summary statistics returned by `unrollAndJamLoops`.
+pub const UnrollJamStats = struct {
+    loops_jammed: u32 = 0,
+    total_factor: u32 = 0,
+
+    pub fn changedAny(self: UnrollJamStats) bool {
+        return self.loops_jammed > 0;
+    }
+};
+
+/// Polarity and signedness of a canonical counted loop guard (`iv < limit`).
+const CountedBoundKind = enum {
+    unsigned_lt,
+    signed_lt,
+};
+
+/// Verified 2-level nested accumulation loop matched by `matchUnrollJamNest`.
+///
+/// Represents the canonical pre-vectorization shape:
+///   `k_hdr(k) -> [k_body ->] j_hdr(j) <-> j_body -> k_latch -> k_hdr(k + 1)`
+/// where `j_body` accumulates into a `k`-invariant, `j`-injective destination element
+/// `dst[j] = f(dst[j], rhs(k, j))` with proven alias disjointness against every other
+/// load in both `k_body` and `j_body`.
+const MatchedUnrollJamNest = struct {
+    k_hdr: BlockId,
+    k_body: ?BlockId,
+    j_hdr: BlockId,
+    j_body: BlockId,
+    k_latch: BlockId,
+    k_iv: InstId,
+    k_ty: ScalarType,
+    k_bound_kind: CountedBoundKind,
+    k_lim: InstId,
+    k_lim_in_hdr_const: ?u64,
+    j_iv: InstId,
+    j_ty: ScalarType,
+    j_bound_kind: CountedBoundKind,
+    j_init: InstId,
+    j_lim: InstId,
+    /// Non-null iff `j_lim` is an `iconst` defined directly inside `j_hdr` (so `j_main_hdr`
+    /// must materialize its own `iconst` and remap any `j_body` uses to it).
+    j_lim_in_j_hdr_const: ?u64,
+    j_next_id: InstId,
+    acc_load_id: InstId,
+    store_id: InstId,
+    store_val_id: InstId,
+    dst_ptr: InstId,
+    dst_off: i32,
+    uf: u32,
+};
+
+/// Matches a canonical counted `<` comparison (`iv < limit` or swapped/inverted forms)
+/// given whether the loop body is on the `then` branch of `br_if`.
+fn matchStrictLtBound(
+    cond_inst: *const Inst,
+    iv_id: InstId,
+    body_on_then: bool,
+) ?struct { kind: CountedBoundKind, limit: InstId } {
+    if (cond_inst.op != .icmp) return null;
+    const eff_cond = if (body_on_then) cond_inst.data.icmp.cond else cond_inst.data.icmp.cond.invert();
+    const a = cond_inst.data.icmp.a;
+    const b = cond_inst.data.icmp.b;
+    if (a == iv_id) {
+        return switch (eff_cond) {
+            .ult => .{ .kind = .unsigned_lt, .limit = b },
+            .slt => .{ .kind = .signed_lt, .limit = b },
+            else => null,
+        };
+    }
+    if (b == iv_id) {
+        return switch (eff_cond) {
+            .ugt => .{ .kind = .unsigned_lt, .limit = a },
+            .sgt => .{ .kind = .signed_lt, .limit = a },
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// Returns true iff `inst` is safe to clone and reorder across jammed outer-loop iterations.
+///
+/// Why separate from `isSafeToDuplicateInHeader`: loop rotation preserves dynamic execution
+/// order of header instructions, whereas unroll-and-jam executes outer preamble iterations
+/// `k+1..k+uf-1` before inner loop `k` and jams `j`-body steps across `dst` stores.
+/// Therefore trapping casts (`.float_to_int_s`/`.float_to_int_u`, `may_trap = true`) and
+/// `.vload_ext` (which would bypass `.load`-only alias verification) MUST be rejected.
+fn isSafeForUnrollJam(inst: *const Inst) bool {
+    return switch (inst.op) {
+        .block_param,
+        .call_arg_addr,
+        .ret_addr,
+        .a64_xpaclri,
+        .gpu_builtin,
+        .gpu_push_const,
+        .gpu_shared_ptr,
+        .gpu_mma_extract,
+        .gpu_ldmatrix_extract,
+        .float_to_int_s,
+        .float_to_int_u,
+        .vload_ext,
+        => false,
+        .load => inst.memEffect() == .read,
+        else => blk: {
+            const t = inst.op.traits();
+            break :blk t.mem_effect == .none and !t.may_trap and !t.is_terminator;
+        },
+    };
+}
+
+/// Returns true iff `inst` is `add(iv_id, 1)` or `add(1, iv_id)` in `iv_ty`.
+fn isUnitStepAdd(func: *const Func, inst_id: InstId, iv_id: InstId, iv_ty: ScalarType) bool {
+    const inst = func.instConst(inst_id);
+    if (inst.op != .add or inst.ty != iv_ty) return false;
+    const bits = iv_ty.bitSize(func.target);
+    const mask: u64 = if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+    const a = func.instConst(inst.data.bin.a);
+    const b = func.instConst(inst.data.bin.b);
+    return (inst.data.bin.a == iv_id and b.op == .iconst and (b.data.imm64 & mask) == 1) or
+        (inst.data.bin.b == iv_id and a.op == .iconst and (a.data.imm64 & mask) == 1);
+}
+
+/// Verifies that `ptr_id` addresses distinct, non-overlapping `store_size`-byte elements
+/// for every distinct inner IV value `j_iv`, with a base pointer strictly dominating `k_hdr`
+/// (invariant in both outer `k` and inner `j`).
+///
+/// Why: Jamming outer iterations `k..k+uf-1` inside the `j` loop requires zero loop-carried
+/// dependence across `j` on `dst`. If two distinct `j` values could overlap (e.g. a 1-byte
+/// stride on an 8-byte `f64` store), jamming would evaluate `k+1` at `j` before `k` at `j+1`
+/// and corrupt overlapping bytes.
+fn isInjectiveKInvariantDstPtr(
+    func: *const Func,
+    cfg: *const Cfg,
+    k_hdr: BlockId,
+    j_body: BlockId,
+    j_iv: InstId,
+    j_ty: ScalarType,
+    ptr_id: InstId,
+    store_size: u32,
+) bool {
+    const ptr_inst = func.instConst(ptr_id);
+    if (ptr_inst.op != .ptr_add or ptr_inst.block != j_body) return false;
+
+    const base_id = ptr_inst.data.bin.a;
+    const off_id = ptr_inst.data.bin.b;
+    const base_blk = func.instConst(base_id).block;
+    if (base_blk == .none or base_blk == k_hdr or !cfg.dominates(base_blk, k_hdr)) return false;
+
+    const ptr_int_ty = func.target.ptrIntType();
+    const off_inst = func.instConst(off_id);
+    if (off_inst.ty != ptr_int_ty) return false;
+
+    const matchesJExt = struct {
+        fn check(f: *const Func, jb: BlockId, jiv: InstId, jty: ScalarType, pty: ScalarType, cand: InstId) bool {
+            if (cand == jiv and jty == pty) return true;
+            const ci = f.instConst(cand);
+            if (ci.block != jb) return false;
+            return (ci.op == .zext or ci.op == .sext) and ci.data.un.a == jiv and jty == .i32;
+        }
+    }.check;
+
+    // 1. Direct 1-byte stride (`ptr_add(base, j_ext)`) valid only for 1-byte stores.
+    if (matchesJExt(func, j_body, j_iv, j_ty, ptr_int_ty, off_id)) {
+        return store_size == 1;
+    }
+    if (off_inst.block != j_body) return false;
+
+    // 2. Power-of-two shift stride (`shl(j_ext, c)` with `2^c >= store_size` and `c <= 6`).
+    if (off_inst.op == .shl and matchesJExt(func, j_body, j_iv, j_ty, ptr_int_ty, off_inst.data.bin.a)) {
+        const sh_i = func.instConst(off_inst.data.bin.b);
+        if (sh_i.op == .iconst and sh_i.data.imm64 <= 6) {
+            const stride: u64 = @as(u64, 1) << @intCast(sh_i.data.imm64);
+            return stride >= store_size;
+        }
+        return false;
+    }
+
+    // 3. Constant multiply stride (`mul(j_ext, c)` with `store_size <= c <= 64`).
+    if (off_inst.op == .mul) {
+        const a_is_j = matchesJExt(func, j_body, j_iv, j_ty, ptr_int_ty, off_inst.data.bin.a);
+        const b_is_j = matchesJExt(func, j_body, j_iv, j_ty, ptr_int_ty, off_inst.data.bin.b);
+        if (a_is_j) {
+            const ci = func.instConst(off_inst.data.bin.b);
+            if (ci.op == .iconst and ci.data.imm64 >= store_size and ci.data.imm64 <= 64) return true;
+        } else if (b_is_j) {
+            const ci = func.instConst(off_inst.data.bin.a);
+            if (ci.op == .iconst and ci.data.imm64 >= store_size and ci.data.imm64 <= 64) return true;
+        }
+    }
+
+    return false;
+}
+
+/// Checks whether a candidate 2-level loop nest `(outer_lid, inner_lid)` satisfies every
+/// structural, dependence, alias, trap-safety, and register-pressure requirement for
+/// outer-loop unroll-and-jam.
+fn matchUnrollJamNest(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const Cfg,
+    aa: *const alias_mod.AliasCtx,
+    outer_lid: LoopId,
+    inner_lid: LoopId,
+    has_unreach_pred: ?[]const bool,
+    config: UnrollJamConfig,
+) Allocator.Error!?MatchedUnrollJamNest {
+    const outer_lp = cfg.loops[outer_lid.index()];
+    const inner_lp = cfg.loops[inner_lid.index()];
+    const outer_blocks = cfg.loopBlocks(outer_lid);
+    const inner_blocks = cfg.loopBlocks(inner_lid);
+
+    if (inner_blocks.len != 2) return null;
+    if (outer_blocks.len != 4 and outer_blocks.len != 5) return null;
+
+    const k_hdr = outer_lp.header;
+    const j_hdr = inner_lp.header;
+    if (k_hdr.index() == 0 or j_hdr.index() == 0 or k_hdr == j_hdr) return null;
+    if (has_unreach_pred) |u| {
+        if (u[k_hdr.index()]) return null;
+    }
+
+    // Require `inner_lid` to be the sole child loop of `outer_lid` and to be innermost.
+    for (cfg.loops, 0..) |lp, li| {
+        if (lp.parent == inner_lid) return null;
+        if (lp.parent == outer_lid and li != inner_lid.index()) return null;
+    }
+
+    const outer_latches = cfg.loopLatches(outer_lid);
+    const inner_latches = cfg.loopLatches(inner_lid);
+    if (outer_latches.len != 1 or inner_latches.len != 1) return null;
+    const k_latch = outer_latches[0];
+    const j_body = inner_latches[0];
+    if (k_latch == k_hdr or j_body == j_hdr) return null;
+    if (j_body != inner_blocks[0] and j_body != inner_blocks[1]) return null;
+
+    // Identify optional `k_body` block (present in 5-block nests like `matmulF64`).
+    var k_body_opt: ?BlockId = null;
+    if (outer_blocks.len == 5) {
+        for (outer_blocks) |b| {
+            if (b != k_hdr and b != j_hdr and b != j_body and b != k_latch) {
+                k_body_opt = b;
+                break;
+            }
+        }
+        if (k_body_opt == null) return null;
+    }
+
+    // Verify `k_hdr` predecessors: >= 1 external pred (all `.jmp` or `.br_if`), plus `k_latch`.
+    const k_hdr_blk = func.blockConst(k_hdr);
+    if (k_hdr_blk.params.items.len != 1) return null;
+    const k_iv = k_hdr_blk.params.items[0];
+    const ptr_int_ty = func.target.ptrIntType();
+    const k_ty = func.instConst(k_iv).ty;
+    if (k_ty != ptr_int_ty and k_ty != .i32) return null;
+
+    var ext_preds: usize = 0;
+    var single_ext_pred: BlockId = .none;
+    var saw_k_latch = false;
+    for (cfg.preds(k_hdr)) |p| {
+        if (p == k_latch) {
+            saw_k_latch = true;
+            continue;
+        }
+        if (p == k_hdr or p == j_hdr or p == j_body or (k_body_opt != null and p == k_body_opt.?)) {
+            return null;
+        }
+        const pt_id = func.blockConst(p).terminator() orelse return null;
+        const pt = func.instConst(pt_id);
+        switch (pt.op) {
+            .jmp => {
+                if (pt.data.jmp.target != k_hdr or func.extraInsts(pt.data.jmp.args).len != 1) return null;
+            },
+            .br_if => {
+                const pbr = func.getBrIf(pt.data.br_if.payload);
+                if (pbr.then_bb == k_hdr and func.extraInsts(pbr.then_args).len != 1) return null;
+                if (pbr.else_bb == k_hdr and func.extraInsts(pbr.else_args).len != 1) return null;
+            },
+            else => return null,
+        }
+        ext_preds += 1;
+        single_ext_pred = p;
+    }
+    if (!saw_k_latch or ext_preds == 0) return null;
+
+    // Inspect `k_hdr` terminator: `br_if cond_k, k_entry, outer_exit`.
+    const k_term_id = k_hdr_blk.terminator() orelse return null;
+    const k_term = func.instConst(k_term_id);
+    if (k_term.op != .br_if) return null;
+    const k_br = func.getBrIf(k_term.data.br_if.payload);
+    const k_entry_expected = k_body_opt orelse j_hdr;
+    const k_body_on_then: bool = if (k_br.then_bb == k_entry_expected and k_br.else_bb != k_entry_expected)
+        true
+    else if (k_br.else_bb == k_entry_expected and k_br.then_bb != k_entry_expected)
+        false
+    else
+        return null;
+    const outer_exit = if (k_body_on_then) k_br.else_bb else k_br.then_bb;
+    // `outer_exit` must lie outside `OuterLoop`.
+    for (outer_blocks) |ob| {
+        if (ob == outer_exit) return null;
+    }
+    if (k_body_opt != null) {
+        const entry_args = if (k_body_on_then) k_br.then_args else k_br.else_args;
+        if (entry_args.len != 0) return null;
+    }
+
+    const k_cond_id = k_term.data.br_if.cond;
+    const k_cond = func.instConst(k_cond_id);
+    if (k_cond.block != k_hdr) return null;
+    const k_bound = matchStrictLtBound(k_cond, k_iv, k_body_on_then) orelse return null;
+    const k_lim = k_bound.limit;
+    const k_lim_inst = func.instConst(k_lim);
+    var k_lim_in_hdr_const: ?u64 = null;
+    if (k_lim_inst.block == k_hdr) {
+        if (k_lim_inst.op != .iconst) return null;
+        k_lim_in_hdr_const = k_lim_inst.data.imm64;
+    } else if (k_lim_inst.block == .none or !cfg.dominates(k_lim_inst.block, k_hdr)) {
+        return null;
+    }
+    // `k_hdr` may contain ONLY `k_cond`, optional `k_lim` iconst, and `k_term`.
+    for (k_hdr_blk.insts.items) |iid| {
+        if (iid == k_term_id or iid == k_cond_id) continue;
+        if (k_lim_in_hdr_const != null and iid == k_lim) continue;
+        return null;
+    }
+
+    // Verify `k_body` (if present) and extract `j_init`.
+    var j_init: InstId = .none;
+    if (k_body_opt) |kb| {
+        const kb_preds = cfg.preds(kb);
+        if (kb_preds.len != 1 or kb_preds[0] != k_hdr) return null;
+        const kb_blk = func.blockConst(kb);
+        if (kb_blk.params.items.len != 0 or kb_blk.insts.items.len == 0) return null;
+        const kb_n_body = kb_blk.insts.items.len - 1;
+        if (kb_n_body > 32) return null;
+        const kb_tid = kb_blk.insts.items[kb_n_body];
+        const kb_term = func.instConst(kb_tid);
+        if (kb_term.op != .jmp or kb_term.data.jmp.target != j_hdr) return null;
+        const kb_args = func.extraInsts(kb_term.data.jmp.args);
+        if (kb_args.len != 1) return null;
+        j_init = kb_args[0];
+
+        // Every instruction in `k_body` must be pure/non-trapping or a plain non-volatile/non-atomic load.
+        for (kb_blk.insts.items[0..kb_n_body]) |iid| {
+            if (!isSafeForUnrollJam(func.instConst(iid))) return null;
+        }
+    } else {
+        const entry_args = func.extraInsts(if (k_body_on_then) k_br.then_args else k_br.else_args);
+        if (entry_args.len != 1) return null;
+        j_init = entry_args[0];
+    }
+
+    // `j_init` must be invariant in `k`: strictly dominates `k_hdr`, or is `k_lim` (remapped
+    // via `k_lim_pre`), or is an `iconst` in `k_body` (remapped via `kb_shared_map`).
+    const j_init_inst = func.instConst(j_init);
+    const j_init_ok = (j_init_inst.block != .none and j_init_inst.block != k_hdr and cfg.dominates(j_init_inst.block, k_hdr)) or
+        (k_lim_in_hdr_const != null and j_init == k_lim) or
+        (k_body_opt != null and j_init_inst.block == k_body_opt.? and j_init_inst.op == .iconst);
+    if (!j_init_ok) return null;
+
+    // Verify `j_hdr` structure and `k`-invariant bound `j_lim` (strictly rejects triangular loops!).
+    const j_hdr_preds = cfg.preds(j_hdr);
+    if (j_hdr_preds.len != 2) return null;
+    const j_pre_expected = k_body_opt orelse k_hdr;
+    if (!((j_hdr_preds[0] == j_pre_expected and j_hdr_preds[1] == j_body) or
+        (j_hdr_preds[0] == j_body and j_hdr_preds[1] == j_pre_expected)))
+    {
+        return null;
+    }
+    const j_hdr_blk = func.blockConst(j_hdr);
+    if (j_hdr_blk.params.items.len != 1) return null;
+    const j_iv = j_hdr_blk.params.items[0];
+    const j_ty = func.instConst(j_iv).ty;
+    if (j_ty != ptr_int_ty and j_ty != .i32) return null;
+
+    const j_term_id = j_hdr_blk.terminator() orelse return null;
+    const j_term = func.instConst(j_term_id);
+    if (j_term.op != .br_if) return null;
+    const j_br = func.getBrIf(j_term.data.br_if.payload);
+    const j_body_on_then: bool = if (j_br.then_bb == j_body and j_br.else_bb == k_latch and j_br.then_args.len == 0 and j_br.else_args.len == 0)
+        true
+    else if (j_br.else_bb == j_body and j_br.then_bb == k_latch and j_br.then_args.len == 0 and j_br.else_args.len == 0)
+        false
+    else
+        return null;
+
+    const j_cond_id = j_term.data.br_if.cond;
+    const j_cond = func.instConst(j_cond_id);
+    if (j_cond.block != j_hdr) return null;
+    const j_bound = matchStrictLtBound(j_cond, j_iv, j_body_on_then) orelse return null;
+    const j_lim = j_bound.limit;
+    const j_lim_inst = func.instConst(j_lim);
+    var j_lim_in_j_hdr_const: ?u64 = null;
+    if (j_lim_inst.block == j_hdr) {
+        if (j_lim_inst.op != .iconst) return null;
+        j_lim_in_j_hdr_const = j_lim_inst.data.imm64;
+    } else if (k_lim_in_hdr_const != null and j_lim == k_lim) {
+        // Shared constant bound in `k_hdr` — remapped to `k_lim_pre` in `uj_pre`.
+    } else if (k_body_opt != null and j_lim_inst.block == k_body_opt.? and j_lim_inst.op == .iconst) {
+        // Constant bound in `k_body` — remapped via `kb_shared_map` in `k_main_body`.
+    } else if (j_lim_inst.block == .none or j_lim_inst.block == k_hdr or !cfg.dominates(j_lim_inst.block, k_hdr)) {
+        // Rejects `j < k` or any bound computed inside `OuterLoop`!
+        return null;
+    }
+    for (j_hdr_blk.insts.items) |iid| {
+        if (iid == j_term_id or iid == j_cond_id) continue;
+        if (j_lim_in_j_hdr_const != null and iid == j_lim) continue;
+        return null;
+    }
+
+    // Verify `k_latch`: sole pred `j_hdr`, 0 params, ONLY `k_next = add(k_iv, 1)` (+ optional `iconst 1`) + `jmp k_hdr(k_next)`.
+    const kl_preds = cfg.preds(k_latch);
+    if (kl_preds.len != 1 or kl_preds[0] != j_hdr) return null;
+    const kl_blk = func.blockConst(k_latch);
+    if (kl_blk.params.items.len != 0 or kl_blk.insts.items.len == 0) return null;
+    const kl_tid = kl_blk.terminator().?;
+    const kl_term = func.instConst(kl_tid);
+    if (kl_term.op != .jmp or kl_term.data.jmp.target != k_hdr) return null;
+    const kl_args = func.extraInsts(kl_term.data.jmp.args);
+    if (kl_args.len != 1) return null;
+    const k_next_id = kl_args[0];
+    if (func.instConst(k_next_id).block != k_latch or !isUnitStepAdd(func, k_next_id, k_iv, k_ty)) return null;
+    for (kl_blk.insts.items) |iid| {
+        if (iid == kl_tid or iid == k_next_id) continue;
+        const inst = func.instConst(iid);
+        if (inst.op == .iconst) continue;
+        return null;
+    }
+
+    // Verify `j_body`: sole pred `j_hdr`, 0 params, `jmp j_hdr(j_next)`, single store, pure + plain loads only.
+    const jb_preds = cfg.preds(j_body);
+    if (jb_preds.len != 1 or jb_preds[0] != j_hdr) return null;
+    const jb_blk = func.blockConst(j_body);
+    if (jb_blk.params.items.len != 0 or jb_blk.insts.items.len < 2) return null;
+    const jb_n_body = jb_blk.insts.items.len - 1;
+    if (jb_n_body > 40) return null;
+    const jb_tid = jb_blk.insts.items[jb_n_body];
+    const jb_term = func.instConst(jb_tid);
+    if (jb_term.op != .jmp or jb_term.data.jmp.target != j_hdr) return null;
+    const jb_args = func.extraInsts(jb_term.data.jmp.args);
+    if (jb_args.len != 1) return null;
+    const j_next_id = jb_args[0];
+    if (func.instConst(j_next_id).block != j_body or !isUnitStepAdd(func, j_next_id, j_iv, j_ty)) return null;
+
+    var store_id: InstId = .none;
+    for (jb_blk.insts.items[0..jb_n_body]) |iid| {
+        const inst = func.instConst(iid);
+        if (inst.op == .store) {
+            if (inst.memEffect() != .write) return null;
+            if (store_id != .none) return null; // Only single-store accumulation loops.
+            store_id = iid;
+        } else if (!isSafeForUnrollJam(inst)) {
+            return null;
+        }
+    }
+    if (store_id == .none) return null;
+
+    const store_inst = func.instConst(store_id);
+    const dst_ptr = store_inst.data.store.ptr;
+    const dst_off = store_inst.data.store.off;
+    const store_val_id = store_inst.data.store.val;
+    const store_val_ty = func.instConst(store_val_id).ty;
+    if (store_val_ty == .void or store_val_ty.isVector()) return null;
+    const store_size = store_val_ty.byteSize(func.target);
+    if (store_size != 1 and store_size != 2 and store_size != 4 and store_size != 8) return null;
+
+    // Verify `dst_ptr` is `k`-invariant and strictly injective in `j` with stride >= `store_size`.
+    if (!isInjectiveKInvariantDstPtr(func, cfg, k_hdr, j_body, j_iv, j_ty, dst_ptr, store_size)) {
+        return null;
+    }
+
+    // Locate the unique accumulation load `acc_load` reading `[dst_ptr + dst_off]` with type `store_val_ty`,
+    // and verify every OTHER load in `j_body` and `k_body` is mathematically proven disjoint from `dst`.
+    var acc_load_id: InstId = .none;
+    for (jb_blk.insts.items[0..jb_n_body]) |iid| {
+        const inst = func.instConst(iid);
+        if (inst.op != .load) continue;
+        if (inst.data.load.ptr == dst_ptr and inst.data.load.off == dst_off and inst.ty == store_val_ty) {
+            if (acc_load_id != .none) return null; // Ambiguous duplicate load of dst[j].
+            acc_load_id = iid;
+        } else {
+            const ld_size = inst.ty.byteSize(func.target);
+            if (aa.mayStoreClobber(dst_ptr, dst_off, store_size, inst.data.load.ptr, inst.data.load.off, ld_size, inst.data.load.flags)) {
+                return null;
+            }
+        }
+    }
+    if (acc_load_id == .none or store_val_id == acc_load_id) return null;
+
+    if (k_body_opt) |kb| {
+        const kb_blk = func.blockConst(kb);
+        for (kb_blk.insts.items[0 .. kb_blk.insts.items.len - 1]) |iid| {
+            const inst = func.instConst(iid);
+            if (inst.op != .load) continue;
+            const ld_size = inst.ty.byteSize(func.target);
+            if (aa.mayStoreClobber(dst_ptr, dst_off, store_size, inst.data.load.ptr, inst.data.load.off, ld_size, inst.data.load.flags)) {
+                return null;
+            }
+        }
+    }
+
+    // Verify no instruction in `{k_body, j_hdr, j_body, k_latch}` or non-param inst in `k_hdr`
+    // escapes `OuterLoop`, and no instruction in `{j_hdr, j_body}` escapes `InnerLoop`.
+    {
+        const EscapeCtx = struct {
+            func: *const Func,
+            k_hdr: BlockId,
+            k_body: ?BlockId,
+            j_hdr: BlockId,
+            j_body: BlockId,
+            k_latch: BlockId,
+            cur_blk: BlockId = .none,
+            bad: bool = false,
+
+            fn inOuter(self: *const @This(), b: BlockId) bool {
+                return b == self.k_hdr or b == self.j_hdr or b == self.j_body or b == self.k_latch or
+                    (self.k_body != null and b == self.k_body.?);
+            }
+
+            fn inInner(self: *const @This(), b: BlockId) bool {
+                return b == self.j_hdr or b == self.j_body;
+            }
+
+            fn visit(self: *@This(), ref: InstId) error{}!void {
+                if (self.bad or ref == .none) return;
+                const inst = self.func.instConst(ref);
+                const db = inst.block;
+                if (self.inInner(db) and !self.inInner(self.cur_blk)) {
+                    self.bad = true;
+                    return;
+                }
+                if (self.inOuter(db) and !self.inOuter(self.cur_blk)) {
+                    // `k_hdr`'s block param `k_iv` may escape because `k_hdr` remains the
+                    // sole exit block dominating `outer_exit`; all other defs may not escape.
+                    if (!(db == self.k_hdr and inst.op == .block_param)) {
+                        self.bad = true;
+                    }
+                }
+            }
+        };
+        var ectx: EscapeCtx = .{
+            .func = func,
+            .k_hdr = k_hdr,
+            .k_body = k_body_opt,
+            .j_hdr = j_hdr,
+            .j_body = j_body,
+            .k_latch = k_latch,
+        };
+        for (func.blocks.items, 0..) |*blk, bi| {
+            ectx.cur_blk = BlockId.fromIndex(@intCast(bi));
+            for (blk.insts.items) |iid| {
+                func.forEachOperand(func.instConst(iid), &ectx, error{}, EscapeCtx.visit) catch unreachable;
+                if (ectx.bad) return null;
+            }
+        }
+    }
+
+    // Reject any reference inside `k_body` or `j_body` to non-remapped header instructions
+    // (`k_cond_id`, `j_cond_id`, etc.) which live in the original headers and do not dominate
+    // the newly emitted jammed blocks.
+    {
+        const HdrRefCheck = struct {
+            func: *const Func,
+            k_hdr: BlockId,
+            j_hdr: BlockId,
+            k_iv: InstId,
+            j_iv: InstId,
+            k_lim_remapped: InstId,
+            j_lim_remapped: InstId,
+            bad: bool = false,
+            fn visit(self: *@This(), ref: InstId) error{}!void {
+                if (self.bad or ref == .none) return;
+                const db = self.func.instConst(ref).block;
+                if (db == self.k_hdr and ref != self.k_iv and ref != self.k_lim_remapped) {
+                    self.bad = true;
+                } else if (db == self.j_hdr and ref != self.j_iv and ref != self.j_lim_remapped) {
+                    self.bad = true;
+                }
+            }
+        };
+        var hrc: HdrRefCheck = .{
+            .func = func,
+            .k_hdr = k_hdr,
+            .j_hdr = j_hdr,
+            .k_iv = k_iv,
+            .j_iv = j_iv,
+            .k_lim_remapped = if (k_lim_in_hdr_const != null) k_lim else .none,
+            .j_lim_remapped = if (j_lim_in_j_hdr_const != null) j_lim else .none,
+        };
+        if (k_body_opt) |kb| {
+            for (func.blockConst(kb).insts.items) |iid| {
+                func.forEachOperand(func.instConst(iid), &hrc, error{}, HdrRefCheck.visit) catch unreachable;
+                if (hrc.bad) return null;
+            }
+        }
+        for (jb_blk.insts.items) |iid| {
+            func.forEachOperand(func.instConst(iid), &hrc, error{}, HdrRefCheck.visit) catch unreachable;
+            if (hrc.bad) return null;
+        }
+    }
+
+    // Verify `store_val_id` actually depends on `acc_load_id` (true accumulation, not pure overwrite)
+    // and compute exact `k`-dependence starting ONLY from `k_iv` so `k`-invariant instructions in
+    // `k_body` (e.g. unhoisted small `iconst`s like `3` or `1`) stay shared and never taint `dst_ptr`
+    // or `j_next_id` or inflate `k_live_scalars`.
+    const num_insts = func.insts.items.len;
+    const dep_acc = try gpa.alloc(bool, num_insts);
+    defer gpa.free(dep_acc);
+    @memset(dep_acc, false);
+    dep_acc[acc_load_id.index()] = true;
+
+    const dep_k = try gpa.alloc(bool, num_insts);
+    defer gpa.free(dep_k);
+    @memset(dep_k, false);
+    dep_k[k_iv.index()] = true;
+
+    const KbDepProp = struct {
+        dep_k: []const bool,
+        hit_k: bool = false,
+        fn visit(self: *@This(), op_id: InstId) error{}!void {
+            if (op_id != .none and op_id.index() < self.dep_k.len and self.dep_k[op_id.index()]) {
+                self.hit_k = true;
+            }
+        }
+    };
+    if (k_body_opt) |kb| {
+        const kb_blk = func.blockConst(kb);
+        for (kb_blk.insts.items[0 .. kb_blk.insts.items.len - 1]) |iid| {
+            var kdp: KbDepProp = .{ .dep_k = dep_k };
+            func.forEachOperand(func.instConst(iid), &kdp, error{}, KbDepProp.visit) catch unreachable;
+            if (kdp.hit_k) dep_k[iid.index()] = true;
+        }
+    }
+
+    const used_k_in_j = try gpa.alloc(bool, num_insts);
+    defer gpa.free(used_k_in_j);
+    @memset(used_k_in_j, false);
+
+    const DepCheck = struct {
+        dep_acc: []const bool,
+        dep_k: []const bool,
+        used_k_in_j: []bool,
+        k_iv: InstId,
+        k_body: ?BlockId,
+        func: *const Func,
+        hit_acc: bool = false,
+        hit_k: bool = false,
+        fn visit(self: *@This(), op_id: InstId) error{}!void {
+            if (op_id == .none) return;
+            if (self.dep_acc[op_id.index()]) self.hit_acc = true;
+            if (self.dep_k[op_id.index()]) self.hit_k = true;
+            if (self.dep_k[op_id.index()] and
+                (op_id == self.k_iv or (self.k_body != null and self.func.instConst(op_id).block == self.k_body.?)))
+            {
+                self.used_k_in_j[op_id.index()] = true;
+            }
+        }
+    };
+
+    var k_dep_j_loads: u32 = 0;
+    var k_inv_j_loads: u32 = 0;
+    for (jb_blk.insts.items[0..jb_n_body]) |iid| {
+        if (iid == acc_load_id or iid == store_id) continue;
+        var dc: DepCheck = .{
+            .dep_acc = dep_acc,
+            .dep_k = dep_k,
+            .used_k_in_j = used_k_in_j,
+            .k_iv = k_iv,
+            .k_body = k_body_opt,
+            .func = func,
+        };
+        func.forEachOperand(func.instConst(iid), &dc, error{}, DepCheck.visit) catch unreachable;
+        if (dc.hit_acc) dep_acc[iid.index()] = true;
+        if (dc.hit_k) dep_k[iid.index()] = true;
+        if (func.instConst(iid).op == .load) {
+            if (dc.hit_k) k_dep_j_loads += 1 else k_inv_j_loads += 1;
+        }
+    }
+    if (!dep_acc[store_val_id.index()]) return null;
+    if (dep_k[dst_ptr.index()] or dep_acc[dst_ptr.index()]) return null;
+    if (dep_k[j_next_id.index()] or dep_acc[j_next_id.index()]) return null;
+
+    // Count distinct truly `k`-dependent `k_body` / `k_iv` values live across `j_body`.
+    var k_live_ptrs: u32 = 0;
+    var k_live_scalars: u32 = 0;
+    if (used_k_in_j[k_iv.index()]) k_live_scalars += 1;
+    if (k_body_opt) |kb| {
+        const kb_blk = func.blockConst(kb);
+        for (kb_blk.insts.items[0 .. kb_blk.insts.items.len - 1]) |iid| {
+            if (!used_k_in_j[iid.index()]) continue;
+            if (func.instConst(iid).ty == .ptr) {
+                k_live_ptrs += 1;
+            } else {
+                k_live_scalars += 1;
+            }
+        }
+    }
+
+    // Select register-pressure-aware unroll-and-jam factor (`4` or `2`).
+    const kb_len: u32 = if (k_body_opt) |kb| @intCast(func.blockConst(kb).insts.items.len - 1) else 0;
+    const jb_len: u32 = @intCast(jb_n_body);
+    var uf: u32 = config.max_factor.count();
+
+    // If outer trip count is a known compile-time constant, cap `uf` accordingly.
+    if (ext_preds == 1 and k_lim_inst.op == .iconst) {
+        const pre_tid = func.blockConst(single_ext_pred).terminator().?;
+        const pre_term = func.instConst(pre_tid);
+        const k_init_id_opt: ?InstId = switch (pre_term.op) {
+            .jmp => func.extraInsts(pre_term.data.jmp.args)[0],
+            .br_if => blk: {
+                const pbr = func.getBrIf(pre_term.data.br_if.payload);
+                if (pbr.then_bb == k_hdr and pbr.else_bb != k_hdr) {
+                    break :blk func.extraInsts(pbr.then_args)[0];
+                } else if (pbr.else_bb == k_hdr and pbr.then_bb != k_hdr) {
+                    break :blk func.extraInsts(pbr.else_args)[0];
+                } else break :blk null;
+            },
+            else => null,
+        };
+        if (k_init_id_opt) |ki_id| {
+            const ki_inst = func.instConst(ki_id);
+            if (ki_inst.op == .iconst) {
+                const bits = k_ty.bitSize(func.target);
+                const mask: u64 = if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+                const tc_opt: ?u64 = switch (k_bound.kind) {
+                    .unsigned_lt => blk: {
+                        const lo = ki_inst.data.imm64 & mask;
+                        const hi = k_lim_inst.data.imm64 & mask;
+                        break :blk if (lo < hi) hi - lo else 0;
+                    },
+                    .signed_lt => blk: {
+                        const sh: u6 = @intCast(64 - bits);
+                        const lo_s: i64 = @as(i64, @bitCast(ki_inst.data.imm64 << sh)) >> sh;
+                        const hi_s: i64 = @as(i64, @bitCast(k_lim_inst.data.imm64 << sh)) >> sh;
+                        break :blk if (lo_s < hi_s) @as(u64, @bitCast(hi_s)) -% @as(u64, @bitCast(lo_s)) else 0;
+                    },
+                };
+                if (tc_opt) |tc| {
+                    if (tc < 2) return null;
+                    if (tc < uf) uf = 2;
+                }
+            }
+        }
+    }
+
+    const fitsBudget = struct {
+        fn check(
+            cand_uf: u32,
+            kinv_ld: u32,
+            kdep_ld: u32,
+            kl_ptrs: u32,
+            kl_sc: u32,
+            kbl: u32,
+            jbl: u32,
+        ) bool {
+            const total_load_bases = 1 + kinv_ld + cand_uf * kdep_ld;
+            if (total_load_bases > 6) return false;
+            if (cand_uf * kl_ptrs > 4) return false;
+            if (cand_uf * kl_sc > 4) return false;
+            const inst_cap: u32 = if (cand_uf >= 4) 48 else 64;
+            if (kbl * cand_uf > inst_cap or jbl * cand_uf > inst_cap) return false;
+            return true;
+        }
+    }.check;
+
+    while (uf >= 2 and !fitsBudget(uf, k_inv_j_loads, k_dep_j_loads, k_live_ptrs, k_live_scalars, kb_len, jb_len)) {
+        uf /= 2;
+    }
+    if (uf < 2) return null;
+
+    return .{
+        .k_hdr = k_hdr,
+        .k_body = k_body_opt,
+        .j_hdr = j_hdr,
+        .j_body = j_body,
+        .k_latch = k_latch,
+        .k_iv = k_iv,
+        .k_ty = k_ty,
+        .k_bound_kind = k_bound.kind,
+        .k_lim = k_lim,
+        .k_lim_in_hdr_const = k_lim_in_hdr_const,
+        .j_iv = j_iv,
+        .j_ty = j_ty,
+        .j_bound_kind = j_bound.kind,
+        .j_init = j_init,
+        .j_lim = j_lim,
+        .j_lim_in_j_hdr_const = j_lim_in_j_hdr_const,
+        .j_next_id = j_next_id,
+        .acc_load_id = acc_load_id,
+        .store_id = store_id,
+        .store_val_id = store_val_id,
+        .dst_ptr = dst_ptr,
+        .dst_off = dst_off,
+        .uf = uf,
+    };
+}
+
+/// Emits the jammed main loop (`uj_pre -> k_main_body -> j_main_hdr <-> j_main_body -> k_main_latch`)
+/// in front of the original outer loop `m.k_hdr`, reusing `m.k_hdr` unmodified as the remainder
+/// epilogue so every exit edge and dominating use of `k_iv` stays intact.
+fn emitUnrollAndJam(
+    gpa: Allocator,
+    func: *Func,
+    cfg: *const Cfg,
+    m: *const MatchedUnrollJamNest,
+) Allocator.Error!void {
+    const uf = m.uf;
+    assert(uf == 2 or uf == 4);
+
+    // Snapshot external predecessors and body instruction lists before mutating `func`.
+    var ext_preds: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer ext_preds.deinit(gpa);
+    for (cfg.preds(m.k_hdr)) |p| {
+        if (p == m.k_latch) continue;
+        var dup = false;
+        for (ext_preds.items) |prev| {
+            if (prev == p) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try ext_preds.append(gpa, p);
+    }
+
+    const kb_insts: []const InstId = if (m.k_body) |kb|
+        try gpa.dupe(InstId, func.blockConst(kb).insts.items[0 .. func.blockConst(kb).insts.items.len - 1])
+    else
+        &.{};
+    defer if (kb_insts.len > 0) gpa.free(kb_insts);
+
+    const jb_blk_orig = func.blockConst(m.j_body);
+    const jb_insts = try gpa.dupe(InstId, jb_blk_orig.insts.items[0 .. jb_blk_orig.insts.items.len - 1]);
+    defer gpa.free(jb_insts);
+
+    const orig_num_insts = func.insts.items.len;
+    const store_flags = func.instConst(m.store_id).data.store.flags;
+
+    // Classify `k_body` and `j_body` instructions by true dependence on `k_iv` / `acc_load`:
+    // - `is_k_dep[ki]` is true iff `k_body` instruction `ki` transitively depends on `m.k_iv`.
+    //   Non-`k`-dependent `k_body` instructions (e.g. unhoisted small `iconst`s) emit ONCE in
+    //   `k_main_body` into `kb_shared_map` and are shared across all `uf` steps and `j_main_body`.
+    // - `is_step_dep[ji]` is true iff `j_body` instruction `ji` transitively depends on `m.k_iv`,
+    //   a `k`-dependent `k_body` instruction, or `acc_load`. Non-dependent `j_body` instructions
+    //   (including `dst_ptr` and `j_next_id`) emit ONCE; dependent instructions emit once per jam
+    //   step `u = 0..uf-1` threading `acc_load -> cur_acc` in exact left-to-right order!
+    const is_k_dep = try gpa.alloc(bool, orig_num_insts);
+    defer gpa.free(is_k_dep);
+    @memset(is_k_dep, false);
+    is_k_dep[m.k_iv.index()] = true;
+
+    const StepDepProp = struct {
+        dep: []const bool,
+        hit: bool = false,
+        fn visit(self: *@This(), op_id: InstId) error{}!void {
+            if (op_id != .none and op_id.index() < self.dep.len and self.dep[op_id.index()]) {
+                self.hit = true;
+            }
+        }
+    };
+    for (kb_insts) |ki| {
+        var kdp: StepDepProp = .{ .dep = is_k_dep };
+        func.forEachOperand(func.instConst(ki), &kdp, error{}, StepDepProp.visit) catch unreachable;
+        if (kdp.hit) is_k_dep[ki.index()] = true;
+    }
+
+    const is_step_dep = try gpa.alloc(bool, orig_num_insts);
+    defer gpa.free(is_step_dep);
+    @memcpy(is_step_dep, is_k_dep);
+    is_step_dep[m.acc_load_id.index()] = true;
+
+    for (jb_insts) |iid| {
+        if (iid == m.acc_load_id or iid == m.store_id) continue;
+        var sdp: StepDepProp = .{ .dep = is_step_dep };
+        func.forEachOperand(func.instConst(iid), &sdp, error{}, StepDepProp.visit) catch unreachable;
+        if (sdp.hit) is_step_dep[iid.index()] = true;
+    }
+    assert(!is_step_dep[m.dst_ptr.index()]);
+    assert(!is_step_dep[m.j_next_id.index()]);
+
+    // Allocate the 5 new blocks for the unroll-and-jam dispatch and jammed loop nest.
+    const uj_pre = try func.addBlock(gpa);
+    const k_main_body = try func.addBlock(gpa);
+    const j_main_hdr = try func.addBlock(gpa);
+    const j_main_body = try func.addBlock(gpa);
+    const k_main_latch = try func.addBlock(gpa);
+
+    const k_in = try func.addBlockParam(gpa, uj_pre, m.k_ty);
+    const k_m = try func.addBlockParam(gpa, k_main_body, m.k_ty);
+    const j_m = try func.addBlockParam(gpa, j_main_hdr, m.j_ty);
+
+    // 1. Redirect all external predecessor edges targeting `m.k_hdr` to `uj_pre`.
+    for (ext_preds.items) |ep| {
+        const ep_tid = func.blockConst(ep).terminator().?;
+        switch (func.instConst(ep_tid).op) {
+            .jmp => {
+                if (func.instConst(ep_tid).data.jmp.target == m.k_hdr) {
+                    func.instPtr(ep_tid).data.jmp.target = uj_pre;
+                }
+            },
+            .br_if => {
+                const pl = func.instConst(ep_tid).data.br_if.payload;
+                const pbr = func.getBrIf(pl);
+                if (pbr.then_bb == m.k_hdr) func.extra.items[pl + 0] = @backingInt(uj_pre);
+                if (pbr.else_bb == m.k_hdr) func.extra.items[pl + 3] = @backingInt(uj_pre);
+            },
+            else => unreachable,
+        }
+    }
+
+    // 2. Populate `uj_pre`: wrap-free guard `in_bounds & ((k_lim - k_in) >=u uf)`.
+    //    `k_main_lim = k_in + ((k_lim - k_in) & ~(uf - 1))` never wraps across the entire
+    //    signed/unsigned integer range, and `k_m` hits `k_main_lim` identically on exit.
+    const k_lim_pre: InstId = if (m.k_lim_in_hdr_const) |cval|
+        try func.addIconst(gpa, uj_pre, m.k_ty, cval)
+    else
+        m.k_lim;
+    const k_bits = m.k_ty.bitSize(func.target);
+    const k_mask: u64 = if (k_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(k_bits)) - 1;
+    const in_bounds_cond: ir.ICmpCond = switch (m.k_bound_kind) {
+        .unsigned_lt => .ult,
+        .signed_lt => .slt,
+    };
+    const in_bounds = try func.appendInst(gpa, uj_pre, .icmp, .i1, .{
+        .icmp = .{ .cond = in_bounds_cond, .a = k_in, .b = k_lim_pre },
+    });
+    const rem_k = try func.appendInst(gpa, uj_pre, .sub, m.k_ty, .{
+        .bin = .{ .a = k_lim_pre, .b = k_in },
+    });
+    const c_uf = try func.addIconst(gpa, uj_pre, m.k_ty, uf);
+    const enough = try func.appendInst(gpa, uj_pre, .icmp, .i1, .{
+        .icmp = .{ .cond = .uge, .a = rem_k, .b = c_uf },
+    });
+    const has_main = try func.appendInst(gpa, uj_pre, .bit_and, .i1, .{
+        .bin = .{ .a = in_bounds, .b = enough },
+    });
+    const mask_imm: u64 = (~(@as(u64, uf) - 1)) & k_mask;
+    const c_mask = try func.addIconst(gpa, uj_pre, m.k_ty, mask_imm);
+    const main_trips = try func.appendInst(gpa, uj_pre, .bit_and, m.k_ty, .{
+        .bin = .{ .a = rem_k, .b = c_mask },
+    });
+    const k_main_lim = try func.appendInst(gpa, uj_pre, .add, m.k_ty, .{
+        .bin = .{ .a = k_in, .b = main_trips },
+    });
+    _ = try func.addBrIf(gpa, uj_pre, has_main, k_main_body, &.{k_in}, m.k_hdr, &.{k_in});
+
+    // 3. Populate `k_main_body(k_m)`:
+    //    (a) seed `kb_shared_map` with `k_lim -> k_lim_pre` (when `k_lim` lived in `k_hdr`) and
+    //        emit all `k`-invariant `k_body` instructions ONCE,
+    //    (b) compute `k_m + 0..uf-1` and clone truly `k`-dependent `k_body` instructions `uf` times.
+    const kb_shared_map = try gpa.alloc(InstId, orig_num_insts);
+    defer gpa.free(kb_shared_map);
+    @memset(kb_shared_map, .none);
+    if (m.k_lim_in_hdr_const != null) {
+        kb_shared_map[m.k_lim.index()] = k_lim_pre;
+    }
+    for (kb_insts) |orig_ki| {
+        if (is_k_dep[orig_ki.index()]) continue;
+        const cloned = try cloneInstForUnroll(gpa, func, k_main_body, orig_ki, kb_shared_map);
+        kb_shared_map[orig_ki.index()] = cloned;
+    }
+
+    var k_vals: [4]InstId = @splat(.none);
+    k_vals[0] = k_m;
+    for (1..uf) |u| {
+        const c_u = try func.addIconst(gpa, k_main_body, m.k_ty, u);
+        k_vals[u] = try func.appendInst(gpa, k_main_body, .add, m.k_ty, .{
+            .bin = .{ .a = k_m, .b = c_u },
+        });
+    }
+
+    const kb_clones = try gpa.alloc(InstId, uf * kb_insts.len);
+    defer gpa.free(kb_clones);
+    @memset(kb_clones, .none);
+    const tmp_map = try gpa.alloc(InstId, orig_num_insts);
+    defer gpa.free(tmp_map);
+
+    for (0..uf) |u| {
+        @memcpy(tmp_map, kb_shared_map);
+        tmp_map[m.k_iv.index()] = k_vals[u];
+        for (kb_insts, 0..) |orig_ki, ki_idx| {
+            if (!is_k_dep[orig_ki.index()]) continue;
+            const cloned = try cloneInstForUnroll(gpa, func, k_main_body, orig_ki, tmp_map);
+            tmp_map[orig_ki.index()] = cloned;
+            kb_clones[u * kb_insts.len + ki_idx] = cloned;
+        }
+    }
+
+    const j_init_m = remapUnrollVal(m.j_init, kb_shared_map);
+    _ = try func.addJmp(gpa, k_main_body, j_main_hdr, &.{j_init_m});
+
+    // 4. Populate `j_main_hdr(j_m)`: canonical top-tested inner loop header for `vec_loop`.
+    const j_lim_m: InstId = if (m.j_lim_in_j_hdr_const) |cval|
+        try func.addIconst(gpa, j_main_hdr, m.j_ty, cval)
+    else
+        remapUnrollVal(m.j_lim, kb_shared_map);
+    const j_cond_op: ir.ICmpCond = switch (m.j_bound_kind) {
+        .unsigned_lt => .ult,
+        .signed_lt => .slt,
+    };
+    const cond_jm = try func.appendInst(gpa, j_main_hdr, .icmp, .i1, .{
+        .icmp = .{ .cond = j_cond_op, .a = j_m, .b = j_lim_m },
+    });
+    _ = try func.addBrIf(gpa, j_main_hdr, cond_jm, j_main_body, &.{}, k_main_latch, &.{});
+
+    // 5. Populate `j_main_body`:
+    //    (a) shared `k`-invariant insts (seeded with `kb_shared_map`, `j_iv -> j_m`, and
+    //        `j_lim -> j_lim_m` when `j_lim` lived in `j_hdr`),
+    //    (b) single `acc_load` of `dst[j]`,
+    //    (c) `uf` jammed update chains preserving exact left-associative evaluation order,
+    //    (d) single `store` of final accumulator back to `dst[j]`.
+    const shared_map = try gpa.alloc(InstId, orig_num_insts);
+    defer gpa.free(shared_map);
+    @memcpy(shared_map, kb_shared_map);
+    shared_map[m.j_iv.index()] = j_m;
+    if (m.j_lim_in_j_hdr_const != null) {
+        shared_map[m.j_lim.index()] = j_lim_m;
+    }
+
+    for (jb_insts) |orig_ji| {
+        if (orig_ji == m.acc_load_id or orig_ji == m.store_id) continue;
+        if (is_step_dep[orig_ji.index()]) continue;
+        const cloned = try cloneInstForUnroll(gpa, func, j_main_body, orig_ji, shared_map);
+        shared_map[orig_ji.index()] = cloned;
+    }
+    assert(shared_map[m.dst_ptr.index()] != .none);
+    assert(shared_map[m.j_next_id.index()] != .none);
+
+    const acc_load_m = try cloneInstForUnroll(gpa, func, j_main_body, m.acc_load_id, shared_map);
+    var cur_acc = acc_load_m;
+
+    for (0..uf) |u| {
+        @memcpy(tmp_map, shared_map);
+        tmp_map[m.k_iv.index()] = k_vals[u];
+        for (kb_insts, 0..) |orig_ki, ki_idx| {
+            if (!is_k_dep[orig_ki.index()]) continue;
+            tmp_map[orig_ki.index()] = kb_clones[u * kb_insts.len + ki_idx];
+        }
+        tmp_map[m.acc_load_id.index()] = cur_acc;
+
+        for (jb_insts) |orig_ji| {
+            if (orig_ji == m.acc_load_id or orig_ji == m.store_id) continue;
+            if (!is_step_dep[orig_ji.index()]) continue;
+            const cloned = try cloneInstForUnroll(gpa, func, j_main_body, orig_ji, tmp_map);
+            tmp_map[orig_ji.index()] = cloned;
+        }
+        cur_acc = remapUnrollVal(m.store_val_id, tmp_map);
+    }
+
+    const dst_ptr_m = remapUnrollVal(m.dst_ptr, shared_map);
+    _ = try func.appendInst(gpa, j_main_body, .store, .void, .{
+        .store = .{ .ptr = dst_ptr_m, .val = cur_acc, .off = m.dst_off, .flags = store_flags },
+    });
+    const j_m_next = remapUnrollVal(m.j_next_id, shared_map);
+    _ = try func.addJmp(gpa, j_main_body, j_main_hdr, &.{j_m_next});
+
+    // 6. Populate `k_main_latch`: step `k_m += uf` and loop until `k_m_next == k_main_lim`,
+    //    then hand off `k_m_next` to the original `m.k_hdr` remainder epilogue.
+    const k_m_next = try func.appendInst(gpa, k_main_latch, .add, m.k_ty, .{
+        .bin = .{ .a = k_m, .b = c_uf },
+    });
+    const cond_km = try func.appendInst(gpa, k_main_latch, .icmp, .i1, .{
+        .icmp = .{ .cond = .ne, .a = k_m_next, .b = k_main_lim },
+    });
+    _ = try func.addBrIf(gpa, k_main_latch, cond_km, k_main_body, &.{k_m_next}, m.k_hdr, &.{k_m_next});
+}
+
+/// Performs target-independent outer-loop unroll-and-jam on canonical 2-level nested
+/// accumulation loops (`for k { preamble(k); for j { dst[j] = op(dst[j], rhs(k, j)); } }`).
+///
+/// Why: In dense linear algebra and stencil-free row accumulations (`matmul_f64`), each
+/// outer `k` iteration loads and stores the entire `dst` row `c_row[0..n]`. Fusing `UF`
+/// (`2` or `4`) consecutive outer `k` iterations into a single inner `j` pass cuts `dst`
+/// L1 load/store traffic by `50%`–`75%` while preserving exact left-associative IEEE-754
+/// evaluation order `(((c[j] + a0*b0[j]) + a1*b1[j]) ...)` with zero fast-math reassociation.
+/// Running immediately before `vec_loop.run` lets the auto-vectorizer automatically vectorize
+/// the jammed inner loop across both x86_64 (AVX2/AVX-512) and AArch64 (NEON).
+///
+/// How: Scans innermost 2-block counted loops with a canonical 4- or 5-block parent loop,
+/// verifies strict alias disjointness (`AliasCtx`), `j`-injective `k`-invariant destination
+/// addressing, trap/side-effect freedom, and register-pressure budgets, then emits a
+/// wrap-free `uj_pre` guard + bottom-tested jammed outer loop feeding into the untouched
+/// original outer loop as the remainder epilogue.
+pub fn unrollAndJamLoops(
+    gpa: Allocator,
+    func: *Func,
+    cfg_ptr: *Cfg,
+    config: UnrollJamConfig,
+) Allocator.Error!UnrollJamStats {
+    var stats: UnrollJamStats = .{};
+    if (cfg_ptr.is_irreducible or cfg_ptr.loops.len < 2) return stats;
+
+    const num_orig_blocks = func.blocks.items.len;
+    const done_hdr = try gpa.alloc(bool, num_orig_blocks);
+    defer gpa.free(done_hdr);
+    @memset(done_hdr, false);
+
+    const max_rounds: usize = @min(@max(cfg_ptr.loops.len, 4), 16);
+    var round: usize = 0;
+    while (round < max_rounds) : (round += 1) {
+        const cfg = cfg_ptr;
+        if (cfg.is_irreducible or cfg.loops.len < 2) break;
+
+        const has_unreach_pred = try cfg.computeHasUnreachPred(gpa, func);
+        defer if (has_unreach_pred) |u| gpa.free(u);
+
+        var aa_opt: ?alias_mod.AliasCtx = null;
+        defer if (aa_opt) |*aa| aa.deinit(gpa);
+
+        var transformed_this_round = false;
+        for (cfg.loops, 0..) |inner_lp, inner_li| {
+            if (inner_lp.parent == .none) continue;
+            const inner_lid = LoopId.fromIndex(@intCast(inner_li));
+            if (cfg.loopBlocks(inner_lid).len != 2) continue;
+
+            const outer_lid = inner_lp.parent;
+            const outer_hdr = cfg.loops[outer_lid.index()].header;
+            if (outer_hdr.index() >= num_orig_blocks or done_hdr[outer_hdr.index()]) continue;
+
+            const outer_len = cfg.loopBlocks(outer_lid).len;
+            if (outer_len != 4 and outer_len != 5) continue;
+
+            if (aa_opt == null) {
+                aa_opt = try alias_mod.AliasCtx.compute(gpa, func, cfg);
+            }
+            const matched = (try matchUnrollJamNest(
+                gpa,
+                func,
+                cfg,
+                &aa_opt.?,
+                outer_lid,
+                inner_lid,
+                has_unreach_pred,
+                config,
+            )) orelse continue;
+
+            try emitUnrollAndJam(gpa, func, cfg, &matched);
+            done_hdr[outer_hdr.index()] = true;
+            stats.loops_jammed += 1;
+            stats.total_factor += matched.uf;
+            transformed_this_round = true;
+            break;
+        }
+
+        if (!transformed_this_round) break;
+        const new_cfg = try Cfg.compute(gpa, func);
+        cfg_ptr.deinit(gpa);
+        cfg_ptr.* = new_cfg;
+    }
+
+    return stats;
 }

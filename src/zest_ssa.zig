@@ -579,6 +579,21 @@ pub fn tryGenerateX86_64(
             }
         }
     }
+    const uj_stats = try licm.unrollAndJamLoops(gpa, &ssa_func, &ssa_cfg, .{});
+    if (uj_stats.changedAny()) {
+        post_licm_changed = true;
+        const scfg_uj = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_uj.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        const gvn_uj = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_uj.changedAny()) {
+            const scfg_uj2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_uj2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+    }
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
     const coalesced_copies = try vec_loop.coalesceContiguousCopies(gpa, &ssa_func, vec_cfg.vec_bytes);
     if (vec_stats.changedAny() or coalesced_copies > 0) {
@@ -1148,6 +1163,22 @@ pub fn tryGenerateAarch64(
                     if (scfg_pv3.changedAny()) {
                         try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
                     }
+                }
+            }
+        }
+
+        const uj_stats = try licm.unrollAndJamLoops(gpa, &ssa_func, &ssa_cfg, .{});
+        if (uj_stats.changedAny()) {
+            middle_end_changed = true;
+            const scfg_uj = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_uj.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+            const gvn_uj = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_uj.changedAny()) {
+                const scfg_uj2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_uj2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
                 }
             }
         }
@@ -3093,7 +3124,7 @@ test "Wave X4 R1 Defect 7b: vecConfigForTarget requires avx512dq for 64-byte ZMM
     // +avx512f +avx512vl +avx512bw -avx512dq -prefer_256_bit -> MUST stay 32 bytes (not 64)!
     var feats_no_dq = std.Target.Cpu.Feature.Set.empty;
     inline for ([_]x86.Feature{ .sse2, .sse4_1, .avx, .avx2, .fma, .avx512f, .avx512vl, .avx512bw }) |feat| {
-        feats_no_dq.addFeature(@intFromEnum(feat));
+        feats_no_dq.addFeature(@backingInt(feat));
     }
     var target_no_dq: std.Target = .{
         .cpu = .{
@@ -3110,7 +3141,7 @@ test "Wave X4 R1 Defect 7b: vecConfigForTarget requires avx512dq for 64-byte ZMM
     try testing.expectEqual(@as(u8, 32), cfg_no_dq.vec_bytes);
 
     // Adding +avx512dq unlocks 64-byte ZMM auto-vectorization when prefer_256_bit is unset.
-    target_no_dq.cpu.features.addFeature(@intFromEnum(x86.Feature.avx512dq));
+    target_no_dq.cpu.features.addFeature(@backingInt(x86.Feature.avx512dq));
     const cfg_with_dq = vecConfigForTarget(target_no_dq);
     try testing.expectEqual(@as(u8, 64), cfg_with_dq.vec_bytes);
 }
