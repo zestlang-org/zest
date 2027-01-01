@@ -150,7 +150,7 @@
 
     <h2>Two Concrete Examples From 0.4.0</h2>
     <p>
-      Two kernels in our 10-benchmark CPU suite had been trailing <code>gcc 16.2 -O3</code> until late in the 0.4.0 cycle: <code>matmul_f64</code> and <code>fnv1a_json_scan</code>. Both closed the gap through general compiler passes rather than special cases, and both show why working backwards from assembly pays off.
+      Two kernels in our 10-benchmark CPU suite had been trailing <code>gcc 16.2 -O3</code> until late in the 0.4.0 cycle: <code>matmul_f64</code> and <code>fnv1a_json_scan</code>. To close gaps like these, we work backwards from assembly: disassemble Zest&rsquo;s output alongside <code>gcc -O3</code>, pinpoint the exact instructions holding back the hot loop, and add a general compiler pass to fix the root cause rather than special-casing a benchmark.
     </p>
     <p>
       On <code>matmul_f64</code>, <code>ZestSSA</code> was already vectorising the inner loop with AVX2, but reloading the same rows of <code>B</code> on every outer iteration left it at 14.41 ms against <code>gcc -O3</code>&rsquo;s 10.43 ms. Adding a general 4&times; outer-loop unroll-and-jam pass let the backend keep four rows of accumulators live in YMM registers and reuse each broadcast of <code>B</code> four times. That pass can only fire soundly when the output slice is proven not to alias the inputs. Under <code>-fzest</code>, <code>matmul_f64</code> dropped from 14.41 ms to <strong>9.47 ms</strong> (1.10&times; faster than <code>gcc -O3</code>, 1.48&times; faster than Rust, and 3.27&times; faster than upstream Zig LLVM, with bit-exact IEEE-754 parity).
