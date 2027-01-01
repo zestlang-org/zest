@@ -1273,6 +1273,12 @@ td.mono {
   white-space: nowrap;
 }
 
+abbr[title] {
+  text-decoration: underline dotted var(--border-strong);
+  text-underline-offset: 0.18em;
+  cursor: help;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 720px) {
   .header-inner {
