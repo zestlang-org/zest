@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changes &amp; Roadmap — Zest</title>
-  <meta name="description" content="What Zest changes from Zig, v0.3.0 release highlights, what is still rough, and the roadmap to v1.0.">
+  <meta name="description" content="What Zest changes from Zig, v0.4.0 release highlights, what is still rough, and the roadmap to v1.0.">
   <link rel="stylesheet" href="style.css?v=2">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.3.0</span>
+          <span class="brand-ver">v0.4.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -33,7 +33,7 @@
     <div class="container hero-inner">
       <h1>Changes &amp; Roadmap</h1>
       <p class="lead">
-        What Zest adds on top of Zig <code>0.17.1</code>, what shipped in <code>v0.3.0</code>, what is still rough, and what comes next.
+        What Zest adds on top of Zig <code>0.17.1</code>, what shipped in <code>v0.4.0</code>, what is still rough, and what comes next.
       </p>
     </div>
   </section>
@@ -55,7 +55,7 @@
             <thead>
               <tr>
                 <th>Area</th>
-                <th>Zest <code>v0.3.0</code></th>
+                <th>Zest <code>v0.4.0</code></th>
               </tr>
             </thead>
             <tbody>
@@ -90,14 +90,20 @@
     </details>
 
     <h2>What Is Still Rough</h2>
-    <p>Known gaps in <code>v0.3.0</code>:</p>
+    <p>Known gaps in <code>v0.4.0</code>:</p>
     <ul>
       <li><strong>Some ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still skips Zest&rsquo;s optimiser and falls back to Zig&rsquo;s unoptimised code generator.</li>
       <li><strong>Compiling standalone <code>.c</code> source files without LLVM:</strong> Builds without LLVM handle <code>.zest</code>, <code>.zig</code>, and C headers (<code>@cImport</code>), while compiling standalone <code>.c</code> source files (<code>addCSourceFile</code>) still requires an external C compiler.</li>
-      <li><strong>Switch-heavy state machines:</strong> Large switch-driven loops, like Zig&rsquo;s own source tokeniser, still run about 7.4% slower than LLVM.</li>
     </ul>
 
     <h2>Roadmap</h2>
+
+    <h3><code>v0.4.0</code> &mdash; Faster Backend, Native Debugger &amp; Single-Binary Tooling <span class="badge badge-pass">Released</span></h3>
+    <ul>
+      <li><strong>Faster <code>ZestSSA</code> codegen:</strong> Outer-loop 4&times; unroll-and-jam (<code>matmul_f64</code> beats <code>gcc -O3</code> by 1.10&times;), sparse switch bitmask clustering and loop coalescing (<code>fnv1a_json_scan</code> beats <code>gcc -O3</code> by 1.15&times;), x86_64 AVX-512 EVEX + ISA Waves X1&ndash;X4, and ARM64 Waves A1&ndash;A4 (1.18&times; geomean faster than <code>gcc 13 -O3</code> on Neoverse V2).</li>
+      <li><strong>Native debugger &amp; IDE tooling:</strong> Built-in Debug Adapter Protocol server (<code>zest dap</code>) with VS Code gutter breakpoints and test run/debug, <code>zest fmt</code>, <code>zest vet</code> (11 static analysers), cross-platform <code>zest tool pprof</code> (CLI, SVG flamegraphs, REPL, <code>-http</code> UI), <code>zest tool nm</code>, and <code>zest tool objdump</code>.</li>
+      <li><strong>Project ergonomics:</strong> Unified <code>build.zest</code> / <code>build.zest.zon</code> with <code>minimum_zest_version</code>, instant in-process <code>zest init --zest</code>, and 362/362 backend &amp; randomised accuracy tests.</li>
+    </ul>
 
     <h3><code>v0.3.0</code> &mdash; Small Binaries, Linux Kernel Codegen &amp; Verified HTTP/1.1 <span class="badge badge-pass">Released</span></h3>
     <ul>
@@ -122,11 +128,11 @@
       <li>50 machine-checked Lean 4 theorems and 233 differential backend tests.</li>
     </ul>
 
-    <h3><code>v0.4.0</code> &mdash; Debugger, Linker Speed &amp; Backend Polish <span class="badge badge-wip">Next</span></h3>
+    <h3><code>v0.5.0</code> &mdash; <code>libc</code> in Zest, Linker Rewrite &amp; Go-Grade Dev Tooling <span class="badge badge-wip">Next</span></h3>
     <ul>
-      <li>Built-in Debug Adapter Protocol server (<code>zest dap</code>), unified <code>.zest</code> project manifests (<code>build.zest</code> / <code>build.zest.zon</code>), and Go-style API docs (<code>zest_doc</code>).</li>
-      <li>Optimise remaining ARM64 <code>sret</code> edge cases.</li>
-      <li>Faster parallel linker, incremental relinking, and broader standalone C library support.</li>
+      <li>Standalone <code>libc</code> written in Zest itself, plus a linker rewrite (faster cold &amp; incremental linking, unbounded Mach-O segments).</li>
+      <li>Offline terminal <code>zest doc</code>, zero-LLVM code coverage (<code>zest test --cover</code> + <code>zest tool cover</code>), built-in microbenchmarking with <code>benchstat</code>, zero-boilerplate <code>--cpuprofile</code>/<code>--memprofile</code>/<code>--fiberprofile</code>, and an async execution tracer.</li>
+      <li>Optimise remaining ARM64 <code>sret</code> edge cases and constant-trip loop unrolling.</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>
@@ -138,7 +144,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.4.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
