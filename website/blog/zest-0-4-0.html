@@ -45,7 +45,7 @@
 
   <main class="container article-prose">
     <p>
-      <strong>Fast like C, safe like Rust.</strong> That is the short pitch for Zest, and with <code>0.4.0</code> we (AI and me) have the numbers to back it up: across our 10-kernel CPU suite, Zest beats <code>gcc 16.2 -O3</code> (1.07&times; total, 1.08&times; geomean), <code>Rust 1.101 -O3</code> (1.22&times; / 1.26&times;), and upstream <code>Zig 0.17.1</code> LLVM (1.41&times; / 1.55&times;) with bit-exact output parity on every kernel. It does that with a small self-hosted backend written in Zest, without LLVM, while compiling projects 7.6&times;&ndash;10.2&times; faster than Zig LLVM and 1.9&times; faster than Rust <code>tokio</code>.
+      <strong>Fast like C, safe like Rust.</strong> That is the short pitch for Zest, and with <code>0.4.0</code> we (AI and me) have the numbers to back it up: across our 10-kernel CPU suite, Zest beats <code>gcc 16.2 -O3</code> (1.07&times; total, 1.08&times; geomean), <code>Rust 1.101 -O3</code> (1.22&times; / 1.26&times;), and upstream <code>Zig 0.17.1</code> (1.41&times; / 1.55&times;) with bit-exact output parity on every kernel. It does that with a small self-hosted backend written in Zest, without LLVM, while compiling projects 7.6&times;&ndash;10.2&times; faster than Zig and 1.9&times; faster than Rust.
     </p>
 
     <h2>What Is Zest?</h2>
@@ -145,7 +145,7 @@
       Because you cannot scatter pointers through structs, the rules push your data into contiguous arrays, <code>Arena</code>s, and 32-bit <code>SlotMap</code> handles. That catches use-after-free, double-free, leaks, uninitialised reads, and data races at compile time without lifetime annotations, and it gives you cache-friendly layouts almost by default.
     </p>
     <p>
-      The bigger payoff is in the backend. LLVM earns its speed partly by spending enormous compile time trying to prove that two pointers in C or C++ might not alias. When the language itself forbids stored raw pointers and proves mutable <code>View</code> parameters non-aliasing at compile time, the compiler does not have to guess. <code>ZestSSA</code> (Zest&rsquo;s self-hosted native backend written in Zest) can hoist loads, drop redundant bounds checks, unroll-and-jam nested loops, and emit AVX2 or NEON vector code directly while staying small enough to compile 7.6&times;&ndash;10.2&times; faster than Zig LLVM.
+      The bigger payoff is in the backend. LLVM earns its speed partly by spending enormous compile time trying to prove that two pointers in C or C++ might not alias. When the language itself forbids stored raw pointers and proves mutable <code>View</code> parameters non-aliasing at compile time, the compiler does not have to guess. <code>ZestSSA</code> (Zest&rsquo;s self-hosted native backend written in Zest) can hoist loads, drop redundant bounds checks, unroll-and-jam nested loops, and emit AVX2 or NEON vector code directly while staying small enough to compile 7.6&times;&ndash;10.2&times; faster than Zig.
     </p>
 
     <h2>Two Concrete Examples From 0.4.0</h2>
