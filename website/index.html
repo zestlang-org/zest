@@ -310,7 +310,7 @@ pub fn run() ?u8 {
           <strong>Developer &amp; AI-agent tooling:</strong> Built-in multi-file language server (<code>zest lsp</code>, with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest cache</code> LRU management, <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an agent skill (<code>npx skills add zestlang-org/zest</code>).
         </li>
         <li>
-          <strong>Built-in profiling, kernel codegen &amp; proofs:</strong> Native Linux <code>pprof</code> CPU profiling, freestanding Linux kernel GP-only + retpoline codegen (0 <code>objtool</code> warnings), test-time <code>AllocBudget</code>, and 115 Lean 4 theorems (0 <code>sorry</code>).
+          <strong>Built-in profiling, kernel codegen &amp; proofs:</strong> Cross-platform <code>pprof</code> CPU &amp; heap profiling (Linux, macOS, Windows, and BSD, plus <code>zest tool pprof</code> FlameGraphs), freestanding Linux kernel GP-only + retpoline codegen (0 <code>objtool</code> warnings), test-time <code>AllocBudget</code>, and 115 Lean 4 theorems (0 <code>sorry</code>).
         </li>
       </ul>
     </section>
@@ -321,17 +321,17 @@ pub fn run() ?u8 {
         <li class="platform-row">
           <span class="platform-target">Linux x86_64 &amp; aarch64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">native async I/O (<code>io_uring</code>), CPU profiler (<code>pprof</code>), prebuilt <code>x86_64</code> archive</span>
+          <span class="platform-detail">native async I/O (<code>io_uring</code>), <code>pprof</code> CPU &amp; heap profiler, prebuilt <code>x86_64</code> archive</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Windows x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">native async I/O (<code>IOCP</code>)</span>
+          <span class="platform-detail">native async I/O (<code>IOCP</code>), <code>pprof</code> CPU &amp; heap profiler</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">macOS Apple Silicon</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">native async I/O (<code>kqueue</code>) and ARM64 SIMD vectorisation</span>
+          <span class="platform-detail">native async I/O (<code>kqueue</code>), <code>pprof</code> CPU &amp; heap profiler, and ARM64 SIMD vectorisation</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Android &amp; iOS aarch64</span>
