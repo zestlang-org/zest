@@ -217,6 +217,8 @@ fn assemblePage(
     try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa, "docs/index.html\" aria-current=\"page\">Docs</a>\n        <a href=\"");
     try out.appendSlice(gpa, site_root);
+    try out.appendSlice(gpa, "blog.html\">Blog</a>\n        <a href=\"");
+    try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa, "changes.html\">Changes</a>\n        <a href=\"");
     try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa,
@@ -266,6 +268,8 @@ fn assemblePage(
     try out.appendSlice(gpa, "benchmarks.html\">Benchmarks</a>\n        <a href=\"");
     try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa, "docs/index.html\">Docs</a>\n        <a href=\"");
+    try out.appendSlice(gpa, site_root);
+    try out.appendSlice(gpa, "blog.html\">Blog</a>\n        <a href=\"");
     try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa, "changes.html\">Changes</a>\n        <a href=\"");
     try out.appendSlice(gpa, site_root);

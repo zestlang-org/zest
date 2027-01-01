@@ -66,6 +66,8 @@ pub fn build(b: *std.Build) void {
         "index.html",
         "safety.html",
         "benchmarks.html",
+        "blog.html",
+        "blog/zest-0-4-0.html",
         "changes.html",
         "install.html",
         "install.sh",

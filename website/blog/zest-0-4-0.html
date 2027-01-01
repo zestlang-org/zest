@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zest 0.4.0: Compile-Time Safety That Feeds the Optimiser — Zest</title>
+  <meta name="description" content="Why Zest started as a safety experiment on top of Zig, how its ownership rules let a small self-hosted backend beat gcc -O3 and Rust while compiling 8–10x faster than LLVM, and what ships in 0.4.0.">
+  <link rel="stylesheet" href="../style.css">
+  <script defer src="../zest.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="header-top">
+        <a class="brand" href="../index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.3.0</span>
+        </a>
+      </div>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../index.html">Overview</a>
+        <a href="../safety.html">Safety</a>
+        <a href="../benchmarks.html">Benchmarks</a>
+        <a href="../docs/index.html">Docs</a>
+        <a href="../blog.html" aria-current="page">Blog</a>
+        <a href="../changes.html">Changes</a>
+        <a href="../install.html">Install</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero" aria-label="Article Header">
+    <div class="container hero-inner">
+      <p class="doc-breadcrumb"><a href="../blog.html">&larr; Blog</a></p>
+      <h1>Zest 0.4.0: Compile-Time Safety That Feeds the Optimiser</h1>
+      <p class="article-meta">
+        <span>Phil</span>
+        <span aria-hidden="true">&middot;</span>
+        <time datetime="2026-04">Draft &middot; Zest v0.4.0</time>
+        <span aria-hidden="true">&middot;</span>
+        <span>6 min read</span>
+      </p>
+    </div>
+  </section>
+
+  <main class="container article-prose">
+    <p>
+      Zest started as a small experiment: could I add compile-time memory safety to Zig as an alternative to Rust?
+    </p>
+    <p>
+      I have spent years writing Go and still like a lot of what it gets right: fast compiles, readable code, structural interfaces, and a single binary that ships a formatter, vet tool, profiler, and doc browser out of the box. When I wanted to go lower level without a garbage collector, Rust was the obvious candidate, but I have never really taken to Rust&rsquo;s syntax. Zig was heading in a direction I liked: explicit allocators, straightforward control flow, and a clear push away from LLVM toward a self-hosted toolchain.
+    </p>
+    <p>
+      Adding a strict safety checker to Zig turned out to be much more straightforward than I expected when pairing with Gemini. I have been dismayed by the blanket anti-AI stance in parts of the systems community. Watching what AI-assisted engineering can actually build, when you keep it gated by unit tests, differential fuzzers, formal proofs, and assembly inspection, continues to amaze me. What surprised me most, though, was how naturally the safety rules dovetailed with data-oriented design, and how much headroom they gave a small self-hosted compiler backend.
+    </p>
+
+    <h2>Safety Rules That Do Double Duty</h2>
+    <p>
+      In a <code>.zest</code> file (or any Zig module compiled with <code>-fzest</code>), every type belongs to one of three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), or a temporary reference (<code>View</code>) that cannot outlive a call. Raw pointers cannot be stored in structs, globals, or heap containers. Existing <code>.zig</code> files stay unchecked behind a strict per-file boundary, so you can adopt <code>.zest</code> one module at a time inside an existing codebase.
+    </p>
+    <p>
+      Because you cannot scatter pointers through structs, the rules push your data into contiguous arrays, <code>Arena</code>s, and 32-bit <code>SlotMap</code> handles. That eliminates use-after-free, double-free, leaks, uninitialised reads, and data races at compile time without lifetime annotations, and it gives you cache-friendly layouts almost by default.
+    </p>
+    <p>
+      The bigger payoff is in the compiler. LLVM earns its speed partly by spending enormous compile time trying to prove that two pointers in C or C++ might not alias. When the language itself forbids stored raw pointers and proves mutable <code>View</code> parameters non-aliasing at compile time, the backend does not have to guess. <code>ZestSSA</code> (Zest&rsquo;s self-hosted native backend written in Zest, replacing LLVM) can hoist loads, drop redundant bounds checks, unroll-and-jam nested loops, and emit AVX2 or NEON vector code directly. Because it stays small, clean project builds run 7.6&times;&ndash;10.2&times; faster than Zig LLVM.
+    </p>
+
+    <h2>Two Concrete Examples From 0.4.0</h2>
+    <p>
+      Two kernels in our 10-benchmark CPU suite had been trailing <code>gcc 16.2 -O3</code> until late in the 0.4.0 cycle: <code>matmul_f64</code> and <code>fnv1a_json_scan</code>. Both closed the gap through general compiler passes rather than special cases, and both show why working backwards from assembly pays off.
+    </p>
+    <p>
+      On <code>matmul_f64</code>, <code>ZestSSA</code> was already vectorising the inner loop with AVX2, but reloading the same rows of <code>B</code> on every outer iteration left it at 14.41 ms against <code>gcc -O3</code>&rsquo;s 10.43 ms. Adding a general 4&times; outer-loop unroll-and-jam pass let the backend keep four rows of accumulators live in YMM registers and reuse each broadcast of <code>B</code> four times. That pass can only fire soundly when the output slice is proven not to alias the inputs. Under <code>-fzest</code>, <code>matmul_f64</code> dropped from 14.41 ms to <strong>9.47 ms</strong> (1.10&times; faster than <code>gcc -O3</code>, 1.48&times; faster than Rust, and 3.27&times; faster than upstream Zig LLVM, with bit-exact IEEE-754 parity).
+    </p>
+    <p>
+      On <code>fnv1a_json_scan</code>, the bottleneck on our Zen 1 reference machine was a single 92-entry indirect jump table covering all seven JSON token classes, causing steady indirect-branch mispredictions (15.20 ms vs <code>gcc -O3</code>&rsquo;s 12.23 ms). Teaching <code>ZestSSA</code> to split sparse <code>br_table</code>s across empty gaps into 64-bit register bitmask tests (macro-fused <code>test reg, reg; jz</code>), reduce <code>x * (2^k - 1)</code> to <code>(x &lt;&lt; k) - x</code>, and keep loop-backedge accumulators coalesced removed every indirect jump and register spill. Runtime dropped to <strong>10.59 ms</strong> (1.15&times; faster than <code>gcc 16.2 -O3</code>, 1.59&times; faster than Rust), with zero regressions on a Zen 3 desktop (Ryzen 7 5700G, where Zest runs 1.09&times; faster than <code>gcc 15.2 -O3</code>).
+    </p>
+
+    <h2>The 0.4.0 Benchmark Picture</h2>
+    <p>
+      Wall-clock times vary with your CPU and compiler versions, so the table below leads with relative speedups from a single interleaved run (1 warmup + 5 timed medians, <code>-mcpu=native</code>, 10/10 bit-exact checksum parity) on an AMD Ryzen 7 1700X running Linux <code>x86_64</code>. Full raw timings and reproduction commands live on the <a href="../benchmarks.html">Benchmarks</a> page.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th class="num">vs Pure C (<code>gcc -O3</code>)</th>
+            <th class="num">vs Rust (<code>-O3</code>)</th>
+            <th class="num">vs Zig (LLVM)</th>
+            <th class="num">vs Blood</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>10 CPU kernels (<code>ReleaseFast</code>, total)</td>
+            <td class="num"><strong>1.07&times; faster</strong></td>
+            <td class="num"><strong>1.22&times; faster</strong></td>
+            <td class="num"><strong>1.41&times; faster</strong></td>
+            <td class="num">&mdash;</td>
+          </tr>
+          <tr>
+            <td>10 CPU kernels (geometric mean)</td>
+            <td class="num"><strong>1.08&times; faster</strong></td>
+            <td class="num"><strong>1.26&times; faster</strong></td>
+            <td class="num"><strong>1.55&times; faster</strong></td>
+            <td class="num">&mdash;</td>
+          </tr>
+          <tr>
+            <td>8 CPU kernels (Blood suite)</td>
+            <td class="num"><strong>1.06&times; faster</strong></td>
+            <td class="num"><strong>1.01&times; faster</strong></td>
+            <td class="num">&mdash;</td>
+            <td class="num"><strong>132&times;</strong> safe (<strong>24&times;</strong> raw)</td>
+          </tr>
+          <tr>
+            <td>Clean project builds (10-kernel / 957 LOC / HTTP)</td>
+            <td class="num">4.3&times;&ndash;8.0&times; slower</td>
+            <td class="num"><strong>1.9&times; faster</strong> (<code>tokio</code>)</td>
+            <td class="num"><strong>7.6&times;&ndash;10.2&times; faster</strong></td>
+            <td class="num"><strong>2.1&times;&ndash;2.3&times; faster</strong></td>
+          </tr>
+          <tr>
+            <td>HTTP/1.1 throughput (<code>C=64</code>)</td>
+            <td class="num"><strong>1.02&times; higher</strong></td>
+            <td class="num"><strong>1.13&times; higher</strong></td>
+            <td class="num"><strong>1.44&times; higher</strong></td>
+            <td class="num">&mdash;</td>
+          </tr>
+          <tr>
+            <td>HTTP/1.1 mixed p99 latency (<code>C=2048</code>)</td>
+            <td class="num">1.08&times; higher</td>
+            <td class="num"><strong>2.07&times; lower</strong></td>
+            <td class="num"><strong>1.88&times; lower</strong></td>
+            <td class="num">&mdash;</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      The Blood comparison is worth flagging because Blood (<code>v0.1.0</code>) targets the same gap from the opposite direction: memory safety without a GC or lifetime syntax. Blood checks generational references at runtime on every pointer dereference. Zest rejects dangling references at compile time and keeps generational handles explicit in <code>SlotMap</code> only where object graphs need them. Blood&rsquo;s self-hosted compiler is still early, so its raw numbers will improve. Even so, the cost of pervasive runtime checks is clear across the 8-kernel suite (132&times; vs Blood Safe, 24&times; vs Blood Raw) and Blood&rsquo;s own CLBG benchmarks (6.4&times; overall).
+    </p>
+    <p>
+      On the Ryzen 7 5700G (Zen 3) cross-check, Zest 0.4.0 finishes the same 10-kernel suite at 123.99 ms vs 125.36 ms for <code>gcc 15.2 -O3</code> (1.04&times; geomean) and 143.31 ms for Rust (1.16&times; total / 1.24&times; geomean), with <code>matmul_f64</code> hitting 3.63 ms (1.23&times; faster than <code>gcc</code>, 1.60&times; faster than Rust). One important caveat on the Zig LLVM column: upstream Zig <code>0.17.1</code> currently ships with LLVM <code>LoopVectorization = false</code> (<code>llvm/llvm-project#186922</code>), which makes LLVM&rsquo;s gap on <code>saxpy_f32</code> and <code>matmul_f64</code> wider than <code>gcc</code>&rsquo;s.
+    </p>
+
+    <h2>What Else Ships in 0.4.0</h2>
+    <p>
+      Performance is only half of why I missed Go when working in lower-level languages. The other half is day-to-day ergonomics, so 0.4.0 pulls a lot of Go&rsquo;s toolchain feel into the single <code>zest</code> binary:
+    </p>
+    <ul>
+      <li><strong>Go-style structural <code>interface</code>s:</strong> Write polymorphic APIs with <code>interface</code>, <code>I.Const</code>, <code>Box(I)</code>, and <code>Rc(I)</code> instead of manual <code>*anyopaque</code> vtable structs, keeping dynamic dispatch completely inside <code>-fzest</code>.</li>
+      <li><strong>Built-in developer tools:</strong> <code>zest fmt</code>, <code>zest vet</code>, <code>zest check</code>, <code>zest explain</code>, <code>zest lsp</code>, a native Debug Adapter Protocol server (<code>zest dap</code>), <code>zest tool pprof</code> (cross-platform CPU profiling with CLI, SVG flamegraphs, REPL, and <code>-http</code> UI), <code>zest tool nm</code>, <code>zest tool objdump</code>, and <code>zest update</code>.</li>
+      <li><strong>Structured async I/O &amp; <code>SimIo</code>:</strong> Native <code>io_uring</code> (Linux), <code>IOCP</code> (Windows), and <code>kqueue</code> (macOS) with <code>TaskGroup</code>, <code>Channel</code>, and <code>AsyncMutex</code> where forgetting to await or cancel a task is a compile error. Swap in <code>SimIo</code> to run the exact same code in memory under deterministic fault injection and seed replay.</li>
+      <li><strong>Kernel codegen &amp; formal proofs:</strong> Freestanding Linux kernel codegen (GP-only via <code>-sse2/+soft_float</code>, external retpolines, <code>+ibt</code> / <code>endbr64</code>, 0 <code>objtool</code> warnings), <code>AllocBudget</code> for test-time allocation caps, and 115 machine-checked Lean 4 theorems (0 <code>sorry</code>) with BLAKE3 build receipts.</li>
+    </ul>
+
+    <h2>Where Other Toolchains Still Win (and What&rsquo;s Next for 0.5)</h2>
+    <p>
+      To be clear about the rough edges:
+    </p>
+    <ul>
+      <li><strong>Tiny single-file compiles:</strong> <code>gcc</code>, <code>rustc</code> (without <code>tokio</code>), and <code>go</code> still compile small single-file programs 4&times;&ndash;8&times; faster than Zest.</li>
+      <li><strong>Select CLBG &amp; concurrency workloads:</strong> <code>gcc -O3</code> still beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;), and Go leads on in-process task fanout (1.20&times;) and contended mutexes (1.40&times;).</li>
+      <li><strong>ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still falls back to Zig&rsquo;s unoptimised code generator.</li>
+      <li><strong>Go-style dev tooling gaps:</strong> For 0.5 we are landing terminal <code>zest doc</code>, zero-LLVM code coverage (<code>zest test --cover</code> and <code>zest tool cover</code>), built-in microbenchmarking with <code>benchstat</code>, zero-boilerplate <code>--cpuprofile</code>/<code>--memprofile</code>/<code>--fiberprofile</code> flags on <code>zest test</code>, an async execution tracer, and standalone <code>libc</code>.</li>
+    </ul>
+    <p>
+      If you want to poke at the compiler or run the benchmark suite on your own machine, everything is reproducible from the repository. Start on the <a href="../install.html">Install</a> page, or grab the exact commands from <a href="../benchmarks.html#reproduce">Benchmarks</a>.
+    </p>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Zest v0.3.0 &middot; Self-hosted assets, zero external requests</span>
+      <div class="footer-links">
+        <a href="../index.html">Overview</a>
+        <a href="../safety.html">Safety</a>
+        <a href="../benchmarks.html">Benchmarks</a>
+        <a href="../docs/index.html">Docs</a>
+        <a href="../blog.html">Blog</a>
+        <a href="../changes.html">Changes</a>
+        <a href="../install.html">Install</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
