@@ -73,7 +73,7 @@
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
-                <td><code>proofs/lean4/</code> contains 115 machine-checked Lean 4 theorems (0 <code>sorry</code>), including 65 theorems for a formally verified Core <code>.zest</code> HTTP/1.1 parser auto-exported via <code>zest2lean</code>, plus 233 differential <code>ZestSSA</code> backend tests and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
+                <td><code>proofs/lean4/</code> contains 115 machine-checked Lean 4 theorems (0 <code>sorry</code>), including 65 theorems for a formally verified <code>.zest</code> HTTP/1.1 parser auto-exported via <code>zest2lean</code>, plus 233 differential <code>ZestSSA</code> backend tests and BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
               <tr>
                 <td><strong>Shared-Library Exports</strong></td>
@@ -103,7 +103,7 @@
     <ul>
       <li><strong>9&times;&ndash;164&times; smaller binaries &amp; cache tooling:</strong> Minimal binary drops from 4 MiB to <strong>25 KiB</strong>, benchmark kernels from 6.7 MiB to <strong>728 KiB</strong>; added <code>zest cache</code> (<code>status</code>/<code>clean</code>/<code>prune</code> with LRU eviction) and host <code>uname</code> reporting in <code>zest doctor</code>.</li>
       <li><strong>Linux 7.0 kernel freestanding codegen:</strong> GP-only <code>ZestSSA</code> (<code>-sse2+soft_float</code>), <code>+ibt</code> (<code>endbr64</code>), external retpoline thunks (<code>__x86_indirect_thunk_*</code>), and <code>-fno-function-sections</code> / <code>-fno-data-sections</code> passing <code>objtool</code> with 0 warnings.</li>
-      <li><strong>Formally verified HTTP/1.1 parser:</strong> Core <code>.zest</code> HTTP/1.1 parser auto-exported to Lean 4 via <code>zest2lean</code> (65 new theorems, <strong>115 total</strong>, 0 <code>sorry</code>).</li>
+      <li><strong>Formally verified HTTP/1.1 parser:</strong> <code>.zest</code> HTTP/1.1 parser auto-exported to Lean 4 via <code>zest2lean</code> (65 new theorems, <strong>115 total</strong>, 0 <code>sorry</code>).</li>
     </ul>
 
     <h3><code>v0.2.0</code> &mdash; Interfaces, Tooling &amp; Backend Speed <span class="badge badge-pass">Released</span></h3>

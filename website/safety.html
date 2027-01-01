@@ -230,7 +230,7 @@
 
     <h2>Formal Proofs in Lean 4</h2>
     <p>
-      <code>proofs/lean4/</code> holds 115 machine-checked Lean 4 theorems (0 <code>sorry</code>). They prove that Zest&rsquo;s core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key <code>ZestSSA</code> optimiser rewrites preserve program behaviour. Another 65 of those theorems (exported via <code>zest2lean</code>) verify Zest&rsquo;s Core <code>.zest</code> HTTP/1.1 parser.
+      <code>proofs/lean4/</code> holds 115 machine-checked Lean 4 theorems (0 <code>sorry</code>). They prove that Zest&rsquo;s safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key <code>ZestSSA</code> optimiser rewrites preserve program behaviour. Another 65 of those theorems (exported via <code>zest2lean</code>) verify Zest&rsquo;s <code>.zest</code> HTTP/1.1 parser.
     </p>
     <p>
       Alongside the Lean 4 proofs, 233 differential tests check <code>ZestSSA</code> against a reference evaluator, and <code>zest_verify</code> hashes verified builds with BLAKE3 so you can check that a binary matches its proofs.
@@ -274,7 +274,7 @@
               </tr>
               <tr>
                 <td class="mono">Http1Generated.lean &amp; Http1Proofs.lean</td>
-                <td>Auto-exported <code>zest2lean</code> model and 65 machine-checked theorems (0 <code>sorry</code>) for Zest&rsquo;s Core <code>.zest</code> HTTP/1.1 parser.</td>
+                <td>Auto-exported <code>zest2lean</code> model and 65 machine-checked theorems (0 <code>sorry</code>) for Zest&rsquo;s <code>.zest</code> HTTP/1.1 parser.</td>
               </tr>
             </tbody>
           </table>

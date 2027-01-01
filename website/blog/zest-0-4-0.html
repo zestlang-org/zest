@@ -170,7 +170,7 @@
       <li><strong>Kernel codegen &amp; allocation budgets:</strong> Freestanding Linux kernel codegen (GP-only via <code>-sse2/+soft_float</code>, external retpolines, <code>+ibt</code> / <code>endbr64</code>, 0 <code>objtool</code> warnings) and <code>AllocBudget</code> for test-time allocation caps.</li>
     </ul>
     <p>
-      We also have <strong>115 machine-checked Lean 4 theorems</strong> (0 <code>sorry</code>, with BLAKE3 build receipts in <a href="https://github.com/zestlang-org/zest/tree/main/proofs/lean4"><code>proofs/lean4/</code></a>) formalising the core <code>Value</code>/<code>Owner</code>/<code>View</code> safety model, key <code>ZestSSA</code> rewrites, and the Core <code>.zest</code> HTTP/1.1 parser. To be candid, I do not know how to read Lean proofs myself. Lean&rsquo;s kernel checks every proof mechanically with zero <code>sorry</code> gaps, multiple independent AI reviews say the proofs and specs are sound, and the whole proof tree is in the repository if you do read Lean and want to inspect it or poke holes in it.
+      We also have <strong>115 machine-checked Lean 4 theorems</strong> (0 <code>sorry</code>, with BLAKE3 build receipts in <a href="https://github.com/zestlang-org/zest/tree/main/proofs/lean4"><code>proofs/lean4/</code></a>) formalising the <code>Value</code>/<code>Owner</code>/<code>View</code> safety model, key <code>ZestSSA</code> rewrites, and the <code>.zest</code> HTTP/1.1 parser. To be candid, I do not know how to read Lean proofs myself. Lean&rsquo;s kernel checks every proof mechanically with zero <code>sorry</code> gaps, multiple independent AI reviews say the proofs and specs are sound, and the whole proof tree is in the repository if you do read Lean and want to inspect it or poke holes in it.
     </p>
 
     <h2>Where Other Toolchains Still Win</h2>
@@ -199,7 +199,7 @@
           <li><strong>Google Cloud TPU v5e (zero JAX):</strong> Qwen3-0.6B single-stream decode at <strong>610.5 tok/s</strong> vs pipelined JAX 0.6.2 at <strong>378.2 tok/s</strong> (1.61&times; faster).</li>
         </ul>
       </li>
-      <li><strong><code>zest-winnow</code>:</strong> A purely deterministic, compiler-driven migration tool (no LLM-generated rewrites) for lifting existing C and C++ codebases into compile-time memory-safe Core <code>.zest</code>, so teams get repeatable, auditable migrations instead of choosing between living with legacy memory bugs or funding a manual rewrite from scratch.</li>
+      <li><strong><code>zest-winnow</code>:</strong> A purely deterministic, compiler-driven migration tool (no LLM-generated rewrites) for lifting existing C and C++ codebases into compile-time memory-safe <code>.zest</code>, so teams get repeatable, auditable migrations instead of choosing between living with legacy memory bugs or funding a manual rewrite from scratch.</li>
     </ul>
     <p>
       More on both of those soon. In the meantime, if you want to poke at Zest 0.4.0 or run the benchmark suite on your own machine, start on the <a href="../install.html">Install</a> page or grab the exact commands from <a href="../benchmarks.html#reproduce">Benchmarks</a>.
