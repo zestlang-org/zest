@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blog — Zest</title>
+  <meta name="description" content="Release notes, compiler deep-dives, and engineering essays from the Zest project.">
+  <link rel="stylesheet" href="style.css?v=2">
+  <script defer src="zest.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="header-top">
+        <a class="brand" href="index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.4.0</span>
+        </a>
+      </div>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="index.html">Overview</a>
+        <a href="safety.html">Safety</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="blog.html" aria-current="page">Blog</a>
+        <a href="changes.html">Changes</a>
+        <a href="install.html">Install</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero" aria-label="Blog Header">
+    <div class="container hero-inner">
+      <h1>Blog</h1>
+      <p class="lead">
+        Release write-ups, compiler internals, and notes on building Zest.
+      </p>
+    </div>
+  </section>
+
+  <main class="container">
+    <section class="blog-list" aria-label="Posts">
+      <article class="blog-card">
+        <p class="article-meta">
+          <time datetime="2027-01-01">1 January 2027</time>
+          <span aria-hidden="true">&middot;</span>
+          <span>6 min read</span>
+        </p>
+        <h2><a href="blog/zest-0-4-0.html">Zest 0.4.0: Beating GCC and Rust Without LLVM</a></h2>
+        <p>
+          Fast like C, safe like Rust: Zest 0.4.0 beats <code>gcc -O3</code> (1.07&times;), Rust (1.22&times;), and Zig LLVM (1.41&times;) across our 10-kernel CPU suite while compiling 7.6&times;&ndash;10.2&times; faster than LLVM. Here are the numbers, why Zest exists, and a hint at <code>zest-accel</code> and <code>zest-winnow</code>.
+        </p>
+        <p class="blog-card-link">
+          <a href="blog/zest-0-4-0.html">Read post &rarr;</a>
+        </p>
+      </article>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Zest v0.4.0 &middot; Self-hosted assets, zero external requests</span>
+      <div class="footer-links">
+        <a href="index.html">Overview</a>
+        <a href="safety.html">Safety</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="docs/index.html">Docs</a>
+        <a href="blog.html">Blog</a>
+        <a href="changes.html">Changes</a>
+        <a href="install.html">Install</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

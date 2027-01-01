@@ -29,7 +29,7 @@ jobs:
     name: Build & Verify Website
     runs-on: ubuntu-latest
     env:
-      ZEST_SITE_VERSION: "0.3.0"
+      ZEST_SITE_VERSION: "0.4.0"
       # Bootstrap compiler used to build website/zest_demo.wasm and website/tools/render_docs.zig
       ZEST_BOOTSTRAP_VERSION: "0.3.0-bootstrap.1"
       ZEST_BOOTSTRAP_RELEASE_TAG: "bootstrap-0.3.0"
@@ -66,11 +66,13 @@ jobs:
           python3 -c '
           import os, re
           site = "website/zest-out/site"
-          tag_url_re = re.compile(r"<[^>]*https?://", re.IGNORECASE)
+          tag_resource_url_re = re.compile(r"<(?:script|img|link|iframe|video|audio|source|embed|object)\b[^>]*https?://", re.IGNORECASE)
+          attr_resource_url_re = re.compile(r"(?:src|action|poster|srcset)\s*=\s*[\"\x27]?\s*https?://", re.IGNORECASE)
           proto_rel_re = re.compile(r"(?:src|href|action|poster|srcset)\s*=\s*[\"\x27]?\s*//", re.IGNORECASE)
           any_url_re = re.compile(r"https?://[^\s\"\x27<>`)]+")
           allowed_install_url_re = re.compile(r"^https://zestlang\.org/install\.(?:sh|ps1)$")
           allowed_docs_url_re = re.compile(r"^https://ui\.perfetto\.dev/?$")
+          allowed_repo_url_re = re.compile(r"^https://github\.com/zestlang-org/zest(?:/.*)?$")
           scanned = 0
           for root, _, files in os.walk(site):
               for fname in sorted(files):
@@ -80,14 +82,17 @@ jobs:
                   rel = os.path.relpath(path, site).replace(os.sep, "/")
                   text = open(path).read()
                   scanned += 1
-                  m_tag = tag_url_re.search(text)
-                  assert not m_tag, f"{rel}: forbidden external URL in HTML tag: {m_tag.group(0)}"
+                  m_tag = tag_resource_url_re.search(text)
+                  assert not m_tag, f"{rel}: forbidden external subresource URL: {m_tag.group(0)}"
+                  m_attr = attr_resource_url_re.search(text)
+                  assert not m_attr, f"{rel}: forbidden external asset URL: {m_attr.group(0)}"
                   m_proto = proto_rel_re.search(text)
                   assert not m_proto, f"{rel}: forbidden protocol-relative URL: {m_proto.group(0)}"
                   for u in any_url_re.findall(text):
                       ok_install = rel == "install.html" and allowed_install_url_re.match(u)
                       ok_docs = rel.startswith("docs/") and allowed_docs_url_re.match(u)
-                      assert ok_install or ok_docs, f"{rel}: unexpected URL {u}"
+                      ok_repo = allowed_repo_url_re.match(u)
+                      assert ok_install or ok_docs or ok_repo, f"{rel}: unexpected URL {u}"
           assert scanned > 0, "no files scanned in built site"
           print(f"Zero external URLs check OK ({scanned} files scanned)")
           '
