@@ -188,7 +188,14 @@
       Alongside the core compiler, two bigger companion projects are already well underway in the oven:
     </p>
     <ul>
-      <li><strong><code>zest-accel</code>:</strong> Bringing Zest&rsquo;s direct, zero-LLVM philosophy to GPUs and accelerators, targeting high-throughput compute and inference without dragging in heavyweight vendor runtime stacks.</li>
+      <li>
+        <strong><code>zest-accel</code>:</strong> Bringing Zest&rsquo;s direct, zero-LLVM philosophy to GPUs and accelerators with <strong>single-binary, multi-vendor support</strong> (NVIDIA, AMD, Apple Silicon, and Google TPU) without bundling CUDA, ROCm, or heavyweight vendor stacks. Early live LLM inference runs already beat native vendor baselines across all three cloud accelerator families:
+        <ul>
+          <li><strong>NVIDIA H100 (zero CUDA):</strong> Llama-3.2-3B (<code>Q4_0</code>) single-stream decode at <strong>559.6 tok/s</strong>, beating native CUDA Graphs (556.1 tok/s) and <code>llama.cpp</code> (531 tok/s).</li>
+          <li><strong>AMD Instinct MI350X (zero ROCm):</strong> 80-layer Llama-3-70B prefill at <strong>5,424 tok/s</strong> (1.43&times; faster than <code>rocBLAS</code> at 3,804 tok/s) and single-stream decode at <strong>32.9 tok/s</strong> vs 32.3 tok/s.</li>
+          <li><strong>Google Cloud TPU v5e (zero JAX):</strong> Qwen3-0.6B single-stream decode at <strong>610.5 tok/s</strong> vs pipelined JAX 0.6.2 at <strong>378.2 tok/s</strong> (1.61&times; faster).</li>
+        </ul>
+      </li>
       <li><strong><code>zest-winnow</code>:</strong> An automated migration tool for lifting existing C and C++ codebases into compile-time memory-safe Core <code>.zest</code>, so teams do not have to choose between living with legacy memory bugs or funding a manual rewrite from scratch.</li>
     </ul>
     <p>
