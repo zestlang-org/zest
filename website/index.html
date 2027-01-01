@@ -310,7 +310,7 @@ pub fn run() ?u8 {
           <strong>Go-style interfaces:</strong> Structural polymorphism with <code>.as(T)</code> downcasting and read-only <code>.Const</code> views, with no <code>impl</code> boilerplate.
         </li>
         <li>
-          <strong>Developer &amp; AI-agent tooling:</strong> Built-in multi-file language server (<code>zest lsp</code>, with starter configs in <code>editors/</code> for VS Code, Neovim, and Helix), <code>zest cache</code> LRU management, <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an agent skill (<code>npx skills add zestlang-org/zest</code>).
+          <strong>Developer &amp; AI-agent tooling:</strong> Built-in multi-file language server (<code>zest lsp</code>, with configs in <code>editors/</code> for VS Code, Neovim, Helix, and Zed), debug adapter (<code>zest dap</code>), <code>zest cache</code> LRU management, <code>zest explain</code>, <code>zest doctor</code>, <code>zest update</code>, and an <a href="install.html#ai-agent-skill">installable AI agent skill</a> (<code>npx skills add zestlang-org/zest --skill zest</code>).
         </li>
         <li>
           <strong>Built-in profiling, kernel codegen &amp; proofs:</strong> Cross-platform <code>pprof</code> CPU &amp; heap profiling (Linux, macOS, Windows, and BSD, plus <code>zest tool pprof</code> FlameGraphs), freestanding Linux kernel GP-only + retpoline codegen (0 <code>objtool</code> warnings), test-time <code>AllocBudget</code>, and 115 Lean 4 theorems (0 <code>sorry</code>).
@@ -399,7 +399,7 @@ pub fn run() ?u8 {
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Prebuilt archives and checksums for Linux, macOS, and Windows, editor configs, and instructions for building from source.</span>
+          <span class="nav-card-desc">Prebuilt archives and checksums for Linux, macOS, and Windows, the AI agent skill, editor setup, and building from source.</span>
         </a>
       </div>
     </section>

@@ -138,22 +138,39 @@ zest build run</code></pre>
       <code>zest</code> compiles both <code>.zest</code> and <code>.zig</code> files. See <a href="changes.html">Changes</a> for versioning and Zig compatibility details.
     </p>
 
+    <h2 id="ai-agent-skill">Install the AI Agent Skill</h2>
+    <p>
+      Zest ships an agent skill (<a href="https://github.com/zestlang-org/zest/blob/main/skills/zest/SKILL.md"><code>skills/zest/SKILL.md</code></a>) that teaches coding agents Zest&rsquo;s <code>-fzest</code> safety rules, ownership patterns, structural interfaces, and CLI loop (<code>zest check</code>, <code>vet</code>, <code>explain</code>, <code>SimIo</code>). It works with Claude Code, Codex, Cursor, Windsurf, Antigravity, GitHub Copilot, and OpenCode.
+    </p>
+    <div class="code-block">
+      <div class="code-block-header">
+        <span>shell</span>
+        <span>Recommended: install via the skills CLI (global or per-project)</span>
+      </div>
+      <pre><code class="lang-sh">npx skills add zestlang-org/zest --skill zest</code></pre>
+    </div>
+    <div class="code-block">
+      <div class="code-block-header">
+        <span>shell</span>
+        <span>Manual install (no Node required): drop SKILL.md into your repo</span>
+      </div>
+      <pre><code class="lang-sh">mkdir -p .agents/skills/zest
+curl -fsSL https://github.com/zestlang-org/zest/raw/main/skills/zest/SKILL.md \
+  -o .agents/skills/zest/SKILL.md</code></pre>
+    </div>
+    <p class="muted">
+      For Claude Code specifically, copy the same file to <code>.claude/skills/zest/SKILL.md</code> (or <code>~/.claude/skills/zest/SKILL.md</code> globally).
+    </p>
+
     <h2>Updating &amp; Diagnostics</h2>
     <p>
       Run <code>zest update</code> to fetch, verify, and install the latest release in place. Run <code>zest doctor</code> to check your toolchain, native async I/O backend, cache, and workspace <code>.zest</code> setup.
     </p>
 
-    <h2>Editor &amp; AI Agent Setup</h2>
+    <h2>Editor Setup</h2>
     <p>
-      For go-to-definition, hover, and live diagnostics in VS Code, Neovim, or Helix, Zest ships with a built-in language server (<code>zest lsp</code>) and starter configs under <code>editors/</code> in the <code>zestlang-org/zest</code> repository. To give AI coding agents Zest&rsquo;s syntax and safety rules, install the agent skill:
+      Zest ships with a built-in language server (<code>zest lsp</code>) and debug adapter (<code>zest dap</code>) for go-to-definition, hover, rename, inlay hints, and live diagnostics. Editor packages and starter configs for VS Code, Neovim, Helix, and Zed live under <a href="https://github.com/zestlang-org/zest/tree/main/editors"><code>editors/</code></a>.
     </p>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>shell</span>
-        <span>Install the Zest agent skill</span>
-      </div>
-      <pre><code class="lang-sh">npx skills add zestlang-org/zest</code></pre>
-    </div>
 
     <h2>Build From Source &amp; Run Tests</h2>
     <p>
