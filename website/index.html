@@ -39,7 +39,7 @@
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
       <ul class="stat-chips" aria-label="Benchmark and safety highlights">
-        <li class="stat-chip"><strong>1.03&times; / 1.20&times; / 1.36&times;</strong><span>CPU runtime vs <code>gcc -O3</code>, Rust &amp; Zig LLVM (132&times; vs Blood Safe)</span></li>
+        <li class="stat-chip"><strong>1.07&times; / 1.22&times; / 1.41&times;</strong><span>CPU runtime vs <code>gcc -O3</code>, Rust &amp; Zig LLVM (132&times; vs Blood Safe)</span></li>
         <li class="stat-chip"><strong>7.3&times;&ndash;9.7&times; faster</strong><span>clean builds vs Zig LLVM (1.9&times; vs Rust <code>tokio</code>, 2.3&times; vs Blood)</span></li>
         <li class="stat-chip"><strong>#1 HTTP/1.1 &middot; 115 Proofs</strong><span>fastest at C=64, 2&times; lower tail latency than Tokio; Lean 4 verified</span></li>
       </ul>
@@ -62,7 +62,7 @@
           <h3>Self-Hosted Backend, Fast Builds</h3>
           <ul>
             <li><code>ZestSSA</code> uses <code>.zest</code>&rsquo;s restricted ownership and non-aliasing view rules to optimise loops and memory accesses without guessing about pointers.</li>
-            <li>Beats <code>gcc -O3</code> overall (1.03&times;, faster or within 1% on 8 of 10), Rust <code>-O3</code> (1.20&times;, 9 of 10), Zig LLVM (1.36&times; total / 1.46&times; geomean, 10 of 10), and Blood Safe (132&times;).</li>
+            <li>Beats <code>gcc -O3</code> overall (1.07&times; total / 1.08&times; geomean, faster or tied on 8 of 10), Rust <code>-O3</code> (1.22&times; / 1.26&times; geomean), Zig LLVM (1.41&times; total / 1.55&times; geomean), and Blood Safe (132&times;).</li>
             <li>Clean project builds run 7.3&times;&ndash;9.7&times; faster than Zig LLVM (~22&times; on self-host), 1.9&times; faster than Rust <code>tokio</code>, and 2.1&times;&ndash;2.3&times; faster than Blood; <code>--watch</code> cuts rebuild codegen by 35%.</li>
           </ul>
         </article>
@@ -107,9 +107,9 @@
           <tbody>
             <tr>
               <td>10 CPU kernels (<code>ReleaseFast</code>)</td>
-              <td class="num"><strong>1.03&times; faster</strong></td>
-              <td class="num"><strong>1.20&times; faster</strong></td>
-              <td class="num"><strong>1.36&times; faster</strong></td>
+              <td class="num"><strong>1.07&times; faster</strong></td>
+              <td class="num"><strong>1.22&times; faster</strong></td>
+              <td class="num"><strong>1.41&times; faster</strong></td>
               <td class="num">&mdash;</td>
             </tr>
             <tr>
