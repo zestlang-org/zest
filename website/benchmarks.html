@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
-  <meta name="description" content="Relative CPU, Blood CLBG, clean build, and 5-way async HTTP comparisons for Zest against GCC, Rust, Zig LLVM, Go, and Blood.">
+  <meta name="description" content="Relative CPU, Benchmarks Game, clean build, and 5-way async HTTP comparisons for Zest against GCC, Rust, Zig LLVM, Go, and Blood.">
   <link rel="stylesheet" href="style.css?v=2">
   <script defer src="zest.js"></script>
 </head>
@@ -284,7 +284,7 @@
       </div>
     </details>
 
-    <h2>Zest vs Blood (8-Kernel CPU, 4 CLBG Benchmarks &amp; Clean Builds)</h2>
+    <h2>Zest vs Blood (8-Kernel CPU, 4 Benchmarks Game Programs &amp; Clean Builds)</h2>
     <p>
       Blood (<code>0.1.0</code>, <code>first_gen</code> from <code>jkindrix/blood</code>) and Zest aim at a similar target: memory safety without garbage collection or lifetime annotations. They sit on opposite sides of the compile-time vs runtime trade-off. Blood checks generational references at runtime on pointer dereference, whereas Zest enforces <code>Value</code>, <code>Owner</code>, and <code>View</code> rules at compile time so hot loops run without reference checks (keeping generational handles explicit in <code>SlotMap</code> where object graphs need them). Blood&rsquo;s self-hosted compiler is also early (<code>v0.1.0</code>), so its backend optimisation is still maturing. Every benchmark below runs the same algorithm with verified matching outputs.
     </p>
@@ -375,7 +375,7 @@
       With full runtime bounds and overflow checks enabled (<code>Zest Safe</code>, <code>-fzest -OReleaseSafe</code>), Zest still finishes <strong>124&times; faster</strong> than Blood Safe and <strong>22.4&times; faster</strong> than Blood Raw. On clean 8-kernel builds, Zest Fast compiles <strong>2.28&times; faster</strong> than Blood Safe and <strong>2.14&times; faster</strong> than Blood Raw (while single-file <code>gcc</code> and <code>rustc</code> compile 4.3&times;&ndash;5.0&times; faster on this small harness).
     </p>
 
-    <h3>4 CLBG Benchmarks (Blood&rsquo;s Upstream Sources)</h3>
+    <h3>4 Computer Language Benchmarks Game Programs (Blood&rsquo;s Upstream Sources)</h3>
     <p class="muted">
       Speedup of Zest Fast relative to each baseline (<code>&gt; 1.00&times;</code> means Zest is faster). <code>nbody</code> and <code>spectralnorm</code> are 1 warmup + 5 timed medians; Blood&rsquo;s multi-minute <code>fannkuchredux</code> and <code>binarytrees</code> are 1 timed run (600 s timeout). Every language uses honest per-node heap alloc/free on <code>binarytrees</code> (no arena shortcut).
     </p>
@@ -415,7 +415,7 @@
             <td class="num"><strong>2.5&times;</strong></td>
           </tr>
           <tr>
-            <td><strong>Total (4 CLBG)</strong></td>
+            <td><strong>Total (4 Benchmarks Game)</strong></td>
             <td class="num">0.86&times;</td>
             <td class="num"><strong>1.37&times;</strong></td>
             <td class="num"><strong>6.4&times;</strong></td>
@@ -424,7 +424,7 @@
       </table>
     </div>
     <p class="muted">
-      Using Core <code>.zest</code> <code>std.zest.Box(TreeNode)</code> (<code>Zest Safe</code>), Zest beats Blood by <strong>1.3&times;</strong> and Rust Safe <code>Box&lt;Tree&gt;</code> by <strong>1.15&times;</strong> on <code>binarytrees</code>, and runs <strong>4.8&times; faster</strong> than Blood across all four CLBG workloads combined. Clean CLBG builds are <strong>1.36&times; faster</strong> than Blood&rsquo;s 4-program sum.
+      Using Core <code>.zest</code> <code>std.zest.Box(TreeNode)</code> (<code>Zest Safe</code>), Zest beats Blood by <strong>1.3&times;</strong> and Rust Safe <code>Box&lt;Tree&gt;</code> by <strong>1.15&times;</strong> on <code>binarytrees</code>, and runs <strong>4.8&times; faster</strong> than Blood across all four Benchmarks Game workloads combined. Clean builds across those four programs are <strong>1.36&times; faster</strong> than Blood.
     </p>
     <details class="disclosure">
       <summary>Raw Reference Timings &amp; Clean Builds — Blood Suite (Ryzen 7 1700X, ms)</summary>
@@ -543,7 +543,7 @@
           <table>
             <thead>
               <tr>
-                <th>CLBG Workload</th>
+                <th>Benchmarks Game Workload</th>
                 <th class="num">Zest Fast (ms)</th>
                 <th class="num">Zest Safe (ms)</th>
                 <th class="num">GCC 16.2 (ms)</th>
@@ -590,7 +590,7 @@
                 <td class="num">65,876.1*</td>
               </tr>
               <tr>
-                <td><strong>CLBG Clean Build (ms)</strong></td>
+                <td><strong>Benchmarks Game Clean Build (ms)</strong></td>
                 <td class="num">1,443.5</td>
                 <td class="num">1,860.4</td>
                 <td class="num">875.5</td>
@@ -934,7 +934,7 @@
       <div class="disclosure-body">
         <ul>
           <li><strong>Single-file clean compile speed:</strong> <code>gcc</code>, <code>rustc</code> (without <code>tokio</code>), and <code>go</code> still compile small single-file programs 4&times;&ndash;8&times; faster than Zest.</li>
-          <li><strong>Select CLBG &amp; allocation kernels:</strong> <code>gcc -O3</code> beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/blood_comparison">sources</a>).</li>
+          <li><strong>Select Benchmarks Game &amp; allocation kernels:</strong> <code>gcc -O3</code> beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/blood_comparison">sources</a>).</li>
           <li><strong>In-process task fanout &amp; contended mutexes:</strong> Go leads on <code>fanout_fanin</code> (1.20&times;) and <code>mutex_cancel_race</code> (1.40&times;); Rust <code>tokio</code> also leads on <code>mutex_cancel_race</code> (1.16&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/async_bench">sources</a>).</li>
           <li><strong>Switch-heavy state machines &amp; ARM64 float-struct returns:</strong> Large switch-driven loops, like Zig&rsquo;s own source tokeniser, still run about 7.4% slower than LLVM, and returning a 3- or 4-element float or vector struct by value on ARM64 still falls back to Zig&rsquo;s unoptimised code generator.</li>
         </ul>
@@ -961,7 +961,7 @@
 gcc -O3 -march=native benchmarks/kernels.c -lm -o kernels_c &amp;&amp; ./kernels_c
 rustc -C opt-level=3 -C target-cpu=native benchmarks/kernels.rs -o kernels_rs &amp;&amp; ./kernels_rs
 
-# Zest vs Blood vs GCC vs Rust (8 CPU kernels + 4 CLBG benchmarks + clean builds)
+# Zest vs Blood vs GCC vs Rust (8 CPU kernels + 4 Benchmarks Game programs + clean builds)
 ./zest-out/bin/zest build-exe -OReleaseFast benchmarks/blood_comparison/run_benchmarks.zig -femit-bin=run_benchmarks
 ./run_benchmarks --zest ./zest-out/bin/zest --blood-bin /path/to/blood/src/selfhost/build/first_gen --blood-repo /path/to/blood
 
