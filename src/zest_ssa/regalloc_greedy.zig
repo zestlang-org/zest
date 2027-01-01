@@ -1755,8 +1755,15 @@ fn allocateClass(
             });
             r_recs[ri].appendAssumeCapacity(rec_id);
             const gr = a_root[vreg.index()];
-            g_reg[gr] = reg;
-            r_owner[ri] = gr;
+            // Preserve the primary register claimed by the first (highest-priority / longest)
+            // member of the affinity group so a local register conflict in one sibling inner
+            // loop cannot overwrite `g_reg[gr]` and poison unrelated sibling members.
+            if (g_reg[gr] == .none) {
+                g_reg[gr] = reg;
+                r_owner[ri] = gr;
+            } else if (g_reg[gr] == reg) {
+                r_owner[ri] = gr;
+            }
         }
     }.commit;
 

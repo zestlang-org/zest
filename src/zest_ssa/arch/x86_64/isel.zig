@@ -97,6 +97,7 @@ const matchBextr = isel_match.matchBextr;
 const matchBitMod = isel_match.matchBitMod;
 const matchBitTestBranch = isel_match.matchBitTestBranch;
 const matchBitTestRegBranch = isel_match.matchBitTestRegBranch;
+const matchBitTestRegPairBranch = isel_match.matchBitTestRegPairBranch;
 const matchBitmaskBranch = isel_match.matchBitmaskBranch;
 const matchBmi1Bls = isel_match.matchBmi1Bls;
 const matchBtImmBranch = isel_match.matchBtImmBranch;
@@ -3277,6 +3278,24 @@ pub const Ctx = struct {
                                     return;
                                 }
                             }
+                            // Strength-reduce `mul(x, 2^k - 1)` (`k in 3..31`: 7, 15, 31, 63, ...,
+                            // 0x7fff_ffff) to `(x << k) - x`: cuts latency from 3-cycle `imul` to
+                            // 2x 1-cycle ALU ops (`shl_imm` + `sub`) with zero multiplier-port pressure,
+                            // exact in wrapping two's-complement arithmetic across both `i32` and `i64`.
+                            if (imm_u >= 7 and std.math.isPowerOfTwo(imm_u + 1)) {
+                                const k: u5 = @intCast(@ctz(imm_u + 1));
+                                const tmp = try vf.addVReg(self.gpa, .gp, bs);
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.shl_imm), &.{
+                                    .{ .vreg = tmp, .kind = .def, .constraint = .{ .tied = 1 } },
+                                    .{ .vreg = a_v, .kind = .use },
+                                }, .{ .payload = k });
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sub), &.{
+                                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                                    .{ .vreg = tmp, .kind = .use },
+                                    .{ .vreg = a_v, .kind = .use },
+                                }, .{});
+                                return;
+                            }
                         }
                         const payload = try self.addImm64(@bitCast(@as(i64, imm)));
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.imul_imm), &.{
@@ -4641,6 +4660,19 @@ pub const Ctx = struct {
                                 });
                                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_bt_imm), &.{
                                     .{ .vreg = self.vregOf(btb.src), .kind = .use },
+                                }, .{
+                                    .flags = .{ .is_terminator = true },
+                                    .payload = payload,
+                                });
+                            } else if (matchBitTestRegPairBranch(self.func, ci, self.use_counts, self.gp_alu_fused_mem)) |btp| {
+                                const payload = try self.addCmpOp(.{
+                                    .is_fp = false,
+                                    .icond = btp.cond,
+                                    .byte_size = btp.byte_size,
+                                });
+                                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_test_reg), &.{
+                                    .{ .vreg = self.vregOf(btp.lhs), .kind = .use },
+                                    .{ .vreg = self.vregOf(btp.rhs), .kind = .use },
                                 }, .{
                                     .flags = .{ .is_terminator = true },
                                     .payload = payload,

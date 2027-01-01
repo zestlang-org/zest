@@ -7680,7 +7680,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         const flt = try f.appendInst(gpa, bb0, .f16_to_f32, .f32, .{ .un = .{ .a = h } });
         const back = try f.appendInst(gpa, bb0, .f32_to_f16, .i16, .{ .un = .{ .a = flt } });
         _ = try f.addRet(gpa, bb0, &.{back});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         var no_f16c = full_opts;
@@ -7731,7 +7731,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         const c = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .is_float = false, .cond = @backingInt(ir.ICmpCond.sgt), .elem = .i64, .a = a, .b = b } });
         _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = c, .off = 32, .flags = ir.MemFlags.fromAlign(1) } });
         _ = try f.addRet(gpa, bb0, &.{});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         try testing.expectError(error.Unsupported, select(gpa, &f, &cfg, .{ .has_sse2 = true, .has_sse4_1 = true }));
@@ -7757,7 +7757,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         const c0 = try f.addIconst(gpa, bb0, .i32, 0);
         const is_zero = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = mm, .b = c0 } });
         _ = try f.addRet(gpa, bb0, &.{is_zero});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         var res = try select(gpa, &f, &cfg, full_opts);
@@ -7784,7 +7784,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(8) } });
         const crc = try f.appendInst(gpa, bb0, .x86_crc32, .i64, .{ .bin = .{ .a = acc, .b = ld } });
         _ = try f.addRet(gpa, bb0, &.{crc});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         var no_crc = full_opts;
@@ -7813,7 +7813,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         const r = try f.appendInst(gpa, bb0, .x86_aes, .v256, .{ .x86_aes = .{ .op = .enc, .imm = 0, .a = a, .b = b } });
         _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = r, .off = 64, .flags = ir.MemFlags.fromAlign(1) } });
         _ = try f.addRet(gpa, bb0, &.{});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         var no_vaes = full_opts;
@@ -7832,7 +7832,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         const r = try f.appendInst(gpa, bb0, .vshift, .v128, .{ .vshift = .{ .op = .shr_s, .elem = .i32, .per_lane = true, .a = a, .cnt = b } });
         _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = r, .off = 32, .flags = ir.MemFlags.fromAlign(1) } });
         _ = try f.addRet(gpa, bb0, &.{});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         var no_avx2 = full_opts;
@@ -7849,7 +7849,7 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
         _ = try f.appendInst(gpa, bb0, .prefetch, .void, .{ .prefetch = .{ .ptr = p, .rw = 0, .locality = 3, .cache = 0 } });
         _ = try f.appendInst(gpa, bb0, .prefetch, .void, .{ .prefetch = .{ .ptr = p, .rw = 1, .locality = 3, .cache = 0 } });
         _ = try f.addRet(gpa, bb0, &.{});
-        var cfg = try Cfg.compute(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
         defer cfg.deinit(gpa);
 
         var res = try select(gpa, &f, &cfg, full_opts);
@@ -7859,5 +7859,127 @@ test "Wave X3: feature-gating, CRC32 load fusion, vptest/vpandn, AVX2 variable s
             if (@as(X86Op, @fromBackingInt(@intCast(vi.arch_op))) == .prefetch_mem) pf_count += 1;
         }
         try testing.expectEqual(@as(usize, 2), pf_count);
+    }
+}
+
+test "fnv1a opt: br_if_test_reg, mul(x, 2^k - 1) strength reduction, and cross-block index delta peel guard" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
+
+    // 1. `br_if(icmp ne (bit_and(a, b), 0))` lowers to `br_if_test_reg` with zero `bit_and`.
+    {
+        var f = Func.init("isel_br_if_test_reg", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bt = try f.addBlock(gpa);
+        const bf = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const zero = try f.addIconst(gpa, bb0, .i64, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = masked, .b = zero } });
+        _ = try f.addBrIf(gpa, bb0, cond, bt, &.{}, bf, &.{});
+        const r1 = try f.addIconst(gpa, bt, .i64, 1);
+        _ = try f.addRet(gpa, bt, &.{r1});
+        const r0 = try f.addIconst(gpa, bf, .i64, 0);
+        _ = try f.addRet(gpa, bf, &.{r0});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var n_test_reg: usize = 0;
+        var n_bit_and: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .br_if_test_reg) n_test_reg += 1;
+            if (xop == .bit_and) n_bit_and += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_test_reg);
+        try testing.expectEqual(@as(usize, 0), n_bit_and);
+    }
+
+    // 2. `mul(x, 2^k - 1)` for `k in 3..31` lowers to `shl_imm` + `sub` (zero `imul_imm`)
+    //    on both `.i32` and `.i64`; non-Mersenne constants stay `imul_imm`.
+    {
+        const cases = [_]struct { ty: ir.ScalarType, imm: u64, expect_reduced: bool }{
+            .{ .ty = .i64, .imm = 7, .expect_reduced = true },
+            .{ .ty = .i64, .imm = 15, .expect_reduced = true },
+            .{ .ty = .i64, .imm = 31, .expect_reduced = true },
+            .{ .ty = .i64, .imm = 63, .expect_reduced = true },
+            .{ .ty = .i32, .imm = 31, .expect_reduced = true },
+            .{ .ty = .i32, .imm = 0x7fff_ffff, .expect_reduced = true },
+            .{ .ty = .i64, .imm = 17, .expect_reduced = false },
+            .{ .ty = .i64, .imm = 30, .expect_reduced = false },
+            .{ .ty = .i64, .imm = @bitCast(@as(i64, -31)), .expect_reduced = false },
+        };
+        for (cases) |tc| {
+            var f = Func.init("isel_mul_mersenne", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, tc.ty);
+            const bb0 = try f.addBlock(gpa);
+            const x = try f.addBlockParam(gpa, bb0, tc.ty);
+            const c = try f.addIconst(gpa, bb0, tc.ty, tc.imm);
+            const m = try f.appendInst(gpa, bb0, .mul, tc.ty, .{ .bin = .{ .a = x, .b = c } });
+            _ = try f.addRet(gpa, bb0, &.{m});
+
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var res = try select(gpa, &f, &cfg, .{});
+            defer res.deinit(gpa);
+
+            var n_shl: usize = 0;
+            var n_sub: usize = 0;
+            var n_imul: usize = 0;
+            for (res.vfunc.insts.items) |vi| {
+                const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+                if (xop == .shl_imm) n_shl += 1;
+                if (xop == .sub) n_sub += 1;
+                if (xop == .imul_imm or xop == .imul) n_imul += 1;
+            }
+            if (tc.expect_reduced) {
+                try testing.expectEqual(@as(usize, 1), n_shl);
+                try testing.expectEqual(@as(usize, 1), n_sub);
+                try testing.expectEqual(@as(usize, 0), n_imul);
+            } else {
+                try testing.expectEqual(@as(usize, 1), n_imul);
+            }
+        }
+    }
+
+    // 3. Cross-block multi-use `next = add(pos, 1)` MUST NOT be peeled inside
+    //    `matchMemAddr(ptr_add(base, next))` in a successor block (keeps `pos` dead
+    //    after `next`, allowing in-place `add $1, %pos` coalescing!).
+    {
+        var f = Func.init("isel_cross_block_index_delta_guard", t64);
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const pos = try f.addBlockParam(gpa, bb0, .i64);
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        const next = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = pos, .b = one } });
+        _ = try f.addJmp(gpa, bb0, bb1, &.{});
+
+        const p = try f.appendInst(gpa, bb1, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = next } });
+        const ld = try f.appendInst(gpa, bb1, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const z = try f.appendInst(gpa, bb1, .zext, .i64, .{ .un = .{ .a = ld } });
+        const out = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = z, .b = next } });
+        _ = try f.addRet(gpa, bb1, &.{out});
+
+        const use_counts = try gpa.alloc(u32, f.insts.items.len);
+        defer gpa.free(use_counts);
+        @memset(use_counts, 0);
+        use_counts[next.index()] = 2;
+        use_counts[pos.index()] = 2;
+
+        const addr = @import("isel_match.zig").matchMemAddr(&f, p, 0, use_counts);
+        try testing.expect(addr == .sib);
+        try testing.expectEqual(next, addr.sib.index);
+        try testing.expectEqual(@as(i32, 0), addr.sib.disp);
     }
 }

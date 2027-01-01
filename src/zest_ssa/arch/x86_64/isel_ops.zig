@@ -311,6 +311,7 @@ pub const X86Op = enum(u16) {
     br_if_test_mem_imm, // test([use0 + disp] or [rbp - slot + disp], imm) jz/jnz -> succ[0] else succ[1]
     br_if_test_sib_imm, // test([use0 + use1*scale + disp] or [rbp - slot + use0*scale + disp], imm) jz/jnz -> succ[0] else succ[1]
     br_if_test_imm, // test(use0, use0) jns/js (sign bit) or test(use0, imm) jz/jnz -> succ[0] else succ[1]
+    br_if_test_reg, // test(use0, use1) jz/jnz -> succ[0] else succ[1]
     br_if_bt_imm, // bt $imm8, use0 (bit 32..62 of i64); jc/jnc -> succ[0] else succ[1]
     br_if_bt_reg, // bt use0, use1 (variable bit test of i32/i64); jc/jnc -> succ[0] else succ[1]
     br_if_fcmp, // ucomi(use0, use1) -> succ[0] else succ[1]

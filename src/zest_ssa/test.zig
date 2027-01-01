@@ -22,6 +22,7 @@ const wide_int_phases_test = @import("tests/wide_int_phases_test.zig");
 const x86_64_waves_test = @import("tests/x86_64_waves_test.zig");
 const accuracy_torture_test = @import("tests/accuracy_torture_test.zig");
 const unroll_jam_test = @import("tests/unroll_jam_test.zig");
+const switch_cluster_opt_test = @import("tests/switch_cluster_opt_test.zig");
 
 test {
     testing.refAllDecls(stack_budget);
@@ -40,4 +41,5 @@ test {
     testing.refAllDecls(x86_64_waves_test);
     testing.refAllDecls(accuracy_torture_test);
     testing.refAllDecls(unroll_jam_test);
+    testing.refAllDecls(switch_cluster_opt_test);
 }

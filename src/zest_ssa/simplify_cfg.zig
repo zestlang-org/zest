@@ -111,6 +111,8 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try cfg_range_bitmask.foldRangeCheckBranches(gpa, func, &stats)) round_changed = true;
         if (try cfg_range_bitmask.foldOrChainToBitmaskBranches(gpa, func, &stats)) round_changed = true;
         if (try cfg_range_bitmask.foldTwoTargetBrTableToBitmask(gpa, func, &stats)) round_changed = true;
+        if (try cfg_range_bitmask.foldMultiTargetBrTableToBitmask(gpa, func, &stats)) round_changed = true;
+        if (try cfg_range_bitmask.splitSparseBrTableClusters(gpa, func, &stats)) round_changed = true;
         if (try cfg_range_bitmask.foldValueRangeAndBitmask(gpa, func, &stats)) round_changed = true;
         if (try cfg_dom_fold.subsumeDisjointGuards(gpa, func, &stats)) round_changed = true;
         if (try cfg_tail_ifconv.tailMergeIdenticalReturnBlocks(gpa, func, &stats)) round_changed = true;

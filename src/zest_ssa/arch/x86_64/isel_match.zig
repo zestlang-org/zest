@@ -1090,6 +1090,47 @@ pub fn matchBitTestRegBranch(
     return null;
 }
 
+/// Matched non-destructive register-register bit-test branch (`X86Op.br_if_test_reg`)
+/// for `(lhs & rhs) ==/!= 0` where neither operand is folded as a `test` immediate or `bt`.
+pub const BitTestRegPairBranchMatch = struct {
+    lhs: InstId,
+    rhs: InstId,
+    cond: ICmpCond,
+    byte_size: u8,
+};
+
+/// Matches `icmp(.eq/.ne, bit_and(lhs, rhs), 0)` (single-use GP `bit_and` not claimed by
+/// `gp_alu_fused_mem`) for a single macro-fused `test rhs, lhs; jz/jnz` branch, avoiding
+/// a destructive `and` + copy + `test tmp, tmp` sequence on dynamic masks and 64-bit switch
+/// bitmasks that do not fit in `test`'s 32-bit immediate.
+pub fn matchBitTestRegPairBranch(
+    func: *const Func,
+    ci: *const ir.Inst,
+    use_counts: []const u32,
+    gp_alu_fused_mem: []const InstId,
+) ?BitTestRegPairBranchMatch {
+    if (ci.op != .icmp) return null;
+    if (ci.data.icmp.cond != .eq and ci.data.icmp.cond != .ne) return null;
+    const and_id = blk_zero: {
+        const bi = func.instConst(ci.data.icmp.b);
+        if (bi.op == .iconst and bi.data.imm64 == 0) break :blk_zero ci.data.icmp.a;
+        const ai = func.instConst(ci.data.icmp.a);
+        if (ai.op == .iconst and ai.data.imm64 == 0) break :blk_zero ci.data.icmp.b;
+        return null;
+    };
+    if (use_counts[and_id.index()] != 1) return null;
+    if (gp_alu_fused_mem[and_id.index()] != .none) return null;
+    const and_inst = func.instConst(and_id);
+    if (and_inst.op != .bit_and or and_inst.ty == .i1 or scalarRegClass(and_inst.ty) != .gp) return null;
+    const bs = scalarByteSize(and_inst.ty) orelse return null;
+    return .{
+        .lhs = and_inst.data.bin.a,
+        .rhs = and_inst.data.bin.b,
+        .cond = ci.data.icmp.cond,
+        .byte_size = bs,
+    };
+}
+
 pub const BzhiMatch = struct {
     src: InstId,
     n: InstId,
@@ -1728,6 +1769,9 @@ pub fn forEachEffectiveOperand(
                             visitFn(ctx, btb.src);
                         } else if (matchBtImmBranch(func, ci, fusion.use_counts, fusion.gp_alu_fused_mem)) |btb| {
                             visitFn(ctx, btb.src);
+                        } else if (matchBitTestRegPairBranch(func, ci, fusion.use_counts, fusion.gp_alu_fused_mem)) |btp| {
+                            visitFn(ctx, btp.lhs);
+                            visitFn(ctx, btp.rhs);
                         } else if (matchVptestCmp(func, ci, fusion.use_counts, fusion.opts)) |vp| {
                             visitFn(ctx, vp.vec_id);
                         } else if (matchAsciiVreduceCmp(func, ci, fusion.opts)) |am| {
@@ -2233,8 +2277,22 @@ pub fn matchIndexDelta(func: *const Func, id: InstId) ?struct { index: InstId, d
 /// Leaving `delta_id` unpeeled lets `add/sub` update `base_idx` in-place (`addq $1, %rbx`)
 /// and lets the load index `delta_id` at `disp=0` (`movq (%rdx,%rbx,8)`), avoiding `leaq`
 /// plus a backedge register copy and unconditional `jmp`.
-pub inline fn shouldSkipIndexDeltaPeel(delta_id: InstId, base_idx: InstId, use_counts: []const u32) bool {
-    return use_counts[delta_id.index()] > 1 and use_counts[base_idx.index()] == 1;
+/// Returns true iff peeling `delta_id = add/sub(base_idx, c)` inside a memory address in
+/// `use_block` would extend `base_idx`'s live range without eliminating `delta_id`:
+/// - `use_counts[base_idx] == 1`: `base_idx` is otherwise dead immediately after `delta_id`.
+/// - `delta_inst.block != use_block`: `delta_id` is already computed in a dominating block
+///   with multiple uses, so peeling back to `base_idx` saves zero instructions/latency while
+///   enlarging the SIB encoding with `disp` and resurrecting `base_idx` across blocks
+///   (breaking in-place `add $1, %idx` coalescing in multi-block scanner loops).
+pub inline fn shouldSkipIndexDeltaPeel(
+    func: *const Func,
+    use_block: ir.BlockId,
+    delta_id: InstId,
+    base_idx: InstId,
+    use_counts: []const u32,
+) bool {
+    if (use_counts[delta_id.index()] <= 1) return false;
+    return use_counts[base_idx.index()] == 1 or func.instConst(delta_id).block != use_block;
 }
 
 pub const ScaledShiftMatch = struct { index: InstId, scale: u8, disp: i32 };
@@ -2260,7 +2318,7 @@ pub fn matchScaledShiftOpt(
     const sh_a_fused = if (gp_alu_fused_mem) |fm| fm[sh_a.index()] != .none else false;
     if (!sh_a_fused) {
         if (matchIndexDelta(func, sh_a)) |id_delta| {
-            if (!shouldSkipIndexDeltaPeel(sh_a, id_delta.index, use_counts)) {
+            if (!shouldSkipIndexDeltaPeel(func, off_inst.block, sh_a, id_delta.index, use_counts)) {
                 const scaled_c: i64 = id_delta.delta * @as(i64, scale);
                 const sum64: i64 = base_off64 + scaled_c;
                 if (sum64 >= std.math.minInt(i32) and sum64 <= std.math.maxInt(i32)) {
@@ -2445,7 +2503,7 @@ pub fn matchMemAddrDepth(func: *const Func, ptr_id: InstId, base_off: i32, use_c
             if (matchScaledShift(func, outer.index, outer_disp64, use_counts)) |sc| {
                 return matchSibOrStackSib(func, pa_base, sc.index, sc.scale, sc.disp);
             }
-            if (!shouldSkipIndexDeltaPeel(pa_off, outer.index, use_counts) and
+            if (!shouldSkipIndexDeltaPeel(func, ptr_inst.block, pa_off, outer.index, use_counts) and
                 outer_disp64 >= std.math.minInt(i32) and outer_disp64 <= std.math.maxInt(i32))
             {
                 return matchSibOrStackSib(func, pa_base, outer.index, 1, @intCast(outer_disp64));

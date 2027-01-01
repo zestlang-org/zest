@@ -15875,3 +15875,107 @@ test "zest-o72: sentinel-scan emits vpcmpeqb+vpmovmskb+tzcnt (AVX2) and pcmpeqb+
         try testing.expect(saw_bsf);
     }
 }
+
+test "fnv1a opt: emitMir lowers br_if_test_reg to test rr and JSON 6-target switch to zero jump tables" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const simplify_cfg = @import("../../simplify_cfg.zig");
+    const gpa = testing.allocator;
+
+    // 1. Direct `br_if_test_reg`: `(a & b) != 0` emits `test r64, r64` (`ops == .rr`).
+    {
+        var f = ir.Func.init("emit_br_if_test_reg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bt = try f.addBlock(gpa);
+        const bf = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const m = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = a, .b = b } });
+        const z = try f.addIconst(gpa, bb0, .i64, 0);
+        const c = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m, .b = z } });
+        _ = try f.addBrIf(gpa, bb0, c, bt, &.{}, bf, &.{});
+        const r1 = try f.addIconst(gpa, bt, .i64, 1);
+        _ = try f.addRet(gpa, bt, &.{r1});
+        const r0 = try f.addIconst(gpa, bf, .i64, 0);
+        _ = try f.addRet(gpa, bf, &.{r0});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_test_rr = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops)) |tag, ops| {
+            if (tag == .@"test" and ops == .rr) saw_test_rr = true;
+        }
+        try testing.expect(saw_test_rr);
+    }
+
+    // 2. JSON 6-target sparse switch (`0x22..0x3a` + gap + `0x5b..0x7d`) through
+    //    `simplify_cfg` -> `isel(bmi2)` -> `emitMir`: ZERO jump-table entries, uses
+    //    BMI2 `shlx` + `test imm32` + `test rr`!
+    {
+        var f = ir.Func.init("emit_json_bitmask_clusters", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const b_def = try f.addBlock(gpa);
+        const b_str = try f.addBlock(gpa);
+        const b_open = try f.addBlock(gpa);
+        const b_close = try f.addBlock(gpa);
+        const b_punct = try f.addBlock(gpa);
+        const b_num = try f.addBlock(gpa);
+        const b_lit = try f.addBlock(gpa);
+        const ch = try f.addBlockParam(gpa, bb0, .i8);
+        _ = try f.addBrTable(gpa, bb0, ch, b_def, &.{}, &.{
+            .{ .lo = '"', .hi = '"', .target = b_str, .args = &.{} },
+            .{ .lo = '{', .hi = '{', .target = b_open, .args = &.{} },
+            .{ .lo = '[', .hi = '[', .target = b_open, .args = &.{} },
+            .{ .lo = '}', .hi = '}', .target = b_close, .args = &.{} },
+            .{ .lo = ']', .hi = ']', .target = b_close, .args = &.{} },
+            .{ .lo = ':', .hi = ':', .target = b_punct, .args = &.{} },
+            .{ .lo = ',', .hi = ',', .target = b_punct, .args = &.{} },
+            .{ .lo = '-', .hi = '-', .target = b_num, .args = &.{} },
+            .{ .lo = '0', .hi = '9', .target = b_num, .args = &.{} },
+            .{ .lo = 't', .hi = 't', .target = b_lit, .args = &.{} },
+            .{ .lo = 'f', .hi = 'f', .target = b_lit, .args = &.{} },
+            .{ .lo = 'n', .hi = 'n', .target = b_lit, .args = &.{} },
+        });
+        const targets = [_]ir.BlockId{ b_def, b_str, b_open, b_close, b_punct, b_num, b_lit };
+        for (targets, 0..) |tb, i| {
+            const rv = try f.addIconst(gpa, tb, .i64, i);
+            _ = try f.addRet(gpa, tb, &.{rv});
+        }
+
+        _ = try simplify_cfg.run(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true, .allow_jump_table = true });
+        defer emit_res.mir.deinit(gpa);
+
+        try testing.expectEqual(@as(usize, 0), emit_res.mir.table.len);
+        var saw_shlx = false;
+        var saw_test_rr = false;
+        var saw_test_ri = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (tag == .sh and ops == .rrr and data.rrr.fixes == ._lx) saw_shlx = true;
+            if (tag == .@"test" and ops == .rr) saw_test_rr = true;
+            if (tag == .@"test" and ops == .ri) saw_test_ri = true;
+        }
+        try testing.expect(saw_shlx);
+        try testing.expect(saw_test_rr);
+        try testing.expect(saw_test_ri);
+    }
+}

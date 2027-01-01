@@ -361,7 +361,7 @@ pub fn emitMir(
             const term_iid = blk.insts.items[blk.insts.items.len - 1];
             const term_op: X86Op = @fromBackingInt(@intCast(vfunc.insts.items[term_iid.index()].arch_op));
             const is_single_jcc = switch (term_op) {
-                .br_if, .br_if_icmp, .br_if_icmp_imm, .br_if_icmp_mem, .br_if_icmp_sib, .br_if_icmp_mem_imm, .br_if_icmp_sib_imm, .br_if_cmp_rip_imm, .br_if_icmp_rip, .br_if_test_mem_imm, .br_if_test_sib_imm, .br_if_test_imm, .br_if_bt_imm, .br_if_bt_reg, .br_if_fcmp => true,
+                .br_if, .br_if_icmp, .br_if_icmp_imm, .br_if_icmp_mem, .br_if_icmp_sib, .br_if_icmp_mem_imm, .br_if_icmp_sib_imm, .br_if_cmp_rip_imm, .br_if_icmp_rip, .br_if_test_mem_imm, .br_if_test_sib_imm, .br_if_test_imm, .br_if_test_reg, .br_if_bt_imm, .br_if_bt_reg, .br_if_fcmp => true,
                 else => false,
             };
             if (!is_single_jcc) continue;
@@ -6618,6 +6618,13 @@ const Emitter = struct {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
                 const cc = try self.emitTestImmCond(c, regs[0]);
                 try self.emitCondBranch(bid, cc, next_bid, patches, !hoisted_before);
+            },
+            .br_if_test_reg => {
+                const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);
+                if (hoisted_before) try self.emitHoistedEdits(bid);
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                try self.asmRR(.{ ._, .@"test" }, xtarget.gpReg(regs[0], c.byte_size), xtarget.gpReg(regs[1], c.byte_size));
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches, !hoisted_before);
             },
             .br_if_bt_imm => {
                 const hoisted_before = self.canEmitHoistedBeforeCmp(bid, ops, regs, folded);

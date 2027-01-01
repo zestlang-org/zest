@@ -1291,6 +1291,438 @@ pub fn foldTwoTargetBrTableToBitmask(gpa: Allocator, func: *Func, stats: *Stats)
     return changed;
 }
 
+/// Target group aggregated across non-default `br_table` cases that jump to the exact
+/// same `(target, args)` edge, storing the shifted 64-bit bitmask relative to `min_lo`.
+const SwitchBitmaskGroup = struct {
+    target: BlockId,
+    args: ExtraRange,
+    mask: u64,
+    case_count: u16,
+    value_count: u16,
+    min_lo: u64,
+};
+
+/// Canonicalized non-default `br_table` case entry stored in a flat stack buffer for
+/// zero-allocation sorting and gap/cluster analysis.
+const FlatSwitchCase = struct {
+    lo: u64,
+    hi: u64,
+    target: BlockId,
+    args: ExtraRange,
+};
+
+/// Returns true iff two `br_table` destination edges target the identical block and
+/// pass the exact same SSA value list as block arguments.
+fn switchEdgeEql(func: *const Func, a_bb: BlockId, a_args: ExtraRange, b_bb: BlockId, b_args: ExtraRange) bool {
+    if (a_bb != b_bb or a_args.len != b_args.len) return false;
+    return std.mem.eql(InstId, func.extraInsts(a_args), func.extraInsts(b_args));
+}
+
+/// Appends a `br_if` terminator to `bb` referencing existing `ExtraRange` argument slices
+/// directly (safe across `func.extra` growth because `ExtraRange` stores indices, not pointers).
+fn appendBrIfRanges(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    cond: InstId,
+    then_bb: BlockId,
+    then_args: ExtraRange,
+    else_bb: BlockId,
+    else_args: ExtraRange,
+) Allocator.Error!void {
+    const pl: u32 = @intCast(func.extra.items.len);
+    try func.extra.appendSlice(gpa, &.{
+        @backingInt(then_bb),
+        then_args.start,
+        then_args.len,
+        @backingInt(else_bb),
+        else_args.start,
+        else_args.len,
+    });
+    _ = try func.appendInst(gpa, bb, .br_if, .void, .{ .br_if = .{ .cond = cond, .payload = pl } });
+}
+
+/// Appends a `br_table` terminator to `bb` from pre-validated `FlatSwitchCase` entries
+/// using existing `ExtraRange` argument indices (zero extra arg-list duplication).
+fn appendBrTableFlat(
+    gpa: Allocator,
+    func: *Func,
+    bb: BlockId,
+    val_id: InstId,
+    def_bb: BlockId,
+    def_args: ExtraRange,
+    cases: []const FlatSwitchCase,
+) Allocator.Error!void {
+    const pl: u32 = @intCast(func.extra.items.len);
+    try func.extra.ensureUnusedCapacity(gpa, 4 + cases.len * 7);
+    func.extra.appendSliceAssumeCapacity(&.{
+        @backingInt(def_bb),
+        def_args.start,
+        def_args.len,
+        @intCast(cases.len),
+    });
+    for (cases) |c| {
+        func.extra.appendSliceAssumeCapacity(&.{
+            @truncate(c.lo),
+            @truncate(c.lo >> 32),
+            @truncate(c.hi),
+            @truncate(c.hi >> 32),
+            @backingInt(c.target),
+            c.args.start,
+            c.args.len,
+        });
+    }
+    _ = try func.appendInst(gpa, bb, .br_table, .void, .{ .br_table = .{ .val = val_id, .payload = pl } });
+}
+
+/// Counts distinct `(target, args)` destinations in a flat slice of non-default switch cases.
+/// Returns `max_track + 1` as a saturated sentinel once more than `max_track` distinct targets appear.
+fn countDistinctTargets(func: *const Func, cases: []const FlatSwitchCase, comptime max_track: usize) usize {
+    var seen: [max_track]struct { target: BlockId, args: ExtraRange } = undefined;
+    var count: usize = 0;
+    for (cases) |c| {
+        var found = false;
+        for (seen[0..count]) |s| {
+            if (switchEdgeEql(func, c.target, c.args, s.target, s.args)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (count == max_track) return max_track + 1;
+            seen[count] = .{ .target = c.target, .args = c.args };
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Lowers compact multi-target `br_table` terminators (`2..=3` distinct non-default
+/// `(target, args)` destinations over a `< 64` span with `>= max(4, T + 1)` cases) into a
+/// single unsigned range check plus a shared `bit = 1ULL << ((zext64(val) -% min_lo) & 63)`
+/// and `((bit & mask_i) != 0)` conditional branch chain.
+///
+/// Why: Replaces both indirect jump tables (which incur L1 table loads and indirect BTB
+/// mispredictions on CPUs like Zen 1) and long sequential `cmp`/`je` chains with 0-memory-load
+/// conditional bit-test branches that lower on x86_64 to `lea + cmp/ja + shlx + test/jne`
+/// (with `u32` masks requiring zero registers and 64-bit masks hoisted out of loops by LICM).
+///
+/// Soundness: `(zext64(val) -% min_lo) <=u (max_hi - min_lo)` is exact for all integer widths
+/// `i8..i64` (including `min_lo` near `maxInt(u64)`) because `min_lo + span == max_hi <= maxInt(u64)`
+/// prevents any `val < min_lo` wraparound from landing in `0..=span`. Masking the shift count
+/// with `63` keeps `shl` strictly in-bounds in IR and is stripped for free by x86_64 ISel.
+pub fn foldMultiTargetBrTableToBitmask(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    var changed = false;
+    const orig_num_blocks = func.blocks.items.len;
+
+    for (0..orig_num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const blk = func.blockConst(bb);
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_table) continue;
+
+        const view = func.getBrTable(term.data.br_table.payload);
+        if (view.case_count < 4 or view.case_count > 64) continue;
+        const val_id = term.data.br_table.val;
+        const val_ty = func.instConst(val_id).ty;
+        if (val_ty == .i1) continue;
+        const info = scalarIntMask(val_ty) orelse continue;
+        const def_bb = view.default_bb;
+        const def_args = view.default_args;
+
+        var flat: [64]FlatSwitchCase = undefined;
+        var n_flat: usize = 0;
+        var min_lo: u64 = std.math.maxInt(u64);
+        var max_hi: u64 = 0;
+        var valid = true;
+        for (0..view.case_count) |ci| {
+            const c = view.caseAt(func, @intCast(ci));
+            if (c.lo > c.hi or c.hi > info.mask) {
+                valid = false;
+                break;
+            }
+            if (switchEdgeEql(func, c.target, c.args, def_bb, def_args)) continue;
+            flat[n_flat] = .{ .lo = c.lo, .hi = c.hi, .target = c.target, .args = c.args };
+            n_flat += 1;
+            if (c.lo < min_lo) min_lo = c.lo;
+            if (c.hi > max_hi) max_hi = c.hi;
+        }
+        if (!valid or n_flat < 4) continue;
+
+        // Sort and coalesce adjacent same-target intervals (`prev.hi + 1 == cur.lo`) so
+        // contiguous runs like `0, 1, 2, 3, 4, 5 => A; 6 => B` count as 2 ranges rather
+        // than 7 fragmented cases (a 2-range switch is already faster as 2 compares).
+        std.mem.sort(FlatSwitchCase, flat[0..n_flat], {}, struct {
+            fn lessThan(_: void, a: FlatSwitchCase, b: FlatSwitchCase) bool {
+                return a.lo < b.lo;
+            }
+        }.lessThan);
+        var n_merged: usize = 0;
+        for (flat[0..n_flat]) |c| {
+            if (n_merged > 0) {
+                const prev = &flat[n_merged - 1];
+                if (c.lo <= prev.hi) {
+                    valid = false;
+                    break;
+                }
+                if (prev.hi + 1 == c.lo and switchEdgeEql(func, prev.target, prev.args, c.target, c.args)) {
+                    prev.hi = c.hi;
+                    continue;
+                }
+            }
+            flat[n_merged] = c;
+            n_merged += 1;
+        }
+        if (!valid or n_merged < 4) continue;
+
+        const span = max_hi - min_lo;
+        if (span >= 64) continue;
+
+        // Aggregate coalesced intervals by distinct `(target, args)` into up to 3 bitmask groups.
+        var groups: [3]SwitchBitmaskGroup = undefined;
+        var n_groups: usize = 0;
+        var union_mask: u64 = 0;
+        var ok_groups = true;
+        for (flat[0..n_merged]) |c| {
+            const lo_bit: u6 = @intCast(c.lo - min_lo);
+            const width: u7 = @intCast(c.hi - c.lo + 1);
+            const seg_mask: u64 = if (width == 64)
+                std.math.maxInt(u64)
+            else
+                ((@as(u64, 1) << @intCast(width)) - 1) << lo_bit;
+            // Belt-and-suspenders: reject overlapping case ranges rather than miscompiling.
+            if ((union_mask & seg_mask) != 0) {
+                ok_groups = false;
+                break;
+            }
+            union_mask |= seg_mask;
+
+            var found_idx: ?usize = null;
+            for (groups[0..n_groups], 0..) |g, gi| {
+                if (switchEdgeEql(func, c.target, c.args, g.target, g.args)) {
+                    found_idx = gi;
+                    break;
+                }
+            }
+            if (found_idx) |gi| {
+                groups[gi].mask |= seg_mask;
+                groups[gi].case_count += 1;
+                groups[gi].value_count +|= @intCast(width);
+                if (c.lo < groups[gi].min_lo) groups[gi].min_lo = c.lo;
+            } else {
+                if (n_groups >= 3) {
+                    ok_groups = false;
+                    break;
+                }
+                groups[n_groups] = .{
+                    .target = c.target,
+                    .args = c.args,
+                    .mask = seg_mask,
+                    .case_count = 1,
+                    .value_count = @intCast(width),
+                    .min_lo = c.lo,
+                };
+                n_groups += 1;
+            }
+        }
+        if (!ok_groups or n_groups < 2 or n_merged < @max(@as(usize, 4), n_groups + 1)) continue;
+
+        const all_ones: u64 = if (span == 63) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(span + 1)) - 1;
+        const all_covered = (union_mask & all_ones) == all_ones;
+
+        // Deterministic dispatch ordering:
+        // 1. `u32` masks first (emit zero-register `testl $imm32, r32` on x86_64, AND place
+        //    any 64-bit mask last so `all_covered` elides it completely!).
+        // 2. Higher covered value count first, then higher case count, then lower `min_lo`.
+        std.mem.sort(SwitchBitmaskGroup, groups[0..n_groups], {}, struct {
+            fn lessThan(_: void, a: SwitchBitmaskGroup, b: SwitchBitmaskGroup) bool {
+                const a_u32 = (a.mask >> 32) == 0;
+                const b_u32 = (b.mask >> 32) == 0;
+                if (a_u32 != b_u32) return a_u32;
+                if (a.value_count != b.value_count) return a.value_count > b.value_count;
+                if (a.case_count != b.case_count) return a.case_count > b.case_count;
+                return a.min_lo < b.min_lo;
+            }
+        }.lessThan);
+
+        // Detach old `br_table` and emit single unsigned range guard in `bb`.
+        _ = func.blockPtr(bb).insts.pop();
+        func.instPtr(tid).block = .none;
+
+        const x64 = if (val_ty == .i64)
+            val_id
+        else
+            try func.appendInst(gpa, bb, .zext, .i64, .{ .un = .{ .a = val_id } });
+        const d = if (min_lo == 0) x64 else blk_d: {
+            const c_min = try func.addIconst(gpa, bb, .i64, min_lo);
+            break :blk_d try func.appendInst(gpa, bb, .sub, .i64, .{ .bin = .{ .a = x64, .b = c_min } });
+        };
+        const c_span = try func.addIconst(gpa, bb, .i64, span);
+        const in_range = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = d, .b = c_span } });
+
+        const bb_disp = try func.addBlock(gpa);
+        try appendBrIfRanges(gpa, func, bb, in_range, bb_disp, .{}, def_bb, def_args);
+
+        // Inside `bb_disp`, `0 <= d <= span <= 63` holds unconditionally.
+        const c_63 = try func.addIconst(gpa, bb_disp, .i64, 63);
+        const d_safe = try func.appendInst(gpa, bb_disp, .bit_and, .i64, .{ .bin = .{ .a = d, .b = c_63 } });
+        const c_one = try func.addIconst(gpa, bb_disp, .i64, 1);
+        const bit = try func.appendInst(gpa, bb_disp, .shl, .i64, .{ .bin = .{ .a = c_one, .b = d_safe } });
+
+        const num_tests: usize = if (all_covered) n_groups - 1 else n_groups;
+        var cur_bb = bb_disp;
+        for (0..num_tests) |gi| {
+            const g = groups[gi];
+            const c_mask = try func.addIconst(gpa, cur_bb, .i64, g.mask);
+            const masked = try func.appendInst(gpa, cur_bb, .bit_and, .i64, .{ .bin = .{ .a = bit, .b = c_mask } });
+            const c_zero = try func.addIconst(gpa, cur_bb, .i64, 0);
+            const hit = try func.appendInst(gpa, cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = masked, .b = c_zero } });
+
+            const is_last_test = (gi + 1 == num_tests);
+            if (is_last_test) {
+                if (all_covered) {
+                    const last_g = groups[n_groups - 1];
+                    try appendBrIfRanges(gpa, func, cur_bb, hit, g.target, g.args, last_g.target, last_g.args);
+                } else {
+                    try appendBrIfRanges(gpa, func, cur_bb, hit, g.target, g.args, def_bb, def_args);
+                }
+            } else {
+                const next_bb = try func.addBlock(gpa);
+                try appendBrIfRanges(gpa, func, cur_bb, hit, g.target, g.args, next_bb, .{});
+                cur_bb = next_bb;
+            }
+        }
+
+        stats.branches_folded += 1;
+        changed = true;
+    }
+    return changed;
+}
+
+/// Splits sparse `br_table` terminators at a large contiguous default-only gap into a
+/// two-way `br_if (val <=u pivot), bb_lo, bb_hi` decision node so subsequent rounds of
+/// `foldTwoTargetBrTableToBitmask` / `foldMultiTargetBrTableToBitmask` (or compact dense
+/// jump tables) can lower each cluster independently without a single oversized indirect
+/// jump table spanning empty chasms.
+///
+/// Trigger conditions (conservative so dense switches like bytecode VMs stay one jump table):
+/// 1. **Bit-test cluster decomposition:** `gap >= 8`, both halves satisfy `span < 64` and
+///    `<= 3` distinct non-default targets, and the unsplit switch has `total_span >= 64` or
+///    `>= 4` distinct targets (e.g. JSON token switches spanning `0x22..0x3a` + `0x5b..0x7d`).
+/// 2. **Large dead-hole split:** `gap >= 32`, `total_span >= 64`, `gap * 3 >= total_span`
+///    (at least one-third of the table is a single empty gap), both halves have `>= 2` cases,
+///    and splitting yields bit-testable or compact `< 512`-span sub-tables.
+pub fn splitSparseBrTableClusters(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    var changed = false;
+    const orig_num_blocks = func.blocks.items.len;
+
+    for (0..orig_num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const blk = func.blockConst(bb);
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_table) continue;
+
+        const view = func.getBrTable(term.data.br_table.payload);
+        if (view.case_count < 4 or view.case_count > 256) continue;
+        const val_id = term.data.br_table.val;
+        const val_ty = func.instConst(val_id).ty;
+        if (val_ty == .i1) continue;
+        const info = scalarIntMask(val_ty) orelse continue;
+        const def_bb = view.default_bb;
+        const def_args = view.default_args;
+
+        var sorted: [256]FlatSwitchCase = undefined;
+        var n: usize = 0;
+        var valid = true;
+        for (0..view.case_count) |ci| {
+            const c = view.caseAt(func, @intCast(ci));
+            if (c.lo > c.hi or c.hi > info.mask) {
+                valid = false;
+                break;
+            }
+            if (switchEdgeEql(func, c.target, c.args, def_bb, def_args)) continue;
+            sorted[n] = .{ .lo = c.lo, .hi = c.hi, .target = c.target, .args = c.args };
+            n += 1;
+        }
+        if (!valid or n < 4) continue;
+
+        std.mem.sort(FlatSwitchCase, sorted[0..n], {}, struct {
+            fn lessThan(_: void, a: FlatSwitchCase, b: FlatSwitchCase) bool {
+                return a.lo < b.lo;
+            }
+        }.lessThan);
+        for (1..n) |i| {
+            if (sorted[i].lo <= sorted[i - 1].hi) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) continue;
+
+        const total_span = sorted[n - 1].hi - sorted[0].lo;
+        const total_targets = countDistinctTargets(func, sorted[0..n], 4);
+        // Compact `<= 3`-target `< 64`-span switches are already handled without splitting.
+        if (total_span < 64 and total_targets <= 3) continue;
+
+        var best_split: ?usize = null;
+        var best_is_bitmask_pair = false;
+        var best_gap: u64 = 0;
+
+        for (1..n) |i| {
+            const gap = sorted[i].lo - sorted[i - 1].hi - 1;
+            if (gap < 8) continue;
+
+            const span_l = sorted[i - 1].hi - sorted[0].lo;
+            const span_r = sorted[n - 1].hi - sorted[i].lo;
+            const t_l = countDistinctTargets(func, sorted[0..i], 3);
+            const t_r = countDistinctTargets(func, sorted[i..n], 3);
+            const left_bm = span_l < 64 and t_l <= 3;
+            const right_bm = span_r < 64 and t_r <= 3;
+
+            const cond1 = left_bm and right_bm and (total_span >= 64 or total_targets >= 4);
+            const cond2 = gap >= 32 and total_span >= 64 and gap *| 3 >= total_span and
+                i >= 2 and (n - i) >= 2 and (left_bm or right_bm or (span_l < 512 and span_r < 512));
+            if (!cond1 and !cond2) continue;
+
+            const better = if (best_split == null)
+                true
+            else if (cond1 != best_is_bitmask_pair)
+                cond1
+            else
+                gap > best_gap;
+
+            if (better) {
+                best_split = i;
+                best_is_bitmask_pair = cond1;
+                best_gap = gap;
+            }
+        }
+
+        const split_idx = best_split orelse continue;
+        const pivot = sorted[split_idx - 1].hi;
+        assert(pivot <= info.mask);
+
+        const bb_lo = try func.addBlock(gpa);
+        const bb_hi = try func.addBlock(gpa);
+
+        _ = func.blockPtr(bb).insts.pop();
+        func.instPtr(tid).block = .none;
+
+        const c_pivot = try func.addIconst(gpa, bb, val_ty, pivot);
+        const is_lo = try func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = val_id, .b = c_pivot } });
+        try appendBrIfRanges(gpa, func, bb, is_lo, bb_lo, .{}, bb_hi, .{});
+
+        try appendBrTableFlat(gpa, func, bb_lo, val_id, def_bb, def_args, sorted[0..split_idx]);
+        try appendBrTableFlat(gpa, func, bb_hi, val_id, def_bb, def_args, sorted[split_idx..n]);
+
+        stats.branches_folded += 1;
+        changed = true;
+    }
+    return changed;
+}
+
 /// Collects constant equality/range leaves of a `.i1` `bit_or` tree on the same `(base, ty)`.
 fn collectBitOrConstRanges(
     func: *const Func,

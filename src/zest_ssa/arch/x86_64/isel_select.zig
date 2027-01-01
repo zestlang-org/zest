@@ -57,6 +57,7 @@ const matchBextr = isel_match.matchBextr;
 const matchBitMod = isel_match.matchBitMod;
 const matchBitTestBranch = isel_match.matchBitTestBranch;
 const matchBitTestRegBranch = isel_match.matchBitTestRegBranch;
+const matchBitTestRegPairBranch = isel_match.matchBitTestRegPairBranch;
 const matchBitmaskBranch = isel_match.matchBitmaskBranch;
 const matchBmi1Bls = isel_match.matchBmi1Bls;
 const matchBrIfMemImmCandidate = isel_match.matchBrIfMemImmCandidate;
@@ -1679,6 +1680,9 @@ pub fn select(
                                     try dh.mark(btb.src);
                                 } else if (matchBtImmBranch(func, ci, use_counts, gp_alu_fused_mem)) |btb| {
                                     try dh.mark(btb.src);
+                                } else if (matchBitTestRegPairBranch(func, ci, use_counts, gp_alu_fused_mem)) |btp| {
+                                    try dh.mark(btp.lhs);
+                                    try dh.mark(btp.rhs);
                                 } else if (matchVptestCmp(func, ci, use_counts, opts)) |vp| {
                                     try dh.mark(vp.vec_id);
                                 } else if (matchAsciiVreduceCmp(func, ci, opts)) |am| {
@@ -2249,6 +2253,7 @@ fn x86InstRequiresLow16Fp(out: *const IselResult, vi: *const mach.VInst, opts: I
         .br_if_test_mem_imm,
         .br_if_test_sib_imm,
         .br_if_test_imm,
+        .br_if_test_reg,
         .br_if_bt_imm,
         .br_if_bt_reg,
         .br_if_bt,

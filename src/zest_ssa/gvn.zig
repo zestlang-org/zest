@@ -438,6 +438,7 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
         .replace = &replace,
         .removed = &removed,
         .subsumed_loads = &subsumed_loads,
+        .cfg = cfg,
         .gvn_map = &gvn_map,
         .undo_log = &undo_log,
         .hoisted_consts = &hoisted_consts,
@@ -918,6 +919,7 @@ const MemEntry = struct {
 const GvnCtx = struct {
     gpa: Allocator,
     func: *Func,
+    cfg: *const Cfg,
     replace: *std.ArrayListUnmanaged(InstId),
     removed: *std.ArrayListUnmanaged(bool),
     subsumed_loads: *std.ArrayListUnmanaged(bool),
@@ -1249,10 +1251,10 @@ const GvnCtx = struct {
                             (b_i.data.imm64 -% a_rhs.data.imm64) & mask;
                         if (c_sum == 0) return base;
                         // Preserve `add(p_next, c2)` when `p_next = add(p, c1)` is `p`'s own
-                        // loop-backedge increment in `bb`: folding back to `add(p, c1 + c2)`
-                        // extends `p`'s live range past `p_next`, preventing in-place `addq $c1, %p`
-                        // coalescing and breaking `cmp; jbe` macro-fusion on the hot latch.
-                        if (isBlockParamBackedgeStep(self.func, bb, a_id, base)) return null;
+                        // loop-backedge increment (in either a single-block or multi-block loop):
+                        // folding back to `add(p, c1 + c2)` extends `p`'s live range past `p_next`,
+                        // preventing in-place `addq $c1, %p` coalescing on the hot loop path.
+                        if (isBlockParamBackedgeStep(self.func, self.cfg, bb, a_id, base)) return null;
                         const sum_c = try self.getOrCreateHoistedIconst(inst.ty, c_sum);
                         const m = self.func.instPtr(iid);
                         m.data = .{ .bin = .{ .a = base, .b = sum_c } };
@@ -1386,7 +1388,7 @@ const GvnCtx = struct {
                         const x_id = a_i.data.bin.a;
                         const c_sum = (a_rhs.data.imm64 +% b_i.data.imm64) & mask;
                         if (c_sum == 0) return x_id;
-                        if (isBlockParamBackedgeStep(self.func, bb, a_id, x_id)) return null;
+                        if (isBlockParamBackedgeStep(self.func, self.cfg, bb, a_id, x_id)) return null;
                         const sum_c = try self.getOrCreateHoistedIconst(ty, c_sum);
                         const m = self.func.instPtr(iid);
                         m.data = .{ .bin = .{ .a = x_id, .b = sum_c } };
@@ -4303,35 +4305,48 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
 
 /// Returns true iff `param_id` is a `block_param` of `bb` and `bb`'s terminator passes
 /// `step_id` back into `param_id`'s slot on a self-backedge to `bb`.
-fn isBlockParamBackedgeStep(func: *const Func, bb: BlockId, step_id: InstId, param_id: InstId) bool {
+/// Returns true iff `param_id` is a `block_param` of a loop header `hdr_bb` dominating `bb`
+/// and `step_id` is passed for `param_id` along any backedge into `hdr_bb` (from a latch
+/// block dominated by `hdr_bb`).
+///
+/// Why: Rewriting `add(step_id, c2)` to `add(param_id, c1 + c2)` in `bb` (e.g. an escape arm
+/// inside a multi-block string scanner) keeps `param_id` live past `step_id`, destroying
+/// in-place `add $c1, %reg` coalescing on the hot loop path.
+fn isBlockParamBackedgeStep(func: *const Func, cfg: *const Cfg, bb: BlockId, step_id: InstId, param_id: InstId) bool {
     const p_inst = func.instConst(param_id);
-    if (p_inst.op != .block_param or p_inst.block != bb) return false;
-    const blk = func.blockConst(bb);
+    if (p_inst.op != .block_param) return false;
+    const hdr_bb = p_inst.block;
+    if (hdr_bb == .none or !cfg.dominates(hdr_bb, bb)) return false;
+    const hdr_blk = func.blockConst(hdr_bb);
     const param_idx: usize = blk_find: {
-        for (blk.params.items, 0..) |pid, pi| {
+        for (hdr_blk.params.items, 0..) |pid, pi| {
             if (pid == param_id) break :blk_find pi;
         }
         return false;
     };
-    const term_id = blk.terminator() orelse return false;
-    const term = func.instConst(term_id);
-    switch (term.op) {
-        .jmp => if (term.data.jmp.target == bb) {
-            const args = func.extraInsts(term.data.jmp.args);
-            if (param_idx < args.len and args[param_idx] == step_id) return true;
-        },
-        .br_if => {
-            const br = func.getBrIf(term.data.br_if.payload);
-            if (br.then_bb == bb) {
-                const args = func.extraInsts(br.then_args);
+    for (cfg.preds(hdr_bb)) |pred_bb| {
+        if (!cfg.dominates(hdr_bb, pred_bb)) continue;
+        const pred_blk = func.blockConst(pred_bb);
+        const term_id = pred_blk.terminator() orelse continue;
+        const term = func.instConst(term_id);
+        switch (term.op) {
+            .jmp => if (term.data.jmp.target == hdr_bb) {
+                const args = func.extraInsts(term.data.jmp.args);
                 if (param_idx < args.len and args[param_idx] == step_id) return true;
-            }
-            if (br.else_bb == bb) {
-                const args = func.extraInsts(br.else_args);
-                if (param_idx < args.len and args[param_idx] == step_id) return true;
-            }
-        },
-        else => {},
+            },
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                if (br.then_bb == hdr_bb) {
+                    const args = func.extraInsts(br.then_args);
+                    if (param_idx < args.len and args[param_idx] == step_id) return true;
+                }
+                if (br.else_bb == hdr_bb) {
+                    const args = func.extraInsts(br.else_args);
+                    if (param_idx < args.len and args[param_idx] == step_id) return true;
+                }
+            },
+            else => {},
+        }
     }
     return false;
 }
