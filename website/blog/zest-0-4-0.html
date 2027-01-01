@@ -50,10 +50,10 @@
 
     <h2>What Is Zest?</h2>
     <p>
-      Zest is a systems programming language built on Zig (<code>0.17.1</code>) that adds opt-in compile-time memory safety without a garbage collector or lifetime annotations. You write safe code in <code>.zest</code> files (or enable <code>-fzest</code> per module), while existing <code>.zig</code> files and C interop keep compiling unchanged behind a strict per-file boundary.
+      Zest is a systems programming language built on Zig (<code>0.17.1</code>) that adds opt-in compile-time memory safety without a garbage collector or lifetime annotations. You write safe code in <code>.zest</code> files (or enable <code>-fzest</code> per module), while existing <code>.zig</code> files and C interop keep compiling unchanged behind a strict per-file boundary. It ships as a single binary with its own self-hosted native optimising backend (<code>ZestSSA</code>) and structured async I/O (<code>io_uring</code>, <code>IOCP</code>, and <code>kqueue</code>).
     </p>
     <p>
-      It ships as a single binary with its own self-hosted native optimising backend (<code>ZestSSA</code>), Go-style structural interfaces, structured async I/O (<code>io_uring</code>, <code>IOCP</code>, <code>kqueue</code>, plus in-memory <code>SimIo</code> fault injection), and built-in tooling (<code>fmt</code>, <code>vet</code>, <code>lsp</code>, <code>dap</code>, <code>pprof</code>, <code>nm</code>, <code>objdump</code>).
+      It is also designed from the ground up for both human developers and AI coding agents, with tooling built for both. Fast compiles, compile-time memory and concurrency checks, concrete diagnostic fixes (<code>zest check</code>, <code>zest explain</code>, <code>zest vet</code>), and deterministic in-memory fault injection (<code>SimIo</code>) give agents tight, verifiable feedback loops. For day-to-day human work, the same binary ships Go-style structural interfaces, <code>zest fmt</code>, <code>zest lsp</code>, native debugging (<code>zest dap</code>), and cross-platform profiling (<code>zest tool pprof</code>, <code>nm</code>, <code>objdump</code>).
     </p>
 
     <h2>The 0.4.0 Benchmarks</h2>
