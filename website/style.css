@@ -26,6 +26,7 @@ html[data-theme="light"] {
   --surface: #e5e9f0;
   --surface-raised: #f4f6fa;
   --code-bg: #e5e9f0;
+  --inline-code-bg: rgba(76, 86, 106, 0.1);
   --text: #2e3440;
   --text-muted: #4c566a;
   --border: #d8dee9;
@@ -66,6 +67,7 @@ html[data-theme="light"] {
     --surface: #3b4252;
     --surface-raised: #434c5e;
     --code-bg: #292e39;
+    --inline-code-bg: rgba(76, 86, 106, 0.32);
     --text: #d8dee9;
     --text-muted: #a5b1c4;
     --border: #434c5e;
@@ -101,6 +103,7 @@ html[data-theme="dark"] {
   --surface: #3b4252;
   --surface-raised: #434c5e;
   --code-bg: #292e39;
+  --inline-code-bg: rgba(76, 86, 106, 0.32);
   --text: #d8dee9;
   --text-muted: #a5b1c4;
   --border: #434c5e;
@@ -467,11 +470,10 @@ samp {
 
 code {
   font-size: 0.88em;
-  background: var(--code-bg);
+  background: var(--inline-code-bg);
   color: var(--text);
-  padding: 0.08em 0.32em;
+  padding: 0.1em 0.34em;
   border-radius: 3px;
-  border: 1px solid var(--border);
 }
 
 pre {
