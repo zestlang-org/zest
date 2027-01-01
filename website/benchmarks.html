@@ -934,8 +934,8 @@
       <div class="disclosure-body">
         <ul>
           <li><strong>Single-file clean compile speed:</strong> <code>gcc</code>, <code>rustc</code> (without <code>tokio</code>), and <code>go</code> still compile small single-file programs 4&times;&ndash;8&times; faster than Zest.</li>
-          <li><strong>Select CLBG &amp; allocation kernels:</strong> <code>gcc -O3</code> beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;).</li>
-          <li><strong>In-process task fanout &amp; contended mutexes:</strong> Go leads on <code>fanout_fanin</code> (1.20&times;) and <code>mutex_cancel_race</code> (1.40&times;); Rust <code>tokio</code> also leads on <code>mutex_cancel_race</code> (1.16&times;).</li>
+          <li><strong>Select CLBG &amp; allocation kernels:</strong> <code>gcc -O3</code> beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/blood_comparison">sources</a>).</li>
+          <li><strong>In-process task fanout &amp; contended mutexes:</strong> Go leads on <code>fanout_fanin</code> (1.20&times;) and <code>mutex_cancel_race</code> (1.40&times;); Rust <code>tokio</code> also leads on <code>mutex_cancel_race</code> (1.16&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/async_bench">sources</a>).</li>
           <li><strong>Switch-heavy state machines &amp; ARM64 float-struct returns:</strong> Large switch-driven loops, like Zig&rsquo;s own source tokeniser, still run about 7.4% slower than LLVM, and returning a 3- or 4-element float or vector struct by value on ARM64 still falls back to Zig&rsquo;s unoptimised code generator.</li>
         </ul>
       </div>

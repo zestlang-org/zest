@@ -58,7 +58,7 @@
 
     <h2>The 0.4.0 Benchmarks</h2>
     <p>
-      Wall-clock numbers vary with hardware and compiler versions, so the summary below leads with relative ratios from a single interleaved run (1 warmup + 5 timed medians, <code>-mcpu=native</code>) on an AMD Ryzen 7 1700X running Linux <code>x86_64</code>. Full raw timings and reproduction commands live on the <a href="../benchmarks.html">Benchmarks</a> page.
+      Wall-clock numbers vary with hardware and compiler versions, so the summary below leads with relative ratios from a single interleaved run (1 warmup + 5 timed medians, <code>-mcpu=native</code>) on an AMD Ryzen 7 1700X running Linux <code>x86_64</code>. Full raw timings and reproduction commands live on the <a href="../benchmarks.html">Benchmarks</a> page, and all benchmark sources are in <a href="https://github.com/zestlang-org/zest/tree/main/benchmarks"><code>benchmarks/</code></a>.
     </p>
 
     <div class="table-wrap">
@@ -176,7 +176,7 @@
     </p>
     <ul>
       <li><strong>Tiny single-file compiles:</strong> <code>gcc</code>, <code>rustc</code> (without <code>tokio</code>), and <code>go</code> still compile small single-file programs 4&times;&ndash;8&times; faster than Zest.</li>
-      <li><strong>Select CLBG &amp; concurrency workloads:</strong> <code>gcc -O3</code> still beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;), and Go leads on in-process task fanout (1.20&times;) and contended mutexes (1.40&times;).</li>
+      <li><strong>Select CLBG &amp; concurrency workloads:</strong> <code>gcc -O3</code> still beats Zest on <code>nbody</code> (1.43&times;) and <code>binarytrees</code> (1.57&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/blood_comparison">CLBG sources</a>), and Go leads on in-process task fanout (1.20&times;) and contended mutexes (1.40&times;) (<a href="https://github.com/zestlang-org/zest/tree/main/benchmarks/async_bench">async benchmark sources</a>).</li>
       <li><strong>ARM64 float-struct returns:</strong> Returning a 3- or 4-element float or vector struct by value on ARM64 still falls back to Zig&rsquo;s unoptimised code generator.</li>
     </ul>
 
