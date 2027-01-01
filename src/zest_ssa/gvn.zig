@@ -4303,8 +4303,6 @@ fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats
     }
 }
 
-/// Returns true iff `param_id` is a `block_param` of `bb` and `bb`'s terminator passes
-/// `step_id` back into `param_id`'s slot on a self-backedge to `bb`.
 /// Returns true iff `param_id` is a `block_param` of a loop header `hdr_bb` dominating `bb`
 /// and `step_id` is passed for `param_id` along any backedge into `hdr_bb` (from a latch
 /// block dominated by `hdr_bb`).

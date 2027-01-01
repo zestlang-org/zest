@@ -15882,40 +15882,49 @@ test "fnv1a opt: emitMir lowers br_if_test_reg to test rr and JSON 6-target swit
     const simplify_cfg = @import("../../simplify_cfg.zig");
     const gpa = testing.allocator;
 
-    // 1. Direct `br_if_test_reg`: `(a & b) != 0` emits `test r64, r64` (`ops == .rr`).
+    // 1. Direct `br_if_test_reg`: `(a & b) ==/!= 0` emits `test r, r` (`ops == .rr`)
+    //    across `.i8`/`.i16`/`.i32`/`.i64` widths and both `.eq`/`.ne`.
     {
-        var f = ir.Func.init("emit_br_if_test_reg", .{ .ptr_bits = 64, .endian = .little });
-        defer f.deinit(gpa);
-        try f.addRetType(gpa, .i64);
-        const bb0 = try f.addBlock(gpa);
-        const bt = try f.addBlock(gpa);
-        const bf = try f.addBlock(gpa);
-        const a = try f.addBlockParam(gpa, bb0, .i64);
-        const b = try f.addBlockParam(gpa, bb0, .i64);
-        const m = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = a, .b = b } });
-        const z = try f.addIconst(gpa, bb0, .i64, 0);
-        const c = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m, .b = z } });
-        _ = try f.addBrIf(gpa, bb0, c, bt, &.{}, bf, &.{});
-        const r1 = try f.addIconst(gpa, bt, .i64, 1);
-        _ = try f.addRet(gpa, bt, &.{r1});
-        const r0 = try f.addIconst(gpa, bf, .i64, 0);
-        _ = try f.addRet(gpa, bf, &.{r0});
+        const emit_cases = [_]struct { ty: ir.ScalarType, cond: ir.ICmpCond }{
+            .{ .ty = .i8, .cond = .eq },
+            .{ .ty = .i16, .cond = .ne },
+            .{ .ty = .i32, .cond = .eq },
+            .{ .ty = .i64, .cond = .ne },
+        };
+        for (emit_cases) |ec| {
+            var f = ir.Func.init("emit_br_if_test_reg", .{ .ptr_bits = 64, .endian = .little });
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const bt = try f.addBlock(gpa);
+            const bf = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb0, ec.ty);
+            const b = try f.addBlockParam(gpa, bb0, ec.ty);
+            const m = try f.appendInst(gpa, bb0, .bit_and, ec.ty, .{ .bin = .{ .a = a, .b = b } });
+            const z = try f.addIconst(gpa, bb0, ec.ty, 0);
+            const c = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = ec.cond, .a = m, .b = z } });
+            _ = try f.addBrIf(gpa, bb0, c, bt, &.{}, bf, &.{});
+            const r1 = try f.addIconst(gpa, bt, .i64, 1);
+            _ = try f.addRet(gpa, bt, &.{r1});
+            const r0 = try f.addIconst(gpa, bf, .i64, 0);
+            _ = try f.addRet(gpa, bf, &.{r0});
 
-        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
-        defer cfg.deinit(gpa);
-        var isel_res = try isel.select(gpa, &f, &cfg, .{});
-        defer isel_res.deinit(gpa);
-        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
-        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
-        defer alloc.deinit(gpa);
-        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
-        defer emit_res.mir.deinit(gpa);
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var isel_res = try isel.select(gpa, &f, &cfg, .{});
+            defer isel_res.deinit(gpa);
+            _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+            var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+            defer alloc.deinit(gpa);
+            var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, .{ .strip = true });
+            defer emit_res.mir.deinit(gpa);
 
-        var saw_test_rr = false;
-        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops)) |tag, ops| {
-            if (tag == .@"test" and ops == .rr) saw_test_rr = true;
+            var saw_test_rr = false;
+            for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops)) |tag, ops| {
+                if (tag == .@"test" and ops == .rr) saw_test_rr = true;
+            }
+            try testing.expect(saw_test_rr);
         }
-        try testing.expect(saw_test_rr);
     }
 
     // 2. JSON 6-target sparse switch (`0x22..0x3a` + gap + `0x5b..0x7d`) through

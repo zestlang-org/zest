@@ -1318,8 +1318,27 @@ fn switchEdgeEql(func: *const Func, a_bb: BlockId, a_args: ExtraRange, b_bb: Blo
     return std.mem.eql(InstId, func.extraInsts(a_args), func.extraInsts(b_args));
 }
 
-/// Appends a `br_if` terminator to `bb` referencing existing `ExtraRange` argument slices
-/// directly (safe across `func.extra` growth because `ExtraRange` stores indices, not pointers).
+/// Clones an existing `ExtraRange` slice in `func.extra` into a freshly appended disjoint
+/// range, reserving capacity up front so slicing `func.extra.items` cannot be invalidated
+/// by reallocation.
+///
+/// Why: `Func.remapOperands` mutates `extraInstsMut(range)` in place per instruction.
+/// Sharing a single non-empty `ExtraRange` across two live terminators (such as two
+/// split `br_table` halves or a range guard + bitmask test sharing `def_args`) causes
+/// dominator-scoped rewrites like `propagateDominatedEqualities` on one terminator to
+/// silently corrupt the other terminator's edge arguments!
+fn cloneExtraRange(gpa: Allocator, func: *Func, range: ExtraRange) Allocator.Error!ExtraRange {
+    if (range.len == 0) return .empty;
+    try func.extra.ensureUnusedCapacity(gpa, range.len);
+    const new_start: u32 = @intCast(func.extra.items.len);
+    const src = func.extra.items[range.start..][0..range.len];
+    func.extra.appendSliceAssumeCapacity(src);
+    return .{ .start = new_start, .len = range.len };
+}
+
+/// Appends a `br_if` terminator to `bb` with freshly cloned, disjoint `ExtraRange` edge
+/// argument lists (mandatory so in-place `Func.remapOperands` on one branch edge can never
+/// alias or corrupt another live terminator's edge arguments).
 fn appendBrIfRanges(
     gpa: Allocator,
     func: *Func,
@@ -1330,20 +1349,24 @@ fn appendBrIfRanges(
     else_bb: BlockId,
     else_args: ExtraRange,
 ) Allocator.Error!void {
+    const cloned_then = try cloneExtraRange(gpa, func, then_args);
+    const cloned_else = try cloneExtraRange(gpa, func, else_args);
     const pl: u32 = @intCast(func.extra.items.len);
     try func.extra.appendSlice(gpa, &.{
         @backingInt(then_bb),
-        then_args.start,
-        then_args.len,
+        cloned_then.start,
+        cloned_then.len,
         @backingInt(else_bb),
-        else_args.start,
-        else_args.len,
+        cloned_else.start,
+        cloned_else.len,
     });
     _ = try func.appendInst(gpa, bb, .br_if, .void, .{ .br_if = .{ .cond = cond, .payload = pl } });
 }
 
-/// Appends a `br_table` terminator to `bb` from pre-validated `FlatSwitchCase` entries
-/// using existing `ExtraRange` argument indices (zero extra arg-list duplication).
+/// Appends a `br_table` terminator to `bb` from pre-validated `FlatSwitchCase` entries,
+/// cloning `def_args` and every case's `args` into disjoint `ExtraRange`s before writing
+/// the contiguous `4 + cases.len * 7`-word payload (mandatory so in-place
+/// `Func.remapOperands` on one split switch half can never alias the sibling half).
 fn appendBrTableFlat(
     gpa: Allocator,
     func: *Func,
@@ -1353,23 +1376,30 @@ fn appendBrTableFlat(
     def_args: ExtraRange,
     cases: []const FlatSwitchCase,
 ) Allocator.Error!void {
+    var cloned_case_args: [256]ExtraRange = undefined;
+    assert(cases.len <= cloned_case_args.len);
+    const cloned_def = try cloneExtraRange(gpa, func, def_args);
+    for (cases, 0..) |c, i| {
+        cloned_case_args[i] = try cloneExtraRange(gpa, func, c.args);
+    }
     const pl: u32 = @intCast(func.extra.items.len);
     try func.extra.ensureUnusedCapacity(gpa, 4 + cases.len * 7);
     func.extra.appendSliceAssumeCapacity(&.{
         @backingInt(def_bb),
-        def_args.start,
-        def_args.len,
+        cloned_def.start,
+        cloned_def.len,
         @intCast(cases.len),
     });
-    for (cases) |c| {
+    for (cases, 0..) |c, i| {
+        const ca = cloned_case_args[i];
         func.extra.appendSliceAssumeCapacity(&.{
             @truncate(c.lo),
             @truncate(c.lo >> 32),
             @truncate(c.hi),
             @truncate(c.hi >> 32),
             @backingInt(c.target),
-            c.args.start,
-            c.args.len,
+            ca.start,
+            ca.len,
         });
     }
     _ = try func.appendInst(gpa, bb, .br_table, .void, .{ .br_table = .{ .val = val_id, .payload = pl } });

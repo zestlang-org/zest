@@ -7867,9 +7867,51 @@ test "fnv1a opt: br_if_test_reg, mul(x, 2^k - 1) strength reduction, and cross-b
     const gpa = testing.allocator;
     const t64: ir.TargetConfig = .{ .ptr_bits = 64, .endian = .little };
 
-    // 1. `br_if(icmp ne (bit_and(a, b), 0))` lowers to `br_if_test_reg` with zero `bit_and`.
+    // 1. `br_if(icmp eq/ne (bit_and(a, b), 0))` lowers to `br_if_test_reg` across
+    //    `.i8`/`.i16`/`.i32`/`.i64` with zero `bit_and`; multi-use `bit_and` does NOT fuse.
     {
-        var f = Func.init("isel_br_if_test_reg", t64);
+        const width_cases = [_]struct { ty: ir.ScalarType, cond: ir.ICmpCond }{
+            .{ .ty = .i8, .cond = .eq },
+            .{ .ty = .i16, .cond = .ne },
+            .{ .ty = .i32, .cond = .eq },
+            .{ .ty = .i64, .cond = .ne },
+        };
+        for (width_cases) |wc| {
+            var f = Func.init("isel_br_if_test_reg", t64);
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, .i64);
+            const bb0 = try f.addBlock(gpa);
+            const bt = try f.addBlock(gpa);
+            const bf = try f.addBlock(gpa);
+            const a = try f.addBlockParam(gpa, bb0, wc.ty);
+            const b = try f.addBlockParam(gpa, bb0, wc.ty);
+            const masked = try f.appendInst(gpa, bb0, .bit_and, wc.ty, .{ .bin = .{ .a = a, .b = b } });
+            const zero = try f.addIconst(gpa, bb0, wc.ty, 0);
+            const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = wc.cond, .a = masked, .b = zero } });
+            _ = try f.addBrIf(gpa, bb0, cond, bt, &.{}, bf, &.{});
+            const r1 = try f.addIconst(gpa, bt, .i64, 1);
+            _ = try f.addRet(gpa, bt, &.{r1});
+            const r0 = try f.addIconst(gpa, bf, .i64, 0);
+            _ = try f.addRet(gpa, bf, &.{r0});
+
+            var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+            defer cfg.deinit(gpa);
+            var res = try select(gpa, &f, &cfg, .{});
+            defer res.deinit(gpa);
+
+            var n_test_reg: usize = 0;
+            var n_bit_and: usize = 0;
+            for (res.vfunc.insts.items) |vi| {
+                const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+                if (xop == .br_if_test_reg) n_test_reg += 1;
+                if (xop == .bit_and) n_bit_and += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), n_test_reg);
+            try testing.expectEqual(@as(usize, 0), n_bit_and);
+        }
+
+        // Negative guard: multi-use `bit_and` MUST NOT fuse into `br_if_test_reg`.
+        var f = Func.init("isel_br_if_test_reg_multi_use", t64);
         defer f.deinit(gpa);
         try f.addRetType(gpa, .i64);
         const bb0 = try f.addBlock(gpa);
@@ -7881,8 +7923,7 @@ test "fnv1a opt: br_if_test_reg, mul(x, 2^k - 1) strength reduction, and cross-b
         const zero = try f.addIconst(gpa, bb0, .i64, 0);
         const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = masked, .b = zero } });
         _ = try f.addBrIf(gpa, bb0, cond, bt, &.{}, bf, &.{});
-        const r1 = try f.addIconst(gpa, bt, .i64, 1);
-        _ = try f.addRet(gpa, bt, &.{r1});
+        _ = try f.addRet(gpa, bt, &.{masked});
         const r0 = try f.addIconst(gpa, bf, .i64, 0);
         _ = try f.addRet(gpa, bf, &.{r0});
 
@@ -7898,8 +7939,8 @@ test "fnv1a opt: br_if_test_reg, mul(x, 2^k - 1) strength reduction, and cross-b
             if (xop == .br_if_test_reg) n_test_reg += 1;
             if (xop == .bit_and) n_bit_and += 1;
         }
-        try testing.expectEqual(@as(usize, 1), n_test_reg);
-        try testing.expectEqual(@as(usize, 0), n_bit_and);
+        try testing.expectEqual(@as(usize, 0), n_test_reg);
+        try testing.expectEqual(@as(usize, 1), n_bit_and);
     }
 
     // 2. `mul(x, 2^k - 1)` for `k in 3..31` lowers to `shl_imm` + `sub` (zero `imul_imm`)

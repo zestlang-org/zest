@@ -487,3 +487,186 @@ test "regalloc greedy: local conflict in one sibling inner loop does not poison 
     // `h2` MUST still inherit `group_reg = r0` from `h_out` rather than `h1`'s fallback reg!
     try testing.expectEqual(regalloc.Location{ .reg = r0 }, alloc.vreg_homes[v_h2.index()]);
 }
+
+test "R1 Defect 1: splitSparseBrTableClusters and foldMultiTargetBrTableToBitmask clone ExtraRange (no aliasing)" {
+    const gpa = testing.allocator;
+
+    // 1. Sparse switch with non-uniform `default = b_def(x)` (guarded by `flag` -> `b_def(y)`
+    //    so `eliminateUniformBlockParams` preserves `p_def`):
+    //    `0 => b1`, gap `1..99`, `100, 104 => b2`, `102, 106 => b3`, `_ => b_def(x)`.
+    //    After `splitSparseBrTableClusters`: `b_sw` branches `x <=u 0` to `bb_lo` (where
+    //    `propagateDominatedEqualities` proves `x == 0`!) vs `bb_hi` (`100..106`).
+    //    If `bb_lo` and `bb_hi` alias the same `def_args` `ExtraRange`, rewriting `x -> 0`
+    //    in `bb_lo` silently corrupts `bb_hi`'s `def_args` so `x = 101` returns `0`!
+    {
+        var f = Func.init("r1_def_args_alias_split", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const b_sw = try f.addBlock(gpa);
+        const b_def = try f.addBlock(gpa);
+        const b1 = try f.addBlock(gpa);
+        const b2 = try f.addBlock(gpa);
+        const b3 = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const y = try f.addBlockParam(gpa, bb0, .i64);
+        const flag = try f.addBlockParam(gpa, bb0, .i1);
+        const p_def = try f.addBlockParam(gpa, b_def, .i64);
+
+        _ = try f.addBrIf(gpa, bb0, flag, b_def, &.{y}, b_sw, &.{});
+        _ = try f.addBrTable(gpa, b_sw, x, b_def, &.{x}, &.{
+            .{ .lo = 0, .hi = 0, .target = b1, .args = &.{} },
+            .{ .lo = 100, .hi = 100, .target = b2, .args = &.{} },
+            .{ .lo = 102, .hi = 102, .target = b3, .args = &.{} },
+            .{ .lo = 104, .hi = 104, .target = b2, .args = &.{} },
+            .{ .lo = 106, .hi = 106, .target = b3, .args = &.{} },
+        });
+
+        _ = try f.addRet(gpa, b_def, &.{p_def});
+        const r1 = try f.addIconst(gpa, b1, .i64, 1001);
+        _ = try f.addRet(gpa, b1, &.{r1});
+        const r2 = try f.addIconst(gpa, b2, .i64, 1002);
+        _ = try f.addRet(gpa, b2, &.{r2});
+        const r3 = try f.addIconst(gpa, b3, .i64, 1003);
+        _ = try f.addRet(gpa, b3, &.{r3});
+
+        const probe_inputs = [_]u64{ 0, 1, 99, 100, 101, 102, 103, 104, 105, 106, 107, 200 };
+        var expected: [probe_inputs.len]u64 = undefined;
+        for (probe_inputs, 0..) |inp, i| {
+            expected[i] = evalSsaFunc(&f, &.{ inp, 777, 0 }).ok;
+        }
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        // Verify every live terminator's non-empty ExtraRange is pairwise disjoint!
+        var split_ranges: [32]ir.ExtraRange = undefined;
+        var n_split_ranges: usize = 0;
+        for (f.blocks.items) |*blk| {
+            const tid = blk.terminator() orelse continue;
+            const term = f.instConst(tid);
+            switch (term.op) {
+                .br_if => {
+                    const br = f.getBrIf(term.data.br_if.payload);
+                    if (br.then_args.len > 0) {
+                        split_ranges[n_split_ranges] = br.then_args;
+                        n_split_ranges += 1;
+                    }
+                    if (br.else_args.len > 0) {
+                        split_ranges[n_split_ranges] = br.else_args;
+                        n_split_ranges += 1;
+                    }
+                },
+                .br_table => {
+                    const view = f.getBrTable(term.data.br_table.payload);
+                    if (view.default_args.len > 0) {
+                        split_ranges[n_split_ranges] = view.default_args;
+                        n_split_ranges += 1;
+                    }
+                    for (0..view.case_count) |ci| {
+                        const c = view.caseAt(&f, @intCast(ci));
+                        if (c.args.len > 0) {
+                            split_ranges[n_split_ranges] = c.args;
+                            n_split_ranges += 1;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        try testing.expect(n_split_ranges >= 3);
+        for (0..n_split_ranges) |i| {
+            for (i + 1..n_split_ranges) |j| {
+                const a = split_ranges[i];
+                const b = split_ranges[j];
+                try testing.expect((a.start + a.len <= b.start) or (b.start + b.len <= a.start));
+            }
+        }
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        for (probe_inputs, 0..) |inp, i| {
+            try testing.expectEqual(expected[i], evalSsaFunc(&f, &.{ inp, 777, 0 }).ok);
+        }
+        try testing.expectEqual(@as(u64, 777), evalSsaFunc(&f, &.{ 101, 777, 1 }).ok);
+    }
+
+    // 2. Direct `!all_covered` `foldMultiTargetBrTableToBitmask` with non-uniform `def_args`:
+    //    both the range-guard `br_if` and the final mask-test `br_if` target `b_def(x)` and
+    //    MUST own strictly disjoint `ExtraRange` spans in `f.extra`.
+    {
+        var f = Func.init("r1_def_args_alias_bitmask", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const b_sw = try f.addBlock(gpa);
+        const b_def = try f.addBlock(gpa);
+        const b1 = try f.addBlock(gpa);
+        const b2 = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const y = try f.addBlockParam(gpa, bb0, .i64);
+        const flag = try f.addBlockParam(gpa, bb0, .i1);
+        const p_def = try f.addBlockParam(gpa, b_def, .i64);
+
+        _ = try f.addBrIf(gpa, bb0, flag, b_def, &.{y}, b_sw, &.{});
+        _ = try f.addBrTable(gpa, b_sw, x, b_def, &.{x}, &.{
+            .{ .lo = 10, .hi = 10, .target = b1, .args = &.{} },
+            .{ .lo = 12, .hi = 12, .target = b2, .args = &.{} },
+            .{ .lo = 14, .hi = 14, .target = b1, .args = &.{} },
+            .{ .lo = 16, .hi = 16, .target = b2, .args = &.{} },
+        });
+        _ = try f.addRet(gpa, b_def, &.{p_def});
+        const r1 = try f.addIconst(gpa, b1, .i64, 111);
+        _ = try f.addRet(gpa, b1, &.{r1});
+        const r2 = try f.addIconst(gpa, b2, .i64, 222);
+        _ = try f.addRet(gpa, b2, &.{r2});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        // Collect every non-empty ExtraRange across all live `br_if` terminators and verify
+        // pairwise disjointness (`r_a.start + r_a.len <= r_b.start` or vice versa).
+        var ranges: [16]ir.ExtraRange = undefined;
+        var n_ranges: usize = 0;
+        for (f.blocks.items) |*blk| {
+            const tid = blk.terminator() orelse continue;
+            const term = f.instConst(tid);
+            if (term.op != .br_if) continue;
+            const br = f.getBrIf(term.data.br_if.payload);
+            if (br.then_args.len > 0) {
+                ranges[n_ranges] = br.then_args;
+                n_ranges += 1;
+            }
+            if (br.else_args.len > 0) {
+                ranges[n_ranges] = br.else_args;
+                n_ranges += 1;
+            }
+        }
+        // Entry `b_def(y)` + range-guard `b_def(x)` + final mask-test `b_def(x)` => >= 3 ranges.
+        try testing.expect(n_ranges >= 3);
+        for (0..n_ranges) |i| {
+            for (i + 1..n_ranges) |j| {
+                const a = ranges[i];
+                const b = ranges[j];
+                const disjoint = (a.start + a.len <= b.start) or (b.start + b.len <= a.start);
+                try testing.expect(disjoint);
+            }
+        }
+
+        try testing.expectEqual(@as(u64, 9), evalSsaFunc(&f, &.{ 9, 777, 0 }).ok);
+        try testing.expectEqual(@as(u64, 111), evalSsaFunc(&f, &.{ 10, 777, 0 }).ok);
+        try testing.expectEqual(@as(u64, 11), evalSsaFunc(&f, &.{ 11, 777, 0 }).ok);
+        try testing.expectEqual(@as(u64, 222), evalSsaFunc(&f, &.{ 12, 777, 0 }).ok);
+        try testing.expectEqual(@as(u64, 13), evalSsaFunc(&f, &.{ 13, 777, 0 }).ok);
+        try testing.expectEqual(@as(u64, 17), evalSsaFunc(&f, &.{ 17, 777, 0 }).ok);
+        try testing.expectEqual(@as(u64, 777), evalSsaFunc(&f, &.{ 10, 777, 1 }).ok);
+    }
+}

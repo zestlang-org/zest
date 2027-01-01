@@ -2271,12 +2271,6 @@ pub fn matchIndexDelta(func: *const Func, id: InstId) ?struct { index: InstId, d
     return null;
 }
 
-/// Returns true when peeling `delta_id = add/sub(base_idx, c)` into an SIB displacement
-/// would extend `base_idx`'s live range past its only use while `delta_id` is already live
-/// elsewhere (e.g. rotated pre-increment search loops `i_next = i + 1; load a[i_next]; br_if(..., i_next)`).
-/// Leaving `delta_id` unpeeled lets `add/sub` update `base_idx` in-place (`addq $1, %rbx`)
-/// and lets the load index `delta_id` at `disp=0` (`movq (%rdx,%rbx,8)`), avoiding `leaq`
-/// plus a backedge register copy and unconditional `jmp`.
 /// Returns true iff peeling `delta_id = add/sub(base_idx, c)` inside a memory address in
 /// `use_block` would extend `base_idx`'s live range without eliminating `delta_id`:
 /// - `use_counts[base_idx] == 1`: `base_idx` is otherwise dead immediately after `delta_id`.
