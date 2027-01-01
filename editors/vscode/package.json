@@ -1,9 +1,14 @@
 {
   "name": "zest-lang",
   "displayName": "Zest",
-  "description": "Zest 0.4 language support for .zest, .zig, and .zon files: syntax highlighting, Core .zest snippets, semantic tokens, commands (check/test/doc/explain), and built-in Language Server (zest lsp).",
+  "description": "Language support for Zest (.zest, .zig, .zon): syntax highlighting, snippets, semantic tokens, commands (check/test/doc/explain), built-in LSP (zest lsp), and built-in debugger (zest dap).",
   "version": "0.4.0",
   "publisher": "zest-lang",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#2e3440",
+    "theme": "dark"
+  },
   "license": "MIT",
   "homepage": "https://github.com/zestlang-org/zest#readme",
   "repository": {
@@ -122,18 +127,18 @@
       {
         "id": "owner",
         "superType": "variable",
-        "description": "Core .zest affine owner binding or type (Box, Rc, OwnedSlice, Arena, SlotMap)."
+        "description": "Affine owner binding or type (Box, Rc, OwnedSlice, Arena, SlotMap)."
       },
       {
         "id": "view",
         "superType": "variable",
-        "description": "Core .zest borrowed view binding or parameter."
+        "description": "Borrowed view binding or parameter."
       }
     ],
     "semanticTokenModifiers": [
       {
         "id": "owner",
-        "description": "Symbol carries affine Core .zest ownership."
+        "description": "Symbol carries affine ownership."
       },
       {
         "id": "view",

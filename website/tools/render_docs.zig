@@ -181,9 +181,11 @@ fn assemblePage(
     try out.appendSlice(gpa, escaped_title);
     try out.appendSlice(gpa, " — Zest v");
     try out.appendSlice(gpa, site_version);
-    try out.appendSlice(gpa, " documentation.\">\n  <link rel=\"stylesheet\" href=\"");
+    try out.appendSlice(gpa, " documentation.\">\n  <link rel=\"icon\" type=\"image/svg+xml\" href=\"");
     try out.appendSlice(gpa, site_root);
-    try out.appendSlice(gpa, "style.css\">\n  <script defer src=\"");
+    try out.appendSlice(gpa, "favicon.svg\">\n  <link rel=\"stylesheet\" href=\"");
+    try out.appendSlice(gpa, site_root);
+    try out.appendSlice(gpa, "style.css?v=5\">\n  <script defer src=\"");
     try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa,
         \\zest.js"></script>
@@ -197,6 +199,11 @@ fn assemblePage(
     try out.appendSlice(gpa, site_root);
     try out.appendSlice(gpa,
         \\index.html">
+        \\          <img class="brand-mark" src="
+    );
+    try out.appendSlice(gpa, site_root);
+    try out.appendSlice(gpa,
+        \\favicon.svg" alt="" width="22" height="22">
         \\          <span class="brand-name">zest</span>
         \\          <span class="brand-ver">v
     );

@@ -92,7 +92,8 @@ jobs:
                       ok_install = rel == "install.html" and allowed_install_url_re.match(u)
                       ok_docs = rel.startswith("docs/") and allowed_docs_url_re.match(u)
                       ok_repo = allowed_repo_url_re.match(u)
-                      assert ok_install or ok_docs or ok_repo, f"{rel}: unexpected URL {u}"
+                      ok_svg_ns = rel.endswith(".svg") and u == "http://www.w3.org/2000/svg"
+                      assert ok_install or ok_docs or ok_repo or ok_svg_ns, f"{rel}: unexpected URL {u}"
           assert scanned > 0, "no files scanned in built site"
           print(f"Zero external URLs check OK ({scanned} files scanned)")
           '

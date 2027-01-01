@@ -75,6 +75,9 @@ for (const file of [
   JSON.parse(fs.readFileSync(file, "utf8"));
 }
 const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+if (!pkg.icon || !fs.existsSync(pkg.icon)) {
+  throw new Error(`Missing extension icon file: ${pkg.icon}`);
+}
 const seenScopes = new Set();
 for (const g of pkg.contributes.grammars) {
   if (!fs.existsSync(g.path)) {

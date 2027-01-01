@@ -62,6 +62,7 @@ pub fn build(b: *std.Build) void {
 
     // Stage the complete static site into `zest-out/site/` (zero binaries tracked in git).
     const static_files = [_][]const u8{
+        "favicon.svg",
         "index.html",
         "safety.html",
         "benchmarks.html",
