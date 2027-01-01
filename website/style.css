@@ -1,6 +1,6 @@
-/* Zest — Low-ceremony static stylesheet
- * Plain, factual, high-contrast typography with self-hosted Iosevka monospace.
- * Zero frameworks, zero external requests; gracefully degrades without JS.
+/* Zest — Nord static stylesheet
+ * Calm, low-glare Nord palette (Snow Storm light / Polar Night dark) with
+ * self-hosted Iosevka monospace. Zero frameworks, zero external requests.
  */
 
 @font-face {
@@ -19,38 +19,39 @@
   src: url('fonts/Iosevka-Bold.woff2') format('woff2');
 }
 
+/* Nord Light — Snow Storm (#eceff4 / #e5e9f0) & Polar Night ink (#2e3440) */
 :root,
 html[data-theme="light"] {
-  --bg: #fafaf8;
-  --surface: #f2f2ee;
-  --surface-raised: #ffffff;
-  --code-bg: #f4f4f0;
-  --text: #1a1a18;
-  --text-muted: #52524b;
-  --border: #dadad2;
-  --border-strong: #b8b8ae;
-  --accent: #945200;
-  --accent-bg: #945200;
-  --accent-fg: #ffffff;
-  --accent-soft: #f5ebd8;
-  --link: #0b539c;
-  --link-hover: #07396e;
-  --sel-bg: #f0dfc0;
-  --sel-fg: #1a1a18;
-  --pass-bg: #e7f3ea;
-  --pass-fg: #195429;
-  --wip-bg: #f8f0dc;
-  --wip-fg: #724500;
-  --gap-bg: #f5e9e9;
-  --gap-fg: #7b2222;
-  --tok-kw: #3b5f8a;
-  --tok-ty: #2a6b6e;
-  --tok-fn: #285d7c;
-  --tok-bi: #7c4674;
-  --tok-str: #3e6b2c;
-  --tok-num: #9e4726;
-  --tok-cm: #5c6576;
-  --tok-flag: #825a08;
+  --bg: #eceff4;
+  --surface: #e5e9f0;
+  --surface-raised: #f4f6fa;
+  --code-bg: #e5e9f0;
+  --text: #2e3440;
+  --text-muted: #4c566a;
+  --border: #d8dee9;
+  --border-strong: #b9c3d4;
+  --accent: #5e81ac;
+  --accent-bg: #5e81ac;
+  --accent-fg: #eceff4;
+  --accent-soft: #dde5f0;
+  --link: #4c6f9c;
+  --link-hover: #3b587d;
+  --sel-bg: #d8dee9;
+  --sel-fg: #2e3440;
+  --pass-bg: #e1ebde;
+  --pass-fg: #446539;
+  --wip-bg: #f1ead8;
+  --wip-fg: #7a5c1d;
+  --gap-bg: #f0dfe2;
+  --gap-fg: #8c3740;
+  --tok-kw: #5e81ac;
+  --tok-ty: #3d7a7c;
+  --tok-fn: #3d6d85;
+  --tok-bi: #7d5376;
+  --tok-str: #4d7040;
+  --tok-num: #a35439;
+  --tok-cm: #69758c;
+  --tok-flag: #8a641d;
   --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   --font-mono: 'Iosevka', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --max-width: 54rem;
@@ -58,72 +59,73 @@ html[data-theme="light"] {
   color-scheme: light;
 }
 
+/* Nord Dark — Polar Night (#2e3440 / #3b4252) & Snow Storm text (#d8dee9) */
 @media (prefers-color-scheme: dark) {
   html:not([data-theme="light"]) {
-    --bg: #141517;
-    --surface: #1b1d20;
-    --surface-raised: #212428;
-    --code-bg: #181a1d;
-    --text: #e8e8e3;
-    --text-muted: #a1a198;
-    --border: #2e3136;
-    --border-strong: #464b54;
-    --accent: #e5a93c;
-    --accent-bg: #e5a93c;
-    --accent-fg: #141517;
-    --accent-soft: #2b2416;
-    --link: #6fb8ff;
-    --link-hover: #9ed1ff;
-    --sel-bg: #3b2e16;
-    --sel-fg: #f3f3ee;
-    --pass-bg: #182b1e;
-    --pass-fg: #7dd396;
-    --wip-bg: #2c2414;
-    --wip-fg: #ecc069;
-    --gap-bg: #2e1b1b;
-    --gap-fg: #f09c9c;
+    --bg: #2e3440;
+    --surface: #3b4252;
+    --surface-raised: #434c5e;
+    --code-bg: #292e39;
+    --text: #d8dee9;
+    --text-muted: #a5b1c4;
+    --border: #434c5e;
+    --border-strong: #4c566a;
+    --accent: #88c0d0;
+    --accent-bg: #88c0d0;
+    --accent-fg: #2e3440;
+    --accent-soft: #354152;
+    --link: #88c0d0;
+    --link-hover: #8fbcbb;
+    --sel-bg: #434c5e;
+    --sel-fg: #eceff4;
+    --pass-bg: #323f3c;
+    --pass-fg: #a3be8c;
+    --wip-bg: #3f3d35;
+    --wip-fg: #ebcb8b;
+    --gap-bg: #41333b;
+    --gap-fg: #d6858d;
     --tok-kw: #81a1c1;
     --tok-ty: #8fbcbb;
     --tok-fn: #88c0d0;
     --tok-bi: #b48ead;
     --tok-str: #a3be8c;
     --tok-num: #d08770;
-    --tok-cm: #616e88;
+    --tok-cm: #7b88a1;
     --tok-flag: #ebcb8b;
     color-scheme: dark;
   }
 }
 
 html[data-theme="dark"] {
-  --bg: #141517;
-  --surface: #1b1d20;
-  --surface-raised: #212428;
-  --code-bg: #181a1d;
-  --text: #e8e8e3;
-  --text-muted: #a1a198;
-  --border: #2e3136;
-  --border-strong: #464b54;
-  --accent: #e5a93c;
-  --accent-bg: #e5a93c;
-  --accent-fg: #141517;
-  --accent-soft: #2b2416;
-  --link: #6fb8ff;
-  --link-hover: #9ed1ff;
-  --sel-bg: #3b2e16;
-  --sel-fg: #f3f3ee;
-  --pass-bg: #182b1e;
-  --pass-fg: #7dd396;
-  --wip-bg: #2c2414;
-  --wip-fg: #ecc069;
-  --gap-bg: #2e1b1b;
-  --gap-fg: #f09c9c;
+  --bg: #2e3440;
+  --surface: #3b4252;
+  --surface-raised: #434c5e;
+  --code-bg: #292e39;
+  --text: #d8dee9;
+  --text-muted: #a5b1c4;
+  --border: #434c5e;
+  --border-strong: #4c566a;
+  --accent: #88c0d0;
+  --accent-bg: #88c0d0;
+  --accent-fg: #2e3440;
+  --accent-soft: #354152;
+  --link: #88c0d0;
+  --link-hover: #8fbcbb;
+  --sel-bg: #434c5e;
+  --sel-fg: #eceff4;
+  --pass-bg: #323f3c;
+  --pass-fg: #a3be8c;
+  --wip-bg: #3f3d35;
+  --wip-fg: #ebcb8b;
+  --gap-bg: #41333b;
+  --gap-fg: #d6858d;
   --tok-kw: #81a1c1;
   --tok-ty: #8fbcbb;
   --tok-fn: #88c0d0;
   --tok-bi: #b48ead;
   --tok-str: #a3be8c;
   --tok-num: #d08770;
-  --tok-cm: #616e88;
+  --tok-cm: #7b88a1;
   --tok-flag: #ebcb8b;
   color-scheme: dark;
 }
